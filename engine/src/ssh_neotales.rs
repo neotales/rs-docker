@@ -1892,17 +1892,23 @@ fn public_key_signer(
             Ok(PublicKeySigner::ecdsa(signer))
         }
         Ok(OpenSshPrivateKey::Rsa { p, q, e, .. }) => {
-            let signer = RsaAuthSigner::from_p_q(
-                rsa::BigUint::from_bytes_be(&p),
-                rsa::BigUint::from_bytes_be(&q),
-                rsa::BigUint::from_bytes_be(&e),
-            )
-            .map_err(|error| {
-                Error::invalid_input(format!(
-                    "the RSA SSH identity {} could not be used: {error}",
-                    path.display()
-                ))
-            })?;
+            let parse_uint = |bytes: &[u8]| {
+                let precision = u32::try_from(bytes.len().saturating_mul(8).max(8))
+                    .map_err(|_| Error::invalid_input("RSA component exceeds BoxedUint size"))?;
+                rsa::BoxedUint::from_be_slice(bytes, precision).map_err(|error| {
+                    Error::invalid_input(format!(
+                        "the RSA SSH identity {} could not be used: {error}",
+                        path.display()
+                    ))
+                })
+            };
+            let signer = RsaAuthSigner::from_p_q(parse_uint(&p)?, parse_uint(&q)?, parse_uint(&e)?)
+                .map_err(|error| {
+                    Error::invalid_input(format!(
+                        "the RSA SSH identity {} could not be used: {error}",
+                        path.display()
+                    ))
+                })?;
             Ok(PublicKeySigner::rsa(signer))
         }
         // An encrypted key with no passphrase is a caller's mistake, and the

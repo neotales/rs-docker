@@ -24,8 +24,6 @@ version = 2
 yanked = "deny"
 unmaintained = "transitive"
 ignore = [
-  { id = "RUSTSEC-2023-0071", reason = """\
-    Marvin attack timing side channel in rsa 0.9 private-key decryption. No     patched 0.9 release exists. neotales-ssh, reached through the engine's     optional `ssh` feature, uses rsa for host-key signatures and key parsing,     not for that decrypt path. This is not a mitigation. Delete this entry when     rsa leaves the graph or moves to a patched line.""" },
   { id = "RUSTSEC-2024-0449", reason = """\
     unsafe-libyaml is unmaintained and no patched release exists.     neotales-docker-compose uses serde_yaml 0.9, and its YAML surface and     fixtures were written against that parser; replacing it is a change of its     own. This is not a mitigation. Delete this entry when that parser leaves     the graph.""" },
 ]

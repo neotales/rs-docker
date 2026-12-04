@@ -249,6 +249,7 @@ fn server_config(
     key_der: &[u8],
     sni: Arc<Mutex<Vec<Option<String>>>>,
 ) -> Result<Arc<ServerConfig>, Box<dyn StdError>> {
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let signing_key = provider
         .key_provider

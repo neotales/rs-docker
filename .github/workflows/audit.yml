@@ -82,7 +82,4 @@ jobs:
       # a red build green: fix it, or write the reason and the delete condition
       # in deny.toml first.
       - name: Check the lockfile against the advisory database
-        run: |
-          cargo audit \
-            --ignore RUSTSEC-2023-0071 \
-            --ignore RUSTSEC-2024-0449
+        run: cargo audit --ignore RUSTSEC-2024-0449

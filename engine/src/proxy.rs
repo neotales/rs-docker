@@ -806,6 +806,7 @@ fn tls_config(
         }
     }
 
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -1262,6 +1263,7 @@ impl rustls::client::danger::ServerCertVerifier for ExplicitServerTrust {
         cert: &CertificateDer<'_>,
         signature: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        #[allow(deprecated)]
         rustls::crypto::verify_tls12_signature(
             message,
             cert,
@@ -1276,6 +1278,7 @@ impl rustls::client::danger::ServerCertVerifier for ExplicitServerTrust {
         cert: &CertificateDer<'_>,
         signature: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        #[allow(deprecated)]
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
@@ -1285,6 +1288,7 @@ impl rustls::client::danger::ServerCertVerifier for ExplicitServerTrust {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
@@ -1648,6 +1652,7 @@ pub(crate) mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(ca_certificate.der().clone())?;
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),

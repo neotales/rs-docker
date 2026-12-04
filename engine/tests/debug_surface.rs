@@ -1421,30 +1421,25 @@ fn a_derive_would_have_rendered_these_payloads() {
     );
 }
 
-/// `zeroize` derives `Debug` for `Zeroizing` by printing the wrapped value, and
-/// the wrapper is an erasure guarantee rather than a redaction one.
+/// `zeroize` (>= 1.9.1) redacts `Zeroizing`'s `Debug` output as
+/// `"Zeroizing { .. }"` instead of rendering the wrapped secret.
 ///
-/// None of the seven types here holds a `Zeroizing`, so no impl in this change
-/// rests on the claim — but it is the trap a future edit would fall into, and it
-/// fails silently in the dangerous direction: if `zeroize` ever stopped deriving
-/// `Debug`, a `#[derive(Debug)]` on a struct holding one would become safe and
-/// the maintainer reading only the struct would have no way to know. Asserted
-/// here so that a change of behaviour in the dependency fails loudly instead.
+/// Crate secret wrappers such as [`SshSecret`] still keep explicit
+/// redacting `Debug` and `Display` implementations rather than deriving `Debug`,
+/// and this test verifies `zeroize` preserves that redaction contract.
 #[test]
-fn zeroizing_is_not_a_redaction_wrapper() {
+fn zeroizing_redacts_its_wrapped_value_in_debug() {
     let canary = *b"CANARY-IN-MEMORY-PROTECTION-KEY!";
     let rendered = format!("{:?}", zeroize::Zeroizing::new(canary));
+    let byte_listing = canary
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(rendered, "Zeroizing { .. }");
     assert!(
-        rendered.contains(
-            &canary
-                .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        "zeroize is expected to derive Debug for Zeroizing by printing the wrapped \
-         value; if this no longer holds, revisit any hand-written impl in this \
-         crate that holds a Zeroizing: {rendered}"
+        !rendered.contains(&byte_listing),
+        "Zeroizing::Debug must redact wrapped bytes: {rendered}"
     );
 }
 

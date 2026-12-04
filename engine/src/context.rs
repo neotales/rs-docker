@@ -867,8 +867,11 @@ fn read_json(path: &Path) -> Result<Value, ContextError> {
 }
 
 pub(crate) fn context_hash(name: &str) -> String {
-    let digest = Sha256::digest(name.as_bytes());
-    format!("{digest:x}")
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(name.as_bytes()) {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    }
+    hex
 }
 
 fn resolve_material_path(directory: &Path, value: &str) -> PathBuf {
