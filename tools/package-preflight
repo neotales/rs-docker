@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+usage() {
+  cat <<'EOF'
+Usage: tools/package-preflight [--allow-dirty]
+EOF
+}
+
+export ALLOW_DIRTY="${ALLOW_DIRTY:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    --allow-dirty)
+      ALLOW_DIRTY=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'error: unknown option: %s\n' "$arg" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+exec vjs "$script_dir/package-preflight.vts"

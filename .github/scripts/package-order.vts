@@ -1,0 +1,117 @@
+#!/usr/bin/env vjs
+// Write publishable workspace packages in topological dependency order to packages.tsv.
+
+import { readTextFile, writeTextFile } from "vael:fs";
+import process from "node:process";
+
+interface CargoDependency {
+  readonly name: string;
+}
+
+interface CargoPackage {
+  readonly name: string;
+  readonly version: string;
+  readonly manifest_path: string;
+  readonly publish?: string[] | null;
+  readonly dependencies: readonly CargoDependency[];
+}
+
+interface CargoMetadata {
+  readonly packages?: readonly CargoPackage[];
+}
+
+function fail(message: string): never {
+  console.error(message);
+  process.exit(1);
+}
+
+function isPublishable(pkg: CargoPackage): boolean {
+  // `publish` is null/undefined when the crate may be published, and an empty
+  // array when `publish = false` says it may not.
+  return pkg.publish === null || pkg.publish === undefined || pkg.publish.length > 0;
+}
+
+function main(): void {
+  const metadata = JSON.parse(readTextFile("metadata.json")) as CargoMetadata;
+  const packages = metadata.packages;
+  if (!packages || packages.length === 0) {
+    fail("cargo metadata listed no packages");
+  }
+
+  const members = new Map<string, CargoPackage>();
+  for (const pkg of packages) {
+    members.set(pkg.name, pkg);
+    const state = isPublishable(pkg) ? "publishable" : "not publishable";
+    console.log(`${pkg.name}: ${state}`);
+  }
+
+  const publishableNames = new Set<string>();
+  for (const [name, pkg] of members) {
+    if (isPublishable(pkg)) {
+      publishableNames.add(name);
+    }
+  }
+  if (publishableNames.size === 0) {
+    fail("no publishable package found");
+  }
+
+  const dependencies = new Map<string, Set<string>>();
+  for (const name of publishableNames) {
+    const edges = new Set<string>();
+    const pkg = members.get(name)!;
+    for (const dep of pkg.dependencies) {
+      if (publishableNames.has(dep.name)) {
+        edges.add(dep.name);
+      }
+    }
+    dependencies.set(name, edges);
+  }
+
+  const ordered: string[] = [];
+  const orderedSet = new Set<string>();
+  const remaining = new Map<string, Set<string>>(dependencies);
+
+  while (remaining.size > 0) {
+    const ready: string[] = [];
+    for (const [name, edges] of remaining) {
+      let satisfied = true;
+      for (const edge of edges) {
+        if (!orderedSet.has(edge)) {
+          satisfied = false;
+          break;
+        }
+      }
+      if (satisfied) {
+        ready.push(name);
+      }
+    }
+    ready.sort();
+
+    if (ready.length === 0) {
+      const cycle = [...remaining.keys()].sort();
+      fail(`dependency cycle among workspace packages: ${JSON.stringify(cycle)}`);
+    }
+
+    for (const name of ready) {
+      ordered.push(name);
+      orderedSet.add(name);
+      remaining.delete(name);
+    }
+  }
+
+  const lines: string[] = [];
+  for (const name of ordered) {
+    const pkg = members.get(name)!;
+    const deps = [...dependencies.get(name)!].sort().join(",");
+    lines.push(`${name}\t${pkg.version}\t${pkg.manifest_path}\t${deps}\n`);
+  }
+  writeTextFile("packages.tsv", lines.join(""));
+
+  console.log("publish order:");
+  for (const name of ordered) {
+    const pkg = members.get(name)!;
+    console.log(`  ${name} ${pkg.version}`);
+  }
+}
+
+main();

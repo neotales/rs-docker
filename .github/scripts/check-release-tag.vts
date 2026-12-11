@@ -1,0 +1,68 @@
+#!/usr/bin/env vjs
+// Verify TAG matches `v<version>` for every publishable workspace package.
+
+import { readTextFile } from "vael:fs";
+import process from "node:process";
+
+interface CargoPackage {
+  readonly name: string;
+  readonly version: string;
+  readonly publish?: string[] | null;
+}
+
+interface CargoMetadata {
+  readonly packages?: readonly CargoPackage[];
+}
+
+function isPublishable(pkg: CargoPackage): boolean {
+  return pkg.publish === null || pkg.publish === undefined || pkg.publish.length > 0;
+}
+
+function main(): void {
+  const metadata = JSON.parse(readTextFile("metadata.json")) as CargoMetadata;
+  const packages = metadata.packages;
+  if (!packages || packages.length === 0) {
+    console.error("cargo metadata listed no packages");
+    process.exit(1);
+  }
+
+  const versions: Record<string, string> = {};
+  for (const pkg of packages) {
+    if (!isPublishable(pkg)) {
+      console.log(`${pkg.name}: not publishable, skipped`);
+      continue;
+    }
+    versions[pkg.name] = pkg.version;
+  }
+
+  const names = Object.keys(versions);
+  if (names.length === 0) {
+    console.error("no publishable package found");
+    process.exit(1);
+  }
+
+  const tag = process.env["TAG"];
+  if (!tag) {
+    console.error("::error::TAG environment variable is unset");
+    process.exit(1);
+  }
+
+  console.log(`tag: ${tag}`);
+  for (const name of names) {
+    console.log(`${name}: ${versions[name]}`);
+  }
+
+  const distinct = new Set(Object.values(versions));
+  if (distinct.size !== 1) {
+    console.log(`::error::the crates carry different versions: ${JSON.stringify(versions)}`);
+    process.exit(1);
+  }
+
+  const expected = `v${[...distinct][0]}`;
+  if (tag !== expected) {
+    console.log(`::error::tag ${tag} does not match ${expected}`);
+    process.exit(1);
+  }
+}
+
+main();

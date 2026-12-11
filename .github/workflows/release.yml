@@ -49,6 +49,8 @@ jobs:
         with:
           cache-key: release
 
+      - uses: ./.github/actions/setup-vjs
+
       - uses: ./.github/actions/package-order
 
       - name: Format
@@ -76,7 +78,7 @@ jobs:
       # buildable while `neotales-docker-buildkit` is still absent from the
       # index, instead of treating that index gap as an unverified pass.
       - name: Test extracted packages against local siblings
-        run: python3 tools/package-preflight.py
+        run: vjs tools/package-preflight.vts
 
       # Every publishable package is packaged and verified, in dependency order.
       #
@@ -147,50 +149,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: ./.github/actions/setup-vjs
+
       # The versions come from the manifests, not from a list in this file, so a
       # crate that is added later is covered without an edit here.
       - name: Compare the tag with every publishable manifest
+        shell: bash
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cargo metadata --no-deps --format-version 1 > metadata.json
-          python3 - <<'PY'
-          import json
-          import os
-          import sys
-
-          with open("metadata.json", encoding="utf-8") as handle:
-              packages = json.load(handle)["packages"]
-
-          def publishable(package):
-              return package.get("publish") is None or package.get("publish") != []
-
-          versions = {}
-          for package in packages:
-              if not publishable(package):
-                  print(f"{package['name']}: not publishable, skipped")
-                  continue
-              versions[package["name"]] = package["version"]
-
-          if not versions:
-              sys.exit("no publishable package found")
-
-          tag = os.environ["TAG"]
-          print(f"tag: {tag}")
-          for name, version in versions.items():
-              print(f"{name}: {version}")
-
-          distinct = set(versions.values())
-          if len(distinct) != 1:
-              print(f"::error::the crates carry different versions: {versions}")
-              sys.exit(1)
-
-          expected = f"v{distinct.pop()}"
-          if tag != expected:
-              print(f"::error::tag {tag} does not match {expected}")
-              sys.exit(1)
-          PY
+          vjs .github/scripts/check-release-tag.vts
 
   publish:
     name: publish to crates.io
@@ -213,6 +183,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release-publish
+
+      - uses: ./.github/actions/setup-vjs
 
       - uses: ./.github/actions/package-order
 

@@ -1,7 +1,7 @@
 [package]
 name = "neotales-docker-bake"
 description = "Normalized Docker Bake document parsing and target planning"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -29,12 +29,12 @@ serde_json.workspace = true
 # source checkout this crate was imported from resolved them by path, and a
 # path that leaves this repository cannot be published.
 neotales-dotenv = "0.0.0-alpha.1"
-neotales-env = "0.0.0-alpha.1"
+neotales-env = "0.0.0-alpha.2"
 # The `templates` feature is an optional edge, so the two template crates are
 # optional too. Off by default: a caller who does not render templates links
 # neither.
-neotales-gotmpl = { version = "0.0.0-alpha.1", optional = true }
-neotales-sprig = { version = "0.0.0-alpha.1", optional = true }
+neotales-gotmpl = { version = "0.0.0-alpha.2", optional = true }
+neotales-sprig = { version = "0.0.0-alpha.2", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

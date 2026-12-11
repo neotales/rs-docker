@@ -1,0 +1,41 @@
+#!/usr/bin/env vjs
+// Verify every workspace package in metadata.json declares rust-version = "1.100".
+
+import { readTextFile } from "vael:fs";
+import process from "node:process";
+
+interface CargoPackage {
+  readonly name: string;
+  readonly rust_version?: string | null;
+}
+
+interface CargoMetadata {
+  readonly packages?: readonly CargoPackage[];
+}
+
+function main(): void {
+  const metadata = JSON.parse(readTextFile("metadata.json")) as CargoMetadata;
+  const packages = metadata.packages;
+  if (!packages || packages.length === 0) {
+    console.error("cargo metadata listed no packages");
+    process.exit(1);
+  }
+
+  let failed = false;
+  for (const pkg of packages) {
+    const declared = pkg.rust_version ?? "";
+    console.log(`${pkg.name}: rust-version ${declared || "<unset>"}`);
+    if (declared !== "1.100") {
+      console.log(
+        `::error::${pkg.name} must declare rust-version = "1.100", found ${declared || "<unset>"}.`,
+      );
+      failed = true;
+    }
+  }
+
+  if (failed) {
+    process.exit(1);
+  }
+}
+
+main();

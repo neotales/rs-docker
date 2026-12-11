@@ -19,7 +19,7 @@ Bump the version in all five manifests, commit, push, then tag that commit:
 
 ```sh
 cargo publish --dry-run -p neotales-oci-distribution
-python3 tools/package-preflight.py
+vjs tools/package-preflight.vts
 git tag v0.0.0-alpha.1
 git push origin dev
 git push origin v0.0.0-alpha.1

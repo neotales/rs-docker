@@ -1911,6 +1911,7 @@ fn public_key_signer(
                 })?;
             Ok(PublicKeySigner::rsa(signer))
         }
+        Ok(OpenSshPrivateKey::Composite { signer, .. }) => Ok(PublicKeySigner::composite(*signer)),
         // An encrypted key with no passphrase is a caller's mistake, and the
         // container parser's own words for it are about an unsupported algorithm
         // — true, and useless. `WrongPassphrase` reaches the same place, because

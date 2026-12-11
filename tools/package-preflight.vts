@@ -1,0 +1,181 @@
+#!/usr/bin/env vjs
+// Package every publishable crate and test the extracted artifact.
+//
+// `cargo publish --dry-run` cannot verify a crate whose workspace sibling is not
+// on crates.io yet. That is the release engine's normal state: the BuildKit crate
+// is uploaded seconds before the engine that names it. This script closes that
+// gap without touching the index.
+//
+// For each row in `packages.tsv` it:
+//
+// 1. packages the crate with `--no-verify`, patching workspace siblings to their
+//    source directories only so cargo can resolve the manifest;
+// 2. extracts the resulting `.crate` into an isolated directory; and
+// 3. runs `cargo test --all-targets --all-features` from the extracted source,
+//    patching every workspace sibling to the extracted sibling.
+//
+// The last step is the point. The tests run against the files that will ship,
+// including crate-local fixtures, not against the checkout that happens to sit
+// beside them. `packages.tsv` is written by `.github/actions/package-order`.
+//
+// Set `ALLOW_DIRTY=1` (or pass `--allow-dirty` via `tools/package-preflight`)
+// to pass `--allow-dirty` to `cargo package` for local runs.
+
+import { extractSync } from "vael:archive";
+import { runSync } from "vael:exec";
+import { exists, mkdir, readTextFile, realpath, remove, stat } from "vael:fs";
+import * as path from "vael:path";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+interface PackageRow {
+  readonly name: string;
+  readonly version: string;
+  readonly directory: string;
+  readonly deps: readonly string[];
+}
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const ROOT = path.dirname(path.dirname(SCRIPT_PATH));
+const PACKAGES = path.join(ROOT, "packages.tsv");
+
+function fail(message: string): never {
+  console.error(`package preflight: ${message}`);
+  process.exit(1);
+}
+
+function isFile(filePath: string): boolean {
+  return exists(filePath) && stat(filePath).isFile;
+}
+
+function readPackages(): PackageRow[] {
+  if (!isFile(PACKAGES)) {
+    fail(
+      "packages.tsv is missing; run the package-order action or " +
+        "`cargo metadata --no-deps --format-version 1` first",
+    );
+  }
+
+  const rows: PackageRow[] = [];
+  const lines = readTextFile(PACKAGES).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const number = i + 1;
+    const line = lines[i]!;
+    if (!line.trim()) {
+      continue;
+    }
+    const fields = line.split("\t");
+    if (fields.length !== 4) {
+      fail(`packages.tsv line ${number} does not have four fields`);
+    }
+    const [name, version, manifest, depsRaw] = fields as [string, string, string, string];
+    const manifestDir = path.dirname(path.resolve(ROOT, manifest));
+    if (!isFile(path.join(manifestDir, "Cargo.toml"))) {
+      fail(`${name}: manifest directory ${manifestDir} has no Cargo.toml`);
+    }
+    const directory = realpath(manifestDir);
+    const deps = depsRaw.split(",").filter((dep) => dep.length > 0);
+    rows.push({ name, version, directory, deps });
+  }
+
+  if (rows.length === 0) {
+    fail("packages.tsv lists no publishable package");
+  }
+  return rows;
+}
+
+function runCargo(args: readonly string[], cwd: string, env: Record<string, string | undefined>): void {
+  console.log(`+ cargo ${args.join(" ")}`);
+  const status = runSync("cargo", args, {
+    cwd,
+    env,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  if (!status.success) {
+    process.exit(status.code > 0 ? status.code : 1);
+  }
+}
+
+function patchArgs(dependencies: readonly string[], paths: Map<string, string>): string[] {
+  const args: string[] = [];
+  for (const name of dependencies) {
+    const target = paths.get(name);
+    if (!target) {
+      fail(`missing patch path for workspace dependency ${name}`);
+    }
+    args.push("--config", `patch.crates-io.${name}.path=${JSON.stringify(target)}`);
+  }
+  return args;
+}
+
+function isTruthyEnv(value: string | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+function main(): void {
+  const allowDirty = isTruthyEnv(process.env["ALLOW_DIRTY"]);
+  const rows = readPackages();
+  const names = rows.map((row) => row.name);
+  const sourceDirs = new Map<string, string>();
+  for (const row of rows) {
+    sourceDirs.set(row.name, row.directory);
+  }
+
+  const env: Record<string, string | undefined> = { ...process.env };
+  if (!env["CARGO_TERM_COLOR"]) {
+    env["CARGO_TERM_COLOR"] = "always";
+  }
+  // Reuse the workspace target directory rather than a second full build tree.
+  // The extracted crate paths keep cargo's fingerprints distinct.
+  env["CARGO_TARGET_DIR"] = path.join(ROOT, "target");
+
+  const temporaryPath = mkdtempSync(path.join(tmpdir(), "neotales-package-preflight-"));
+  try {
+    const extracted = new Map<string, string>();
+
+    for (const row of rows) {
+      const packageArgs = ["package", "-p", row.name, "--no-verify", "--locked"];
+      if (allowDirty) {
+        packageArgs.push("--allow-dirty");
+      }
+      packageArgs.push(...patchArgs(row.deps, sourceDirs));
+      runCargo(packageArgs, ROOT, env);
+
+      const cratePath = path.join(ROOT, "target", "package", `${row.name}-${row.version}.crate`);
+      if (!isFile(cratePath)) {
+        fail(`${row.name}: cargo package did not write ${cratePath}`);
+      }
+
+      const destination = path.join(temporaryPath, row.name);
+      mkdir(destination);
+      extractSync(cratePath, destination, { format: "tar.gz" });
+
+      const source = path.join(destination, `${row.name}-${row.version}`);
+      if (!isFile(path.join(source, "Cargo.toml"))) {
+        fail(`${row.name}: extracted crate has no Cargo.toml`);
+      }
+      extracted.set(row.name, source);
+    }
+
+    for (const row of rows) {
+      // No `--locked` here: the extracted Cargo.lock does not know the patch
+      // paths, and the lock belongs to a disposable copy.
+      const testArgs = ["test", "--all-targets", "--all-features"];
+      testArgs.push(...patchArgs(row.deps, extracted));
+      runCargo(testArgs, extracted.get(row.name)!, env);
+    }
+  } finally {
+    remove(temporaryPath, { recursive: true });
+  }
+
+  console.log(`package preflight passed for ${rows.length} crates: ${names.join(", ")}`);
+}
+
+main();
