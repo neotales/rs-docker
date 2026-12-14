@@ -44,13 +44,35 @@ pub fn parse_values(content: &str, path: &str) -> Result<TemplateValueMap, Compo
     if content.trim().is_empty() {
         return Ok(TemplateValueMap::new());
     }
+    if content.len() > crate::project::MAX_COMPOSE_SOURCE_BYTES {
+        return Err(ComposeError::new(
+            "compose_values_invalid",
+            format!(
+                "Compose values file exceeds the {}-byte limit",
+                crate::project::MAX_COMPOSE_SOURCE_BYTES
+            ),
+            Some(path.to_owned()),
+            "$",
+        ));
+    }
     let document: serde_json::Value = if is_json(content, path) {
         serde_json::from_str(content).map_err(|error| values_error(path, error))?
     } else {
         // YAML is a superset of JSON, so one parser reads both once the format
-        // is known. `serde_yaml` keeps numbers and booleans distinct, which is
-        // what a template's `if` and number rendering depend on.
-        serde_yaml::from_str(content).map_err(|error| values_error(path, error))?
+        // is known. The crate's YAML reader keeps numbers and booleans distinct,
+        // which is what a template's `if` and number rendering depend on.
+        let value = crate::yaml::parse_document(content, path)
+            .map_err(|error| values_error(path, error.message()))?;
+        crate::yaml::to_json_value(&value).ok_or_else(|| {
+            ComposeError::new(
+                "compose_values_invalid",
+                format!(
+                    "failed to read Compose values file '{path}': every mapping key must be a string"
+                ),
+                Some(path.to_owned()),
+                "$",
+            )
+        })?
     };
     match document {
         serde_json::Value::Object(entries) => Ok(entries
@@ -207,9 +229,32 @@ pub fn parse_values_document<T>(content: &str, path: &str) -> Result<T, ComposeE
 where
     T: for<'de> Deserialize<'de>,
 {
+    if content.len() > crate::project::MAX_COMPOSE_SOURCE_BYTES {
+        return Err(ComposeError::new(
+            "compose_values_invalid",
+            format!(
+                "Compose values file exceeds the {}-byte limit",
+                crate::project::MAX_COMPOSE_SOURCE_BYTES
+            ),
+            Some(path.to_owned()),
+            "$",
+        ));
+    }
     if is_json(content, path) {
         serde_json::from_str(content).map_err(|error| values_error(path, error))
     } else {
-        serde_yaml::from_str(content).map_err(|error| values_error(path, error))
+        let value = crate::yaml::parse_document(content, path)
+            .map_err(|error| values_error(path, error.message()))?;
+        let json = crate::yaml::to_json_value(&value).ok_or_else(|| {
+            ComposeError::new(
+                "compose_values_invalid",
+                format!(
+                    "failed to read Compose values file '{path}': every mapping key must be a string"
+                ),
+                Some(path.to_owned()),
+                "$",
+            )
+        })?;
+        T::deserialize(json).map_err(|error| values_error(path, error))
     }
 }

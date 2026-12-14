@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
-use serde_yaml::{Mapping, Value};
 
+use crate::yaml::{YamlMapping as Mapping, YamlValue as Value};
 use crate::{
     ComposeError, ComposeValidationMode, EnvFilePolicy, InterpolationPolicy, InterpolationValues,
     MergePolicy, interpolate,
@@ -27,6 +27,15 @@ use crate::{
 
 /// Maximum source size accepted by the normalized project loader.
 pub const MAX_COMPOSE_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum replicas a service may declare through `scale` or `deploy.replicas`.
+pub(crate) const MAX_SERVICE_REPLICAS: u32 = 10_000;
+
+/// Maximum `extends` chain an inline or local resolution may walk.
+const MAX_EXTENDS_DEPTH: usize = 64;
+
+/// Maximum extends merges one document may perform.
+const MAX_EXTENDS_STEPS: usize = 100_000;
 
 /// The protocol used by a published service port.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -2383,14 +2392,7 @@ fn parse_source_with_processing(
         .as_ref()
         .map(|directory| directory.join(".compose-resolution-base"));
     let declaring = declaring.as_ref().and_then(|p| p.to_str()).unwrap_or(path);
-    let value: Value = serde_yaml::from_str(source).map_err(|error| {
-        compose_error(
-            "compose_parse",
-            format!("could not parse Compose YAML: {error}"),
-            Some(path),
-            "$",
-        )
-    })?;
+    let value = crate::yaml::parse_document(source, path)?;
     let root = mapping(&value, path, "$")?;
     reject_duplicate(root, path, "$")?;
     let include = root.get(Value::String("include".to_owned()));
@@ -2430,6 +2432,7 @@ fn parse_source_with_processing(
                         values,
                         options,
                         processing_deferred,
+                        0,
                     )?
                 };
             }
@@ -3271,14 +3274,8 @@ impl<'a> ExtendsTraversal<'a> {
                     children.push((key, declaring_path, current));
                     continue;
                 }
-                let value: Value = serde_yaml::from_str(&file.contents).map_err(|error| {
-                    compose_error(
-                        "compose_parse",
-                        format!("could not parse Compose YAML: {error}"),
-                        Some("<referenced Compose file>"),
-                        "$",
-                    )
-                })?;
+                let value =
+                    crate::yaml::parse_document(&file.contents, "<referenced Compose file>")?;
                 let root = mapping(&value, "<referenced Compose file>", "$")?;
                 reject_duplicate(root, "<referenced Compose file>", "$")?;
                 // Compose 5.6.1 ignores includes in extends targets: do not
@@ -3315,6 +3312,7 @@ impl<'a> ExtendsTraversal<'a> {
                     &self.values,
                     self.options,
                     &field,
+                    0,
                 )
                 .map_err(|error| {
                     compose_error(
@@ -3404,6 +3402,12 @@ fn parse_named_service(
         // Every key the source set is recorded, so a later merge can tell a
         // field the override omitted from one it set to the default.
         let mut declared = BTreeSet::new();
+        // `scale` and `deploy.replicas` are two spellings of one number. Both are
+        // read into locals and reconciled after the loop so the result does not
+        // depend on which key the document listed first, and a conflicting pair
+        // is refused rather than silently letting the last one win.
+        let mut scale_replicas = None;
+        let mut deploy_replicas = None;
         for (key, value) in service_map {
             let key = scalar_key(key, path, &service_path)?;
             declared.insert(key.clone());
@@ -3510,8 +3514,10 @@ fn parse_named_service(
                 // still what a `docker-compose.yml` in the wild uses, so both map
                 // onto the one replica count.
                 "scale" => {
-                    parsed.replicas =
+                    let replicas =
                         parse_replicas(value, path, &service_path, values, options.interpolation)?;
+                    parsed.replicas = replicas;
+                    scale_replicas = Some(replicas);
                     // Recorded under the model field name rather than the source
                     // key, so the merge consults one spelling.
                     declared.insert("replicas".to_owned());
@@ -3536,8 +3542,7 @@ fn parse_named_service(
                 "deploy" => {
                     let deploy = parse_deploy(value, path, &service_path)?;
                     if let Some(count) = deploy.replicas {
-                        parsed.replicas = count;
-                        declared.insert("replicas".to_owned());
+                        deploy_replicas = Some(count);
                     }
                     parsed.deploy = Some(deploy);
                 }
@@ -4053,6 +4058,24 @@ fn parse_named_service(
         // document. Requiring it per source would make the common pattern of a
         // base file plus a small override file impossible to express. The
         // requirement is enforced once, after the merge, in `validate_project`.
+        match (scale_replicas, deploy_replicas) {
+            (Some(scale), Some(deploy)) if scale != deploy => {
+                return Err(compose_error(
+                    "compose_conflicting_replicas",
+                    format!(
+                        "service replica count is declared twice with different values \
+                         (scale={scale}, deploy.replicas={deploy})"
+                    ),
+                    Some(path),
+                    &format!("{service_path}.scale"),
+                ));
+            }
+            (Some(replicas), Some(_) | None) | (None, Some(replicas)) => {
+                parsed.replicas = replicas;
+                declared.insert("replicas".to_owned());
+            }
+            (None, None) => {}
+        }
         parsed.image = image.unwrap_or_default();
         if parsed.image.is_empty() {
             declared.remove("image");
@@ -4093,7 +4116,16 @@ fn resolve_service_declarations(
     values: &InterpolationValues,
     options: &ComposeProjectOptions,
     defer_project_processing: bool,
+    depth: usize,
 ) -> Result<BTreeMap<String, PendingService>, ComposeError> {
+    if depth > MAX_EXTENDS_DEPTH {
+        return Err(compose_error(
+            "compose_load_limit",
+            "extends depth limit exceeded",
+            Some(path),
+            "$.services",
+        ));
+    }
     let mut result = declarations.services;
     if !declarations.extends.is_empty() {
         resolve_extends(
@@ -4103,6 +4135,7 @@ fn resolve_service_declarations(
             diagnostic,
             values,
             options,
+            depth,
         )?;
     }
     let mut services = result
@@ -5723,10 +5756,10 @@ fn parse_replicas(
             &format!("{service_path}.scale"),
         )
     })?;
-    if replicas == 0 || replicas > 10_000 {
+    if replicas == 0 || replicas > MAX_SERVICE_REPLICAS {
         return Err(compose_error(
             "compose_invalid_replicas",
-            "service replicas must be between 1 and 10000",
+            format!("service replicas must be between 1 and {MAX_SERVICE_REPLICAS}"),
             Some(path),
             &format!("{service_path}.scale"),
         ));
@@ -6369,9 +6402,10 @@ fn parse_ulimits(
 /// `mode: "1777"` is refused outright.
 ///
 /// The leading-zero form is a YAML 1.1 octal, which is what `go-yaml` — and so
-/// Compose — reads it as. `serde_yaml` implements YAML 1.2, where `0444` is the
-/// *string* `"0444"` rather than a number, so the octal has to be recognized here
-/// from the text the reader produced or `0444` would become the decimal 444.
+/// Compose — reads it as. The crate's YAML 1.2 reader keeps a leading-zero
+/// decimal such as `0444` as the *string* `"0444"` rather than resolving it to a
+/// number, so the octal is recognized here from the text the reader produced; a
+/// number would already have become the decimal 444.
 ///
 /// # Errors
 ///
@@ -6453,9 +6487,8 @@ fn parse_count(value: &Value, path: &str, field_path: &str) -> Result<i64, Compo
 /// prints `1.9e-06` (1900), where truncation would have printed `1.8999999e-06`.
 ///
 /// An exponent is read as part of the number because a YAML reader hands the
-/// same value over in either spelling: `0.0000019` reaches this function as
-/// `1.9e-6` from `serde_yaml`, and refusing that would refuse a document
-/// Compose accepts.
+/// same value over in either spelling: `0.0000019` can reach this function as
+/// `1.9e-6`, and refusing that would refuse a document Compose accepts.
 ///
 /// # Errors
 ///
@@ -6496,11 +6529,15 @@ pub(crate) fn parse_cpu_nanos(
             // to the nearest nano-CPU rather than dropping the remainder. Integer
             // division truncates, so the sign is reapplied afterwards instead of
             // being carried through the addition.
-            let divisor = power_of_ten(places);
+            let divisor =
+                power_of_ten(places).ok_or_else(|| invalid("it has too many decimal places"))?;
             let scaled = mantissa
                 .checked_mul(1_000_000_000)
                 .ok_or_else(|| invalid("it is larger than a 64-bit nano-CPU count"))?;
-            (scaled + divisor / 2) / divisor
+            scaled
+                .checked_add(divisor / 2)
+                .ok_or_else(|| invalid("it is larger than a 64-bit nano-CPU count"))?
+                / divisor
         }
         // A negative count of places is a positive exponent: the value is larger
         // than one, so there is no remainder to round away.
@@ -6508,7 +6545,7 @@ pub(crate) fn parse_cpu_nanos(
             let magnitude = places
                 .checked_neg()
                 .and_then(|places| u32::try_from(places).ok())
-                .map(power_of_ten)
+                .and_then(power_of_ten)
                 .ok_or_else(|| invalid("it is larger than a 64-bit nano-CPU count"))?;
             mantissa
                 .checked_mul(magnitude)
@@ -7023,36 +7060,106 @@ fn parse_extends_declaration(
 /// full, because neither needs a second source. A base named in another file is
 /// refused rather than silently ignored; the refusal names the field so the
 /// caller can put the base service in the same document instead.
+///
+/// The traversal is a single memoized depth-first walk. Every service is
+/// resolved once and cached, so a long or reverse-ordered chain costs linear
+/// work rather than rescanning and removing declarations on every step. A chain
+/// that loops back on itself is reported while it is walked, and both the depth
+/// and the number of merges are bounded.
 fn resolve_extends(
     services: &mut BTreeMap<String, PendingService>,
-    mut declarations: Vec<(String, ComposeExtends)>,
+    declarations: Vec<(String, ComposeExtends)>,
     path: &str,
     diagnostic: DiagnosticIdentity<'_>,
     values: &InterpolationValues,
     options: &ComposeProjectOptions,
+    depth: usize,
 ) -> Result<(), ComposeError> {
-    reject_extends_cycles(&declarations, diagnostic)?;
-    while !declarations.is_empty() {
-        // Resolve the referenced service first, independently of the YAML
-        // mapping order, so every link inherits the whole chain.
-        let index = declarations
-            .iter()
-            .position(|(_, extends)| {
-                extends.file.is_some()
-                    || extends.inline.is_some()
-                    || !declarations
-                        .iter()
-                        .any(|(name, _)| name == &extends.service)
-            })
-            .expect("cycles have already been rejected");
-        let (name, extends) = declarations.remove(index);
+    let declarations = declarations.into_iter().collect::<BTreeMap<_, _>>();
+    let mut traversal = LocalExtends {
+        services,
+        declarations: &declarations,
+        resolved: BTreeMap::new(),
+        active: Vec::new(),
+        steps: 0,
+        path,
+        diagnostic,
+        values,
+        options,
+        depth,
+    };
+    for name in declarations.keys() {
+        let _ = traversal.resolve(name)?;
+    }
+    for (name, service) in traversal.resolved {
+        services.insert(name, service);
+    }
+    Ok(())
+}
+
+struct LocalExtends<'a> {
+    services: &'a BTreeMap<String, PendingService>,
+    declarations: &'a BTreeMap<String, ComposeExtends>,
+    resolved: BTreeMap<String, PendingService>,
+    active: Vec<String>,
+    steps: usize,
+    path: &'a str,
+    diagnostic: DiagnosticIdentity<'a>,
+    values: &'a InterpolationValues,
+    options: &'a ComposeProjectOptions,
+    depth: usize,
+}
+
+impl LocalExtends<'_> {
+    fn resolve(&mut self, name: &str) -> Result<Option<PendingService>, ComposeError> {
+        if let Some(service) = self.resolved.get(name) {
+            return Ok(Some(service.clone()));
+        }
+        if self.active.iter().any(|active| active == name) {
+            let target = name.to_owned();
+            let mut chain = Vec::new();
+            for name in self.active.iter().chain(std::iter::once(&target)) {
+                let display = self
+                    .declarations
+                    .get(name)
+                    .map_or("<unknown>", |extends| extends.service_display.as_str());
+                chain.push(format!(
+                    "{}#services.{name} (extends.service={display})",
+                    self.diagnostic.0
+                ));
+            }
+            return Err(compose_error(
+                "compose_extends_cycle",
+                format!("extends cycle: {}", chain.join(" -> ")),
+                Some(self.diagnostic.0),
+                &format!("$.services.{name}.extends.service"),
+            ));
+        }
+        let Some(extends) = self.declarations.get(name).cloned() else {
+            return Ok(self.services.get(name).cloned());
+        };
+        self.active.push(name.to_owned());
+        let result = self.resolve_declaration(name, &extends);
+        self.active.pop();
+        let service = result?;
+        if let Some(service) = &service {
+            self.resolved.insert(name.to_owned(), service.clone());
+        }
+        Ok(service)
+    }
+
+    fn resolve_declaration(
+        &mut self,
+        name: &str,
+        extends: &ComposeExtends,
+    ) -> Result<Option<PendingService>, ComposeError> {
         let service_path = format!("$.services.{name}.extends");
         let mut base = match (&extends.file, &extends.inline) {
             (Some(_), _) => {
                 return Err(compose_error(
                     "compose_extends_requires_explicit_loader",
                     "a referenced Compose file requires an explicit loader",
-                    Some(diagnostic.0),
+                    Some(self.diagnostic.0),
                     &service_path,
                 ));
             }
@@ -7060,29 +7167,39 @@ fn resolve_extends(
             // inline base gets the same parsing, the same validation, and the
             // same normalization as a service written at the top level.
             (None, Some(fields)) => inline_base_service(
-                &name,
+                name,
                 fields,
-                path,
-                diagnostic,
-                values,
-                options,
+                self.path,
+                self.diagnostic,
+                self.values,
+                self.options,
                 &service_path,
+                self.depth.saturating_add(1),
             )?,
-            (None, None) => services.get(&extends.service).cloned().ok_or_else(|| {
+            (None, None) => self.resolve(&extends.service)?.ok_or_else(|| {
                 compose_error(
                     "compose_unknown_extends_service",
                     format!(
                         "service '{name}' extends undeclared service {}",
                         extends.service_display
                     ),
-                    Some(diagnostic.0),
+                    Some(self.diagnostic.0),
                     &format!("{service_path}.service"),
                 )
             })?,
         };
-        let Some(current) = services.get(&name).cloned() else {
-            continue;
+        let Some(current) = self.services.get(name).cloned() else {
+            return Ok(None);
         };
+        self.steps += 1;
+        if self.steps > MAX_EXTENDS_STEPS {
+            return Err(compose_error(
+                "compose_load_limit",
+                "extends work limit exceeded",
+                Some(self.diagnostic.0),
+                &service_path,
+            ));
+        }
         // The base is the thing being merged *over*: the extending service's own
         // fields win, which is the rule Docker applies and the reason an override
         // can narrow what it inherits. Measured on 29.8, a service that extends a
@@ -7092,51 +7209,8 @@ fn resolve_extends(
         // leaving it in the declared set would let a later merge think a second
         // file set an `extends` key that no longer exists.
         base.service.declared.remove("extends");
-        services.insert(name, base);
+        Ok(Some(base))
     }
-    Ok(())
-}
-
-/// Refuses a chain of `extends` that loops back on itself.
-///
-/// Two services extending each other has no base, and resolving it in place
-/// would produce a service that silently holds whichever declaration was applied
-/// first. The walk is bounded by the number of declarations rather than by a
-/// fixed depth so a long, legitimate chain is not mistaken for a loop.
-fn reject_extends_cycles(
-    declarations: &[(String, ComposeExtends)],
-    diagnostic: DiagnosticIdentity<'_>,
-) -> Result<(), ComposeError> {
-    let path = diagnostic.0;
-    let bases = declarations
-        .iter()
-        .filter(|(_, extends)| extends.file.is_none() && extends.inline.is_none())
-        .map(|(name, extends)| (name.as_str(), extends))
-        .collect::<BTreeMap<_, _>>();
-    for start in bases.keys() {
-        let start = *start;
-        let mut current = start;
-        let mut chain = Vec::new();
-        for _ in 0..bases.len() {
-            let Some(extends) = bases.get(current) else {
-                break;
-            };
-            chain.push(format!(
-                "{path}#services.{current} (extends.service={})",
-                extends.service_display
-            ));
-            if extends.service == start {
-                return Err(compose_error(
-                    "compose_extends_cycle",
-                    format!("extends cycle: {}", chain.join(" -> ")),
-                    Some(path),
-                    &format!("$.services.{current}.extends.service"),
-                ));
-            }
-            current = &extends.service;
-        }
-    }
-    Ok(())
 }
 
 /// Reads an inline `extends` base as a normalized service.
@@ -7146,6 +7220,7 @@ fn reject_extends_cycles(
 /// implementation of "what a service key means" in this crate. The wrapper's
 /// service name is the extending service's, which keeps diagnostics pointed at
 /// the service the author wrote.
+#[allow(clippy::too_many_arguments)]
 fn inline_base_service(
     name: &str,
     fields: &Mapping,
@@ -7154,6 +7229,7 @@ fn inline_base_service(
     values: &InterpolationValues,
     options: &ComposeProjectOptions,
     service_path: &str,
+    depth: usize,
 ) -> Result<PendingService, ComposeError> {
     let mut wrapper = Mapping::new();
     wrapper.insert(
@@ -7161,16 +7237,24 @@ fn inline_base_service(
         Value::Mapping(fields.clone()),
     );
     let declarations = parse_services(&Value::Mapping(wrapper), path, diagnostic, values, options)?;
-    resolve_service_declarations(declarations, path, diagnostic, values, options, false)?
-        .remove(name)
-        .ok_or_else(|| {
-            compose_error(
-                "compose_invalid_extends",
-                format!("service '{name}' has an empty extends declaration"),
-                Some(diagnostic.0),
-                service_path,
-            )
-        })
+    resolve_service_declarations(
+        declarations,
+        path,
+        diagnostic,
+        values,
+        options,
+        false,
+        depth,
+    )?
+    .remove(name)
+    .ok_or_else(|| {
+        compose_error(
+            "compose_invalid_extends",
+            format!("service '{name}' has an empty extends declaration"),
+            Some(diagnostic.0),
+            service_path,
+        )
+    })
 }
 
 /// Parses a `deploy` declaration down to the parts that mean something here.
@@ -7193,14 +7277,23 @@ fn parse_deploy(
         match key.as_str() {
             "replicas" => {
                 let count = scalar(value, path, &entry)?;
-                parsed.replicas = Some(count.trim().parse::<u32>().map_err(|_| {
+                let count = count.trim().parse::<u32>().map_err(|_| {
                     compose_error(
                         "compose_invalid_deploy",
                         "deploy replicas must be a whole number",
                         Some(path),
                         &entry,
                     )
-                })?);
+                })?;
+                if count == 0 || count > MAX_SERVICE_REPLICAS {
+                    return Err(compose_error(
+                        "compose_invalid_deploy",
+                        format!("deploy replicas must be between 1 and {MAX_SERVICE_REPLICAS}"),
+                        Some(path),
+                        &entry,
+                    ));
+                }
+                parsed.replicas = Some(count);
             }
             "replace" => {
                 parsed.replace = parse_bool(value, path, service_path, "replace")?;
@@ -7548,7 +7641,9 @@ pub fn parse_duration_nanos(
         let scaled = mantissa
             .checked_mul(multiplier)
             .ok_or_else(|| invalid("it is larger than a 64-bit nanosecond count"))?;
-        let term = scaled / power_of_ten(places);
+        let divisor = power_of_ten(places)
+            .ok_or_else(|| invalid("it is larger than a 64-bit nanosecond count"))?;
+        let term = scaled / divisor;
         total = total
             .checked_add(term)
             .ok_or_else(|| invalid("it is larger than a 64-bit nanosecond count"))?;
@@ -7598,8 +7693,12 @@ fn decimal(value: &str) -> Option<(i128, u32)> {
 }
 
 /// Ten to a small power, for the decimal places a value carried.
-fn power_of_ten(places: u32) -> i128 {
-    10_i128.checked_pow(places).unwrap_or(i128::MAX)
+///
+/// Returns `None` when `10^places` does not fit an `i128`, so a value with an
+/// absurd number of decimal places is rejected instead of silently saturating to
+/// `i128::MAX` and producing a wrong count.
+fn power_of_ten(places: u32) -> Option<i128> {
+    10_i128.checked_pow(places)
 }
 
 /// Splits a duration's unit from the rest of the string.
@@ -7667,7 +7766,8 @@ pub fn parse_size_bytes(value: &str, field_path: &str, path: &str) -> Result<i64
     let scaled = mantissa
         .checked_mul(multiplier)
         .ok_or_else(|| invalid("it is larger than a 64-bit byte count"))?;
-    let bytes = scaled / power_of_ten(places);
+    let divisor = power_of_ten(places).ok_or_else(|| invalid("it has too many decimal places"))?;
+    let bytes = scaled / divisor;
     i64::try_from(bytes).map_err(|_| invalid("it is larger than a 64-bit byte count"))
 }
 
@@ -8922,7 +9022,35 @@ fn apply_profiles(
     Ok(())
 }
 
-fn dependency_order(
+/// Validates a stored dependency order against the declared services.
+///
+/// `ComposeProject` is public and deserializable, so `dependency_order` can be
+/// stale or hand-edited. A name the project does not declare, or a repeated
+/// name, is a stable error here rather than a panic in the planner or binder.
+pub(crate) fn validate_dependency_order(project: &ComposeProject) -> Result<(), ComposeError> {
+    let mut seen = BTreeSet::new();
+    for name in &project.dependency_order {
+        if !project.services.contains_key(name) {
+            return Err(compose_error(
+                "compose_plan_order",
+                "the stored dependency order names an undeclared service",
+                None,
+                "$.dependency_order",
+            ));
+        }
+        if !seen.insert(name) {
+            return Err(compose_error(
+                "compose_plan_order",
+                "the stored dependency order repeats a service",
+                None,
+                "$.dependency_order",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn dependency_order(
     services: &BTreeMap<String, ComposeProjectService>,
 ) -> Result<Vec<String>, ComposeError> {
     let mut indegree = services

@@ -14,6 +14,12 @@ use crate::policy::{
 
 const MAX_EXPANSION_DEPTH: usize = 32;
 
+/// Maximum include nesting the lightweight resolver will follow.
+const MAX_INCLUDE_DEPTH: usize = 64;
+
+/// Maximum documents the lightweight resolver will expand in one resolution.
+const MAX_INCLUDE_WORK: usize = 4096;
+
 /// A fully expanded, daemon-free Compose document.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResolvedComposeDocument {
@@ -58,9 +64,9 @@ impl ResolvedComposeDocument {
     ///
     /// # Errors
     ///
-    /// Returns an error if the model cannot be represented by `serde_yaml`.
-    pub fn to_yaml(&self) -> Result<String, serde_yaml::Error> {
-        serde_yaml::to_string(self)
+    /// Returns an error if the model cannot be represented as YAML.
+    pub fn to_yaml(&self) -> Result<String, ComposeError> {
+        crate::yaml::to_yaml(self)
     }
 }
 
@@ -115,9 +121,17 @@ impl ComposeResolver {
 
         let mut merged = None;
         let mut ancestors = Vec::new();
+        let mut work = 0_usize;
         for document in documents {
-            let expanded =
-                resolve_document(document, values, policy, included_documents, &mut ancestors)?;
+            let expanded = resolve_document(
+                document,
+                values,
+                policy,
+                included_documents,
+                &mut ancestors,
+                0,
+                &mut work,
+            )?;
             merged = Some(merge_documents(merged, expanded, policy.merge)?);
         }
         let document = merged.ok_or_else(|| {
@@ -178,7 +192,26 @@ fn resolve_document(
     policy: ComposePolicy,
     included_documents: &BTreeMap<String, ComposeDocument>,
     ancestors: &mut Vec<String>,
+    depth: usize,
+    work: &mut usize,
 ) -> Result<ComposeDocument, ComposeError> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(ComposeError::new(
+            "compose_load_limit",
+            "include nesting is too deep",
+            None,
+            "$.include",
+        ));
+    }
+    *work = work.saturating_add(1);
+    if *work > MAX_INCLUDE_WORK {
+        return Err(ComposeError::new(
+            "compose_load_limit",
+            "include expansion limit exceeded",
+            None,
+            "$.include",
+        ));
+    }
     document.validate()?;
 
     if !document.include.is_empty() && policy.include == IncludePolicy::Reject {
@@ -210,7 +243,15 @@ fn resolve_document(
             ));
         };
         ancestors.push(include_path);
-        let expanded = resolve_document(included, values, policy, included_documents, ancestors);
+        let expanded = resolve_document(
+            included,
+            values,
+            policy,
+            included_documents,
+            ancestors,
+            depth + 1,
+            work,
+        );
         ancestors.pop();
         merged = Some(merge_documents(merged, expanded?, policy.merge)?);
     }

@@ -114,7 +114,7 @@ pub struct ComposePolicyViolation {
 }
 
 /// Explicit gates for operations that can expose the host or daemon.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ComposePlanPolicy {
     /// Permit bind mounts from the host.
     pub allow_host_paths: bool,
@@ -132,21 +132,24 @@ pub struct ComposePlanPolicy {
     pub allow_docker_socket_mounts: bool,
 }
 
-impl Default for ComposePlanPolicy {
-    fn default() -> Self {
+impl ComposePlanPolicy {
+    /// Returns the most restrictive policy: every host-impacting gate is closed.
+    ///
+    /// This is the same value as [`Self::default`]; it exists so a caller can
+    /// spell the intent at a call site that also names a permissive policy.
+    #[must_use]
+    pub const fn strict() -> Self {
         Self {
             allow_host_paths: false,
             allow_devices: false,
             allow_privileged_services: false,
             allow_published_ports: false,
-            allow_image_pulls: true,
+            allow_image_pulls: false,
             allow_build_contexts: false,
             allow_docker_socket_mounts: false,
         }
     }
-}
 
-impl ComposePlanPolicy {
     /// Returns a policy with every host-impacting gate explicitly enabled.
     #[must_use]
     pub const fn permissive() -> Self {
@@ -168,6 +171,10 @@ impl ComposePlanPolicy {
             && !self.allow_image_pulls)
             || (operation.intent.contains_key("hostPath") && !self.allow_host_paths)
             || (operation.intent.contains_key("device") && !self.allow_devices)
+            // Every host-escape marker below is emitted by `service_intent` and
+            // gated together: privileged mode, capabilities, security options,
+            // host-shared namespaces, a user namespace, a parent cgroup, and
+            // inherited container volumes all widen what a container can reach.
             || (operation.intent.contains_key("privileged") && !self.allow_privileged_services)
             || (operation.intent.contains_key("publishedPort") && !self.allow_published_ports)
             || (operation.intent.contains_key("buildContext") && !self.allow_build_contexts)
@@ -195,6 +202,10 @@ pub struct ComposePlanOptions {
     /// Create the implicit `<project>_default` network required by services
     /// that declare no network.
     pub default_network: bool,
+    /// Remove named volumes during teardown. Compose leaves them alone unless
+    /// `down --volumes` is asked for, so this is an explicit lifecycle choice
+    /// rather than something a teardown plan does by default.
+    pub remove_volumes: bool,
     /// Explicit policy gates.
     pub policy: ComposePlanPolicy,
 }
@@ -206,7 +217,14 @@ impl Default for ComposePlanOptions {
             start_services: true,
             include_down_operations: false,
             default_network: false,
-            policy: ComposePlanPolicy::default(),
+            remove_volumes: false,
+            // Requesting pulls is the opt-in: the policy field itself defaults
+            // closed, and this options value is what says the caller wants the
+            // pull operations the flag above asks for.
+            policy: ComposePlanPolicy {
+                allow_image_pulls: true,
+                ..ComposePlanPolicy::strict()
+            },
         }
     }
 }
@@ -220,6 +238,7 @@ impl ComposePlanOptions {
             start_services: false,
             include_down_operations: false,
             default_network: false,
+            remove_volumes: false,
             policy: ComposePlanPolicy {
                 allow_host_paths: false,
                 allow_devices: false,
@@ -233,6 +252,10 @@ impl ComposePlanOptions {
     }
 
     /// Creates options for a teardown plan.
+    ///
+    /// A teardown plan contains only removals: creation and build gates cannot
+    /// block it, because it never plans a creation or build operation. Named
+    /// volumes are kept unless [`Self::with_volume_removal`] asks for them.
     #[must_use]
     pub const fn down() -> Self {
         Self {
@@ -240,15 +263,8 @@ impl ComposePlanOptions {
             start_services: false,
             include_down_operations: true,
             default_network: false,
-            policy: ComposePlanPolicy {
-                allow_host_paths: false,
-                allow_devices: false,
-                allow_privileged_services: false,
-                allow_published_ports: false,
-                allow_image_pulls: false,
-                allow_build_contexts: false,
-                allow_docker_socket_mounts: false,
-            },
+            remove_volumes: false,
+            policy: ComposePlanPolicy::strict(),
         }
     }
 
@@ -261,6 +277,16 @@ impl ComposePlanOptions {
     #[must_use]
     pub const fn with_default_network(mut self, enabled: bool) -> Self {
         self.default_network = enabled;
+        self
+    }
+
+    /// Enables or disables named-volume removal during teardown.
+    ///
+    /// `down()` keeps volumes, matching `docker compose down`; pass `true` when
+    /// the caller means `down --volumes`.
+    #[must_use]
+    pub const fn with_volume_removal(mut self, enabled: bool) -> Self {
+        self.remove_volumes = enabled;
         self
     }
 
@@ -303,7 +329,7 @@ impl ComposePlan {
     /// Serializes the plan as YAML.
     #[must_use]
     pub fn to_yaml(&self) -> String {
-        serde_yaml::to_string(self).expect("Compose plan must serialize")
+        crate::yaml::to_yaml(self).expect("Compose plan must serialize")
     }
 }
 
@@ -324,142 +350,25 @@ impl ComposePlanner {
         let config_json = render_config(project, true, &ComposeRenderOptions::default());
         let configuration_digest = digest(&config_json);
         let mut operations = Vec::new();
-
-        // Compose attaches every service without a declared network to
-        // `<project>_default`. The network is planned first so creation,
-        // rollback, and teardown order stay deterministic.
-        if options.default_network && project.uses_default_network() {
-            add_operation(
-                &mut operations,
-                operation(
-                    "network",
-                    ComposePlanOperationKind::CreateNetwork,
-                    project.default_network_name(),
-                    resource_labels(project, None, &configuration_digest, &BTreeMap::new()),
-                    BTreeMap::new(),
-                ),
-                options.policy,
-            )?;
-        }
-        for (key, resource) in &project.networks {
-            if resource.external || (options.default_network && key == COMPOSE_DEFAULT_NETWORK_KEY)
-            {
-                continue;
-            }
-            let name = project.resource_name(key, true);
-            let labels = resource_labels(project, None, &configuration_digest, &resource.labels);
-            let intent = resource_intent(resource.driver.as_deref());
-            add_operation(
-                &mut operations,
-                operation(
-                    "network",
-                    ComposePlanOperationKind::CreateNetwork,
-                    name,
-                    labels,
-                    intent,
-                ),
-                options.policy,
-            )?;
-        }
-        for (key, resource) in &project.volumes {
-            if resource.external {
-                continue;
-            }
-            let name = project.resource_name(key, false);
-            let labels = resource_labels(project, None, &configuration_digest, &resource.labels);
-            let intent = resource_intent(resource.driver.as_deref());
-            add_operation(
-                &mut operations,
-                operation(
-                    "volume",
-                    ComposePlanOperationKind::CreateVolume,
-                    name,
-                    labels,
-                    intent,
-                ),
-                options.policy,
-            )?;
-        }
-
-        for service_name in &project.dependency_order {
-            let service = project
-                .service(service_name)
-                .expect("dependency order only contains declared services");
-            let labels = resource_labels(
-                project,
-                Some(service_name),
-                &configuration_digest,
-                &service.labels,
-            );
-            if options.pull_images
-                && !matches!(service.pull_policy.as_deref(), Some("never" | "build"))
-            {
-                let mut intent = BTreeMap::new();
-                if let Some(policy) = &service.pull_policy {
-                    intent.insert("pull_policy".to_owned(), policy.clone());
-                }
-                add_operation(
-                    &mut operations,
-                    operation(
-                        "pull",
-                        ComposePlanOperationKind::PullImage,
-                        service.image.clone(),
-                        labels.clone(),
-                        intent,
-                    ),
-                    options.policy,
-                )?;
-            }
-            if let Some(build) = &service.build {
-                let mut intent = build_intent(build);
-                intent.insert("service".to_owned(), service_name.clone());
-                add_operation(
-                    &mut operations,
-                    operation(
-                        "build",
-                        ComposePlanOperationKind::BuildImage,
-                        service.image.clone(),
-                        labels.clone(),
-                        intent,
-                    ),
-                    options.policy,
-                )?;
-            }
-            for replica in 1..=service.replicas {
-                let name = project.container_name(service_name, replica);
-                let intent = service_intent(service);
-                add_operation(
-                    &mut operations,
-                    operation(
-                        "container",
-                        ComposePlanOperationKind::CreateContainer,
-                        name.clone(),
-                        labels.clone(),
-                        intent,
-                    ),
-                    options.policy,
-                )?;
-                if options.start_services {
-                    add_operation(
-                        &mut operations,
-                        operation(
-                            "start",
-                            ComposePlanOperationKind::StartContainer,
-                            name,
-                            labels.clone(),
-                            BTreeMap::new(),
-                        ),
-                        options.policy,
-                    )?;
-                }
-            }
-        }
+        // The order is recomputed rather than trusted: `ComposeProject` is
+        // deserializable and its `dependency_order` is public, so a stale order
+        // must become an error here rather than a panic or a mis-ordered plan.
+        crate::project::validate_dependency_order(project)?;
+        let dependency_order = crate::project::dependency_order(&project.services)?;
 
         if options.include_down_operations {
-            for service_name in project.dependency_order.iter().rev() {
-                let service = project
-                    .service(service_name)
-                    .expect("dependency order only contains declared services");
+            // Teardown is planned from the model alone. Creation and build gates
+            // are never consulted, so a document whose creation policy is denied
+            // can still be torn down.
+            for service_name in dependency_order.iter().rev() {
+                let service = project.service(service_name).ok_or_else(|| {
+                    ComposeError::new(
+                        "compose_plan_order",
+                        "the service dependency order names an undeclared service",
+                        None,
+                        "$.plan",
+                    )
+                })?;
                 let labels = resource_labels(
                     project,
                     Some(service_name),
@@ -511,21 +420,161 @@ impl ComposePlanner {
                     options.policy,
                 )?;
             }
-            for (key, resource) in project.volumes.iter().rev() {
-                if resource.external {
-                    continue;
+            if options.remove_volumes {
+                for (key, resource) in project.volumes.iter().rev() {
+                    if resource.external {
+                        continue;
+                    }
+                    add_operation(
+                        &mut operations,
+                        operation(
+                            "remove-volume",
+                            ComposePlanOperationKind::RemoveVolume,
+                            project.resource_name(key, false),
+                            resource_labels(project, None, &configuration_digest, &resource.labels),
+                            BTreeMap::new(),
+                        ),
+                        options.policy,
+                    )?;
                 }
+            }
+        } else {
+            // Compose attaches every service without a declared network to
+            // `<project>_default`. The network is planned first so creation,
+            // rollback, and teardown order stay deterministic.
+            if options.default_network && project.uses_default_network() {
                 add_operation(
                     &mut operations,
                     operation(
-                        "remove-volume",
-                        ComposePlanOperationKind::RemoveVolume,
-                        project.resource_name(key, false),
-                        resource_labels(project, None, &configuration_digest, &resource.labels),
+                        "network",
+                        ComposePlanOperationKind::CreateNetwork,
+                        project.default_network_name(),
+                        resource_labels(project, None, &configuration_digest, &BTreeMap::new()),
                         BTreeMap::new(),
                     ),
                     options.policy,
                 )?;
+            }
+            for (key, resource) in &project.networks {
+                if resource.external
+                    || (options.default_network && key == COMPOSE_DEFAULT_NETWORK_KEY)
+                {
+                    continue;
+                }
+                let name = project.resource_name(key, true);
+                let labels =
+                    resource_labels(project, None, &configuration_digest, &resource.labels);
+                let intent = resource_intent(resource.driver.as_deref());
+                add_operation(
+                    &mut operations,
+                    operation(
+                        "network",
+                        ComposePlanOperationKind::CreateNetwork,
+                        name,
+                        labels,
+                        intent,
+                    ),
+                    options.policy,
+                )?;
+            }
+            for (key, resource) in &project.volumes {
+                if resource.external {
+                    continue;
+                }
+                let name = project.resource_name(key, false);
+                let labels =
+                    resource_labels(project, None, &configuration_digest, &resource.labels);
+                let intent = resource_intent(resource.driver.as_deref());
+                add_operation(
+                    &mut operations,
+                    operation(
+                        "volume",
+                        ComposePlanOperationKind::CreateVolume,
+                        name,
+                        labels,
+                        intent,
+                    ),
+                    options.policy,
+                )?;
+            }
+
+            for service_name in &dependency_order {
+                let service = project.service(service_name).ok_or_else(|| {
+                    ComposeError::new(
+                        "compose_plan_order",
+                        "the service dependency order names an undeclared service",
+                        None,
+                        "$.plan",
+                    )
+                })?;
+                let labels = resource_labels(
+                    project,
+                    Some(service_name),
+                    &configuration_digest,
+                    &service.labels,
+                );
+                if options.pull_images
+                    && !matches!(service.pull_policy.as_deref(), Some("never" | "build"))
+                {
+                    let mut intent = BTreeMap::new();
+                    if let Some(policy) = &service.pull_policy {
+                        intent.insert("pull_policy".to_owned(), policy.clone());
+                    }
+                    add_operation(
+                        &mut operations,
+                        operation(
+                            "pull",
+                            ComposePlanOperationKind::PullImage,
+                            service.image.clone(),
+                            labels.clone(),
+                            intent,
+                        ),
+                        options.policy,
+                    )?;
+                }
+                if let Some(build) = &service.build {
+                    let mut intent = build_intent(build);
+                    intent.insert("service".to_owned(), service_name.clone());
+                    add_operation(
+                        &mut operations,
+                        operation(
+                            "build",
+                            ComposePlanOperationKind::BuildImage,
+                            service.image.clone(),
+                            labels.clone(),
+                            intent,
+                        ),
+                        options.policy,
+                    )?;
+                }
+                for replica in 1..=service.replicas {
+                    let name = project.container_name(service_name, replica);
+                    let intent = service_intent(service);
+                    add_operation(
+                        &mut operations,
+                        operation(
+                            "container",
+                            ComposePlanOperationKind::CreateContainer,
+                            name.clone(),
+                            labels.clone(),
+                            intent,
+                        ),
+                        options.policy,
+                    )?;
+                    if options.start_services {
+                        add_operation(
+                            &mut operations,
+                            operation(
+                                "start",
+                                ComposePlanOperationKind::StartContainer,
+                                name,
+                                labels.clone(),
+                                BTreeMap::new(),
+                            ),
+                            options.policy,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -538,11 +587,26 @@ impl ComposePlanner {
     }
 }
 
+/// Maximum number of operations one plan may contain.
+///
+/// A plan is materialized in memory before it is returned, so the cap is
+/// checked as each operation is appended: a project with a very large replica
+/// count fails before the vector grows without bound.
+pub(crate) const MAX_COMPOSE_PLAN_OPERATIONS: usize = 100_000;
+
 fn add_operation(
     operations: &mut Vec<ComposePlanOperation>,
     operation: ComposePlanOperation,
     policy: ComposePlanPolicy,
 ) -> Result<(), ComposeError> {
+    if operations.len() >= MAX_COMPOSE_PLAN_OPERATIONS {
+        return Err(ComposeError::new(
+            "compose_plan_limit",
+            format!("a plan may contain at most {MAX_COMPOSE_PLAN_OPERATIONS} operations"),
+            None,
+            "$.plan",
+        ));
+    }
     if let Some(violation) = policy.evaluate(&operation) {
         return Err(ComposeError::new(
             violation.code,
@@ -647,14 +711,44 @@ fn service_intent(service: &crate::ComposeProjectService) -> BTreeMap<String, St
         intent.insert("hostPath".to_owned(), "true".to_owned());
     }
     if service.volumes.iter().any(|mount| {
-        mount
-            .source
-            .as_deref()
-            .is_some_and(|source| matches!(source, "/var/run/docker.sock" | "/run/docker.sock"))
+        mount.kind == ComposeMountKind::Bind
+            && mount.source.as_deref().is_some_and(exposes_runtime_socket)
     }) {
         intent.insert("dockerSocket".to_owned(), "true".to_owned());
     }
-    if service.privileged {
+    // `devices`, cgroup device rules, and a GPU/device reservation are the three
+    // ways a service asks for a host device. Without this marker `allow_devices:
+    // false` had nothing to look at and let every one of them through.
+    let requests_devices = !service.devices.is_empty()
+        || !service.device_cgroup_rules.is_empty()
+        || service
+            .deploy
+            .as_ref()
+            .is_some_and(|deploy| deploy.reservations.contains_key("devices"));
+    if requests_devices {
+        intent.insert("device".to_owned(), "true".to_owned());
+    }
+    // Everything else that widens what the container can reach is one gate. A
+    // single marker keeps the policy check in one place while covering privileges,
+    // capabilities, security options, host namespaces, user namespaces, a parent
+    // cgroup, and volumes inherited from another container.
+    let escapes_host = service.privileged
+        || !service.cap_add.is_empty()
+        || !service.security_opt.is_empty()
+        || is_host_namespace(service.pid.as_deref())
+        || is_host_namespace(service.network_mode.as_deref())
+        || is_host_namespace(service.ipc.as_deref())
+        || is_host_namespace(service.uts.as_deref())
+        || service
+            .userns_mode
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || service
+            .cgroup_parent
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || !service.volumes_from.is_empty();
+    if escapes_host {
         intent.insert("privileged".to_owned(), "true".to_owned());
     }
     if service.build.is_some() {
@@ -668,6 +762,70 @@ fn service_intent(service: &crate::ComposeProjectService) -> BTreeMap<String, St
         intent.insert("tmpfs".to_owned(), "true".to_owned());
     }
     intent
+}
+
+fn is_host_namespace(value: Option<&str>) -> bool {
+    value == Some("host")
+}
+
+/// Container-runtime sockets a bind mount could expose to the service.
+///
+/// Docker, Podman, nerdctl, and containerd each place a privileged control
+/// socket in one of two directories. A mount of any of them hands the container
+/// the same authority the daemon has.
+const RUNTIME_SOCKETS: &[&str] = &[
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/var/run/podman/podman.sock",
+    "/run/podman/podman.sock",
+    "/var/run/nerdctl/nerdctl.sock",
+    "/run/nerdctl/nerdctl.sock",
+    "/var/run/containerd/containerd.sock",
+    "/run/containerd/containerd.sock",
+];
+
+/// Lexically canonicalizes an absolute container path.
+///
+/// Empty and `.` components are dropped, `..` pops, and a trailing slash is
+/// removed without touching the filesystem. Returns `None` for a relative path,
+/// which cannot name the runtime socket without a mount namespace the crate does
+/// not model.
+fn canonical_container_path(source: &str) -> Option<String> {
+    if !source.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in source.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// Whether a bind source names, or contains, a container-runtime socket.
+///
+/// The source is canonicalized first, so `//`, `.`, `..`, and a trailing slash
+/// cannot spell the same mount in a way the literal comparison misses. A parent
+/// directory such as `/`, `/var`, `/var/run`, or `/run` is also flagged, because
+/// mounting it exposes the socket beneath it.
+fn exposes_runtime_socket(source: &str) -> bool {
+    let Some(canonical) = canonical_container_path(source) else {
+        return false;
+    };
+    RUNTIME_SOCKETS.iter().any(|socket| {
+        if canonical == "/" {
+            return true;
+        }
+        canonical == *socket
+            || socket
+                .strip_prefix(&canonical)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 /// Renders the normalized project as canonical, secret-safe JSON.
@@ -2958,7 +3116,7 @@ fn sensitive_name(value: &str) -> bool {
     .any(|needle| value.contains(needle))
 }
 
-fn digest(value: &str) -> String {
+pub(crate) fn digest(value: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(value.as_bytes());
     hasher

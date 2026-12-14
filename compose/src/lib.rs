@@ -62,6 +62,7 @@ mod runtime;
 mod template;
 #[cfg(feature = "templates")]
 mod values;
+mod yaml;
 
 pub use environment::{Environment as PlatformEnvironment, Platform};
 

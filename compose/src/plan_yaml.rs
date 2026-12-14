@@ -16,11 +16,13 @@
 //!   assert. That is why the choice is a property of the shared dependency rather
 //!   than something one crate opts into.
 //! * **A sequence is indented under its key.** Docker prints `volumes:` and then
-//!   `  - type: bind`; `serde_yaml` prints the dash in the key's own column.
+//!   `  - type: bind`; a generic YAML emitter prints the dash in the key's own
+//!   column.
 //! * **A scalar is quoted only when a plain one would be read as something
 //!   else.** Docker writes `alpine:3.20` and `unless-stopped` bare, `"1"`,
 //!   `"true"`, `"9000"` and `"8080"` in double quotes, and `'yes'`, `'a: b'`,
-//!   `'{x}'` in single quotes. `serde_yaml` uses `'` for all three cases.
+//!   `'{x}'` in single quotes. A generic YAML emitter uses `'` for all three
+//!   cases.
 //!
 //! The quoting rules are reproduced as measured rather than as derived from a
 //! specification, because Docker's choice is not a single rule. A string that
@@ -345,8 +347,8 @@ fn write_value(out: &mut String, column: &mut usize, value: &OrderedValue, inden
             write_map(out, column, map, indent + INDENT);
         }
         OrderedValue::Sequence(values) => {
-            // The dash is indented under its key. This is the difference from
-            // `serde_yaml`, which puts the dash in the key's own column.
+            // The dash is indented under its key. This is the difference from a
+            // generic YAML emitter, which puts the dash in the key's own column.
             out.push('\n');
             write_sequence(out, column, values, indent + INDENT);
         }

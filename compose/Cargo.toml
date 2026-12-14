@@ -36,9 +36,9 @@ neotales-env = "0.1"
 neotales-gotmpl = { version = "0.1", optional = true }
 neotales-sprig = { version = "0.1", optional = true }
 indexmap.workspace = true
+saphyr-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_yaml.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]

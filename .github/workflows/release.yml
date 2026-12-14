@@ -165,16 +165,15 @@ jobs:
 
       # `cargo audit` reads no config file. An advisory ignore lives in
       # deny.toml with its reason and delete condition, and has to be repeated
-      # here as `--ignore RUSTSEC-XXXX-YYYY`. RUSTSEC-2024-0449 is the
-      # `serde_yaml`/`unsafe-libyaml` entry in deny.toml, ignored until that
-      # parser leaves the graph in Wave 2E. Keep this list synced with
-      # deny.toml, and do not add a third to make a red build green: fix it, or
-      # write the reason and the delete condition in deny.toml first.
+      # here as `--ignore RUSTSEC-XXXX-YYYY`. There are no ignores today. Keep
+      # this list synced with deny.toml, and do not add one to make a red build
+      # green: fix it, or write the reason and the delete condition in deny.toml
+      # first.
       #
       # `--deny yanked` matches `yanked = "deny"` in deny.toml, so a tagged
       # lockfile that keeps a yanked crate in the graph cannot publish.
       - name: Check the lockfile against the advisory database
-        run: cargo audit --ignore RUSTSEC-2024-0449 --deny yanked
+        run: cargo audit --deny yanked
 
       - name: Check advisories, licences, bans, and sources
         run: cargo deny --locked check

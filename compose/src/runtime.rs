@@ -16,6 +16,12 @@
 
 use std::collections::BTreeMap;
 
+/// Maximum number of container specs one runtime binding may materialize.
+const MAX_RUNTIME_CONTAINERS: usize = 100_000;
+
+/// Maximum aggregate bytes of materialized container specs.
+const MAX_RUNTIME_SPEC_BYTES: usize = 64 * 1024 * 1024;
+
 use crate::{
     COMPOSE_CONFIG_DIGEST_LABEL,
     COMPOSE_CONTAINER_NUMBER_LABEL,
@@ -370,6 +376,55 @@ impl ComposeRuntime {
                 "$.name",
             ));
         }
+        // The plan's digest has to describe this project, and its rendered
+        // configuration has to be the document that digest was taken over. Copying
+        // either from the plan without checking would let a mismatched plan label
+        // every created resource with a digest of a different configuration.
+        let expected_digest = crate::ComposeConfigRenderer::digest(project);
+        if plan.configuration_digest != expected_digest
+            || crate::plan::digest(&plan.config_json) != plan.configuration_digest
+        {
+            return Err(runtime_error(
+                "compose_runtime_digest_mismatch",
+                "the plan's configuration digest does not describe the normalized project"
+                    .to_owned(),
+                "$.plan",
+            ));
+        }
+        // Recompute the order instead of trusting the public field: a project
+        // deserialized from an untrusted artifact can carry a stale or unknown
+        // order, which must be an error rather than a panic or a missing spec.
+        crate::project::validate_dependency_order(project)?;
+        let order = crate::project::dependency_order(&project.services)?;
+        let mut planned_containers = 0_usize;
+        for name in &order {
+            let service = project.service(name).ok_or_else(|| {
+                runtime_error(
+                    "compose_runtime_order",
+                    "the service dependency order names an undeclared service".to_owned(),
+                    "$.plan",
+                )
+            })?;
+            let replicas = usize::try_from(service.replicas).unwrap_or(usize::MAX);
+            planned_containers = planned_containers.checked_add(replicas).ok_or_else(|| {
+                runtime_error(
+                    "compose_runtime_limit",
+                    format!(
+                        "a runtime binding may contain at most {MAX_RUNTIME_CONTAINERS} containers"
+                    ),
+                    "$.plan",
+                )
+            })?;
+        }
+        if planned_containers > MAX_RUNTIME_CONTAINERS {
+            return Err(runtime_error(
+                "compose_runtime_limit",
+                format!(
+                    "a runtime binding may contain at most {MAX_RUNTIME_CONTAINERS} containers"
+                ),
+                "$.plan",
+            ));
+        }
         let mut runtime = Self {
             project_name: project.name.clone(),
             configuration_digest: plan.configuration_digest.clone(),
@@ -379,7 +434,7 @@ impl ComposeRuntime {
         };
         runtime.bind_networks(project, plan);
         runtime.bind_volumes(project, plan);
-        runtime.bind_containers(project, plan)?;
+        runtime.bind_containers(project, plan, &order)?;
         runtime.verify(project, plan)?;
         Ok(runtime)
     }
@@ -484,11 +539,17 @@ impl ComposeRuntime {
         &mut self,
         project: &ComposeProject,
         plan: &ComposePlan,
+        order: &[String],
     ) -> Result<(), ComposeError> {
-        for service_name in &project.dependency_order {
-            let service = project
-                .service(service_name)
-                .expect("dependency order only contains declared services");
+        let mut spec_bytes = 0_usize;
+        for service_name in order {
+            let service = project.service(service_name).ok_or_else(|| {
+                runtime_error(
+                    "compose_runtime_order",
+                    "the service dependency order names an undeclared service".to_owned(),
+                    "$.plan",
+                )
+            })?;
             let attachments = network_attachments(project, service_name, service)?;
             let mounts = mounts(project, service_name, service)?;
             let resources = deploy_resources(service_name, service)?;
@@ -498,6 +559,30 @@ impl ComposeRuntime {
                 .map(|dependency| dependency.service.clone())
                 .collect::<Vec<_>>()
                 .join(",");
+            let per_replica = estimate_spec_bytes(service);
+            if self.containers.len() + usize::try_from(service.replicas).unwrap_or(usize::MAX)
+                > MAX_RUNTIME_CONTAINERS
+            {
+                return Err(runtime_error(
+                    "compose_runtime_limit",
+                    format!(
+                        "a runtime binding may contain at most {MAX_RUNTIME_CONTAINERS} containers"
+                    ),
+                    "$.plan",
+                ));
+            }
+            let total = per_replica
+                .checked_mul(usize::try_from(service.replicas).unwrap_or(usize::MAX))
+                .and_then(|bytes| spec_bytes.checked_add(bytes))
+                .filter(|bytes| *bytes <= MAX_RUNTIME_SPEC_BYTES)
+                .ok_or_else(|| {
+                    runtime_error(
+                        "compose_runtime_limit",
+                        "the runtime specification memory budget is exceeded".to_owned(),
+                        "$.plan",
+                    )
+                })?;
+            spec_bytes = total;
             for replica in 1..=service.replicas {
                 let name = project.container_name(service_name, replica);
                 let mut labels =
@@ -628,16 +713,29 @@ impl ComposeRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn verify(&self, project: &ComposeProject, plan: &ComposePlan) -> Result<(), ComposeError> {
+        let mut operation_ids = std::collections::BTreeSet::new();
         for operation in &plan.operations {
+            if !operation_ids.insert(operation.id.as_str()) {
+                return Err(runtime_error(
+                    "compose_runtime_duplicate_operation",
+                    format!("plan operation '{}' appears more than once", operation.id),
+                    "$.plan",
+                ));
+            }
             let bound = match operation.kind {
-                ComposePlanOperationKind::CreateNetwork => {
-                    self.networks.contains_key(&operation.id)
-                }
-                ComposePlanOperationKind::CreateVolume => self.volumes.contains_key(&operation.id),
-                ComposePlanOperationKind::CreateContainer => {
-                    self.container(&operation.id).is_some()
-                }
+                ComposePlanOperationKind::CreateNetwork => self
+                    .networks
+                    .get(&operation.id)
+                    .is_some_and(|spec| spec.name == operation.resource_name),
+                ComposePlanOperationKind::CreateVolume => self
+                    .volumes
+                    .get(&operation.id)
+                    .is_some_and(|spec| spec.name == operation.resource_name),
+                ComposePlanOperationKind::CreateContainer => self
+                    .container(&operation.id)
+                    .is_some_and(|spec| spec.name == operation.resource_name),
                 _ => true,
             };
             if !bound {
@@ -651,12 +749,69 @@ impl ComposeRuntime {
                 ));
             }
         }
+        // The reverse direction: every spec has to be reachable from a create
+        // operation. Without this the binding could carry a resource the plan
+        // never creates, and the executor would never issue the request.
+        for (id, spec) in &self.networks {
+            if !plan.operations.iter().any(|operation| {
+                operation.id == *id
+                    && operation.kind == ComposePlanOperationKind::CreateNetwork
+                    && operation.resource_name == spec.name
+            }) {
+                return Err(runtime_error(
+                    "compose_runtime_unplanned_resource",
+                    format!("network '{id}' has no matching create operation"),
+                    "$.plan",
+                ));
+            }
+        }
+        for (id, spec) in &self.volumes {
+            if !plan.operations.iter().any(|operation| {
+                operation.id == *id
+                    && operation.kind == ComposePlanOperationKind::CreateVolume
+                    && operation.resource_name == spec.name
+            }) {
+                return Err(runtime_error(
+                    "compose_runtime_unplanned_resource",
+                    format!("volume '{id}' has no matching create operation"),
+                    "$.plan",
+                ));
+            }
+        }
         for container in &self.containers {
             if container.image.trim().is_empty() {
                 return Err(runtime_error(
                     "compose_runtime_missing_image",
                     format!("service '{}' has no image to create", container.service),
                     "$.services",
+                ));
+            }
+            if !plan.operations.iter().any(|operation| {
+                operation.id == container.operation_id
+                    && operation.kind == ComposePlanOperationKind::CreateContainer
+                    && operation.resource_name == container.name
+            }) {
+                return Err(runtime_error(
+                    "compose_runtime_unplanned_resource",
+                    format!(
+                        "container '{}' has no matching create operation",
+                        container.operation_id
+                    ),
+                    "$.plan",
+                ));
+            }
+            if container
+                .labels
+                .get(COMPOSE_CONFIG_DIGEST_LABEL)
+                .is_none_or(|digest| digest != &plan.configuration_digest)
+            {
+                return Err(runtime_error(
+                    "compose_runtime_digest_mismatch",
+                    format!(
+                        "container '{}' does not carry the plan's configuration digest",
+                        container.operation_id
+                    ),
+                    "$.plan",
                 ));
             }
             for attachment in &container.networks {
@@ -681,6 +836,37 @@ impl ComposeRuntime {
         }
         Ok(())
     }
+}
+
+/// Estimates the materialized size of one container spec.
+///
+/// This is deliberately a cheap upper-bound-ish count of the strings the spec
+/// copies, not an exact allocator measurement: the point is to reject a project
+/// whose aggregate specs would be enormous before the first one is built.
+fn estimate_spec_bytes(service: &ComposeProjectService) -> usize {
+    let mut total = service.image.len();
+    for value in service.command.iter().chain(&service.entrypoint) {
+        total = total.saturating_add(value.len());
+    }
+    for (key, value) in &service.environment {
+        total = total.saturating_add(key.len() + value.len() + 2);
+    }
+    for (key, value) in &service.labels {
+        total = total.saturating_add(key.len() + value.len() + 2);
+    }
+    for mount in &service.volumes {
+        total = total.saturating_add(mount.target.len() + 32);
+        if let Some(source) = &mount.source {
+            total = total.saturating_add(source.len());
+        }
+    }
+    for port in &service.ports {
+        total = total.saturating_add(16);
+        if let Some(host) = &port.host_ip {
+            total = total.saturating_add(host.len());
+        }
+    }
+    total.saturating_add(512)
 }
 
 /// Container-create resource values after reconciling both Compose spellings.

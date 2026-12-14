@@ -61,14 +61,13 @@ cargo test --workspace --doc --all-features --locked
 cargo test --workspace --doc --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 cargo deny --locked check
-cargo audit --ignore RUSTSEC-2024-0449 --deny yanked
+cargo audit --deny yanked
 ALLOW_DIRTY=1 vjs tools/package-preflight.vts
 ```
 
-`cargo audit` reads no config file, so its ignore list repeats the entries in
-`deny.toml`. RUSTSEC-2024-0449 is `serde_yaml`'s unmaintained `unsafe-libyaml`
-dependency, ignored until that parser leaves the graph. Keep the two lists in
-sync and never add an ignore to make a red build green.
+`cargo audit` reads no config file, so any advisory ignore must be repeated in
+`deny.toml` with a reason and a delete condition. There are no ignores today;
+never add one to make a red build green.
 
 CI also runs a `features` job that checks each crate's default build plus every
 optional feature on its own, because `--all-features` can hide a crate that only

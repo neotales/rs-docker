@@ -126,7 +126,7 @@ impl ComposeBridgeDocument {
     /// Serializes the bridge as YAML.
     #[must_use]
     pub fn to_yaml(&self) -> String {
-        serde_yaml::to_string(self).expect("ComposeBridge must serialize")
+        crate::yaml::to_yaml(self).expect("ComposeBridge must serialize")
     }
 }
 

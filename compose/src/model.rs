@@ -4,10 +4,10 @@ use std::str::FromStr;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_yaml::{Mapping, Value};
 
 use crate::error::ComposeError;
 use crate::policy::ComposeValidationMode;
+use crate::yaml::{YamlMapping as Mapping, YamlValue as Value};
 
 /// A normalized Compose environment map.
 ///
@@ -236,14 +236,18 @@ impl ComposeDocument {
         path: &str,
         options: ParseOptions,
     ) -> Result<Self, ComposeError> {
-        let value: Value = serde_yaml::from_str(source).map_err(|error| {
-            ComposeError::new(
-                "compose_parse",
-                format!("could not parse Compose YAML: {error}"),
+        if source.len() > crate::project::MAX_COMPOSE_SOURCE_BYTES {
+            return Err(ComposeError::new(
+                "compose_source_too_large",
+                format!(
+                    "Compose source exceeds the {}-byte limit",
+                    crate::project::MAX_COMPOSE_SOURCE_BYTES
+                ),
                 Some(path.to_owned()),
                 "$",
-            )
-        })?;
+            ));
+        }
+        let value = crate::yaml::parse_document(source, path)?;
         Self::from_yaml_value(&value, path, options.validation)
     }
 
@@ -269,7 +273,18 @@ impl ComposeDocument {
         path: &str,
         options: ParseOptions,
     ) -> Result<Self, ComposeError> {
-        serde_json::from_str::<serde_json::Value>(source).map_err(|error| {
+        if source.len() > crate::project::MAX_COMPOSE_SOURCE_BYTES {
+            return Err(ComposeError::new(
+                "compose_source_too_large",
+                format!(
+                    "Compose source exceeds the {}-byte limit",
+                    crate::project::MAX_COMPOSE_SOURCE_BYTES
+                ),
+                Some(path.to_owned()),
+                "$",
+            ));
+        }
+        let json = serde_json::from_str::<serde_json::Value>(source).map_err(|error| {
             ComposeError::new(
                 "compose_parse",
                 format!("could not parse Compose JSON: {error}"),
@@ -277,7 +292,8 @@ impl ComposeDocument {
                 "$",
             )
         })?;
-        Self::parse_yaml_with_options(source, path, options)
+        let value = crate::yaml::from_json(json, path)?;
+        Self::from_yaml_value(&value, path, options.validation)
     }
 
     /// Parses a source that may be either YAML or JSON with explicit policy.
@@ -306,9 +322,9 @@ impl ComposeDocument {
     ///
     /// # Errors
     ///
-    /// Returns an error if the model cannot be represented by `serde_yaml`.
-    pub fn to_yaml(&self) -> Result<String, serde_yaml::Error> {
-        serde_yaml::to_string(self)
+    /// Returns an error if the model cannot be represented as YAML.
+    pub fn to_yaml(&self) -> Result<String, ComposeError> {
+        crate::yaml::to_yaml(self)
     }
 
     /// Returns a service by name.
