@@ -441,12 +441,11 @@ impl TargetGraph {
 /// Returns an inheritance, group, named-context, depth, resource, or variable
 /// error.
 pub fn normalize(document: &BakeDocument) -> BakeResult<NormalizedDocument> {
-    let values = document
-        .variables
-        .iter()
-        .filter_map(|(name, variable)| variable.default.clone().map(|value| (name.clone(), value)))
-        .collect::<VariableValues>();
-    normalize_with_values(document, &values)
+    // `normalize_with_values` already materializes every declared default
+    // exactly once. Collecting them here as well would clone every default
+    // twice and, worse, would insert them a second time into the effective
+    // value map.
+    normalize_with_values(document, &VariableValues::new())
 }
 
 /// Normalizes a document with explicit variable values.
@@ -465,20 +464,32 @@ pub fn normalize_with_values(
     validate_document_names(document)?;
     validate_variable_names(document, values)?;
 
+    // Caller values win and are copied first; a declared default is copied only
+    // when the caller did not supply that name, so no default is materialized
+    // twice.
     let mut effective_values = VariableValues::with_platform(values.platform());
-    for (name, variable) in &document.variables {
-        if let Some(default) = &variable.default {
-            effective_values.insert(name.clone(), default.clone());
-        }
-    }
     for (name, value) in values.iter() {
         effective_values.insert(name, value);
+    }
+    for (name, variable) in &document.variables {
+        if let Some(default) = &variable.default
+            && !values.contains_key(name)
+        {
+            effective_values.insert(name.clone(), default.clone());
+        }
     }
 
     let mut resolved = IndexMap::with_capacity(document.targets.len());
     let mut states = HashMap::with_capacity(document.targets.len());
+    let mut resolved_bytes = 0usize;
     for name in document.targets.keys() {
-        resolve_target(name, document, &mut resolved, &mut states)?;
+        resolve_target(
+            name,
+            document,
+            &mut resolved,
+            &mut states,
+            &mut resolved_bytes,
+        )?;
     }
 
     // Materialize in the order the targets were declared. Resolution itself is
@@ -557,6 +568,7 @@ fn resolve_target(
     document: &BakeDocument,
     resolved: &mut IndexMap<String, TargetDefinition>,
     states: &mut HashMap<String, ResolveState>,
+    resolved_bytes: &mut usize,
 ) -> BakeResult<()> {
     match states.get(root) {
         Some(ResolveState::Resolved) => return Ok(()),
@@ -631,10 +643,29 @@ fn resolve_target(
             let frame = frames.pop().expect("the loop observed this frame");
             let mut merged = frame.merged;
             merge_definition(&mut merged, &frame.declaration);
-            resolved.insert(name.clone(), merged.clone());
+            // Charge the merged definition before it is cloned into `resolved`
+            // and into the parent frame. A document whose targets all inherit
+            // one large base would otherwise materialize one heap copy per
+            // target before the post-materialization limit could observe it.
+            let added = target_definition_bytes(&merged);
+            let next =
+                resolved_bytes
+                    .checked_add(added)
+                    .ok_or(BakeError::ResourceLimitExceeded {
+                        resource: "resolved target document",
+                        limit: MAX_EXPANDED_BYTES,
+                    })?;
+            if next > MAX_EXPANDED_BYTES {
+                return Err(BakeError::ResourceLimitExceeded {
+                    resource: "resolved target document",
+                    limit: MAX_EXPANDED_BYTES,
+                });
+            }
+            *resolved_bytes = next;
             if let Some(parent) = frames.last_mut() {
                 merge_definition(&mut parent.merged, &merged);
             }
+            resolved.insert(name.clone(), merged);
         }
     }
     Ok(())
@@ -651,6 +682,46 @@ fn inheritance_cycle(frames: &[ResolveFrame], repeated: &str) -> BakeError {
         .collect::<Vec<_>>();
     trace.push(repeated.to_owned());
     BakeError::InheritanceCycle { trace }
+}
+
+/// Counts every retained byte of a merged target definition.
+///
+/// Only owned string bytes are counted: the length of each map key and value,
+/// each list entry, and each scalar field. This is the number the resolved
+/// accumulator charges before a definition is copied into the resolved map, so
+/// it has to see the same strings that copy allocates.
+fn target_definition_bytes(definition: &TargetDefinition) -> usize {
+    let mut bytes = definition
+        .inherits
+        .iter()
+        .fold(0usize, |total, value| total.saturating_add(value.len()));
+    for value in [
+        &definition.context,
+        &definition.dockerfile,
+        &definition.target,
+        &definition.description,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        bytes = bytes.saturating_add(value.len());
+    }
+    for map in [&definition.args, &definition.labels] {
+        for (name, value) in map.as_ref().into_iter().flatten() {
+            bytes = bytes
+                .saturating_add(name.len())
+                .saturating_add(value.as_ref().map_or(0, String::len));
+        }
+    }
+    for (name, value) in definition.contexts.as_ref().into_iter().flatten() {
+        bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
+    }
+    for list in [&definition.tags, &definition.platforms] {
+        for value in list.as_ref().into_iter().flatten() {
+            bytes = bytes.saturating_add(value.len());
+        }
+    }
+    bytes
 }
 
 fn merge_definition(base: &mut TargetDefinition, overlay: &TargetDefinition) {
@@ -1313,13 +1384,15 @@ fn expand_list(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use indexmap::{IndexMap, indexmap};
 
     use super::{
-        MAX_NAME_BYTES, NormalizedDocument, ResolvedTarget, VariableValues, glob_matches,
-        normalize_with_values,
+        MAX_EXPANDED_BYTES, MAX_NAME_BYTES, NormalizedDocument, ResolvedTarget, VariableValues,
+        glob_matches, normalize_with_values,
     };
-    use crate::{BakeError, parse_json};
+    use crate::{BakeError, MAX_DOCUMENT_BYTES, parse_json};
 
     #[test]
     fn resolves_multiple_bases_from_left_to_right() {
@@ -1437,6 +1510,28 @@ mod tests {
         let oversized = "a".repeat(MAX_NAME_BYTES + 1);
         assert!(!glob_matches(&oversized, &oversized));
         assert!(!glob_matches("*", &oversized));
+    }
+
+    #[test]
+    fn normalization_rejects_expansion_before_materializing_every_target() {
+        // One large base and many single-line inheritors: under a megabyte of
+        // JSON, but the resolved form would be far past the expanded budget if
+        // every inheritance copy were allocated first and measured afterwards.
+        let description = "x".repeat(64 * 1024);
+        let mut source = format!(r#"{{"target":{{"base":{{"description":"{description}"}}"#);
+        for index in 0..200 {
+            let _ = write!(source, r#","child{index}":{{"inherits":["base"]}}"#);
+        }
+        source.push_str("}}");
+        assert!(source.len() < MAX_DOCUMENT_BYTES);
+        let document = parse_json(&source).expect("valid JSON shape");
+
+        let error = BakeError::ResourceLimitExceeded {
+            resource: "resolved target document",
+            limit: MAX_EXPANDED_BYTES,
+        };
+        assert_eq!(document.normalize(), Err(error.clone()));
+        assert_eq!(document.plan(&["child199"]), Err(error));
     }
 
     #[test]

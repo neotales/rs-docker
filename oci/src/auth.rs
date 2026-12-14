@@ -356,14 +356,17 @@ pub enum AuthChallenge {
 
 impl fmt::Debug for AuthChallenge {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Diagnostics are built from this strict allowlist only. Parsing keeps
-        // exactly these fields, so an unknown auth-param can never reach a log
-        // line through this type.
+        // Challenge parameters are untrusted response metadata. `realm`,
+        // `service`, and `scope` routinely carry a registry host and a
+        // repository path, and a hostile or careless response can put anything
+        // in them. A diagnostic therefore reports only which fields were
+        // present and how long each was, never their text.
         match self {
             Self::Basic { realm } => formatter
                 .debug_struct("AuthChallenge")
                 .field("scheme", &CredentialScheme::Basic)
-                .field("realm", realm)
+                .field("realm_present", &realm.is_some())
+                .field("realm_bytes", &realm.as_ref().map(String::len))
                 .finish(),
             Self::Bearer {
                 realm,
@@ -372,9 +375,11 @@ impl fmt::Debug for AuthChallenge {
             } => formatter
                 .debug_struct("AuthChallenge")
                 .field("scheme", &CredentialScheme::Bearer)
-                .field("realm", realm)
-                .field("service", service)
-                .field("scope", scope)
+                .field("realm_bytes", &realm.len())
+                .field("service_present", &service.is_some())
+                .field("service_bytes", &service.as_ref().map(String::len))
+                .field("scope_present", &scope.is_some())
+                .field("scope_bytes", &scope.as_ref().map(String::len))
                 .finish(),
         }
     }
@@ -595,8 +600,12 @@ impl RegistryCredentialProvider for StaticRegistryCredentialProvider {
 pub enum RealmPolicy {
     /// Require an `https://` realm. This is the default.
     RequireHttps,
-    /// Allow cleartext `http://` only when the realm host is loopback
-    /// (`localhost`, `127.0.0.0/8`, or `::1`), for local disposable registries.
+    /// Accept any `https://` realm and allow cleartext `http://` only when the
+    /// realm host is loopback (`localhost`, `127.0.0.0/8`, or `::1`), for local
+    /// disposable registries.
+    ///
+    /// The policy only relaxes the scheme rule for loopback hosts: a remote
+    /// `http://` realm and every non-HTTP scheme are still rejected.
     AllowInsecureLoopback,
 }
 
@@ -709,7 +718,10 @@ fn validate_bearer_realm(realm: &str, policy: RealmPolicy) -> Result<String, Cre
         return Err(CredentialError::InvalidRealm);
     }
     let allowed = match (policy, parsed.scheme()) {
-        (RealmPolicy::RequireHttps, "https") => true,
+        // HTTPS is always acceptable, under either policy and for any host.
+        (_, "https") => true,
+        // The loopback policy relaxes only cleartext HTTP, and only to a
+        // loopback host.
         (RealmPolicy::AllowInsecureLoopback, "http") => is_loopback_host(&parsed),
         _ => false,
     };
@@ -1189,14 +1201,64 @@ mod tests {
     }
 
     #[test]
-    fn challenge_debug_uses_the_field_allowlist() {
-        let challenge = parse_auth_challenge(
-            r#"Bearer realm="https://auth.example/token",service="registry.example",extension="caller-secret""#,
-        )
+    fn allow_insecure_loopback_accepts_https_and_only_loopback_cleartext() {
+        let cases = [
+            ("https://auth.example.com/token", true, true),
+            ("https://127.0.0.1/token", true, true),
+            ("http://127.0.0.1:5000/token", false, true),
+            ("http://localhost/token", false, true),
+            ("http://[::1]/token", false, true),
+            ("http://auth.example.com/token", false, false),
+            ("ftp://auth.example.com/token", false, false),
+            ("file:///tmp/token", false, false),
+        ];
+        for (realm, require_https_ok, allow_loopback_ok) in cases {
+            let challenge = format!("Bearer realm=\"{realm}\"");
+            assert_eq!(
+                parse_auth_challenges_with_policy(&challenge, RealmPolicy::RequireHttps).is_ok(),
+                require_https_ok,
+                "RequireHttps decision for {realm}"
+            );
+            assert_eq!(
+                parse_auth_challenges_with_policy(&challenge, RealmPolicy::AllowInsecureLoopback)
+                    .is_ok(),
+                allow_loopback_ok,
+                "AllowInsecureLoopback decision for {realm}"
+            );
+        }
+    }
+
+    #[test]
+    fn challenge_debug_never_echoes_realm_service_scope_or_parameters() {
+        let realm_canary = "realm-canary-7d1f";
+        let service_canary = "service-canary-9c2a";
+        let scope_canary = "scope-canary-4b8e";
+        let parameter_canary = "parameter-canary-3e5d";
+        let challenge = parse_auth_challenge(&format!(
+            r#"Bearer realm="https://auth.example/token/{realm_canary}",service="{service_canary}",scope="{scope_canary}",extension="{parameter_canary}""#
+        ))
         .expect("challenge");
         let debug = format!("{challenge:?}");
-        assert!(!debug.contains("caller-secret"));
-        assert!(debug.contains("auth.example"));
+        for canary in [
+            realm_canary,
+            service_canary,
+            scope_canary,
+            parameter_canary,
+            "auth.example",
+            "token",
+        ] {
+            assert!(
+                !debug.contains(canary),
+                "{canary} leaked into challenge debug: {debug}"
+            );
+        }
+        assert!(debug.contains("realm_bytes"));
+        assert!(debug.contains("scope_bytes"));
+
+        let basic = parse_auth_challenge(r#"Basic realm="basic-canary-55aa""#).expect("challenge");
+        let debug = format!("{basic:?}");
+        assert!(!debug.contains("basic-canary-55aa"), "{debug}");
+        assert!(debug.contains("realm_present"));
     }
 
     #[test]

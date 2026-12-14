@@ -130,12 +130,40 @@ impl MediaType {
     }
 
     /// Returns whether this media range matches `candidate`.
+    ///
+    /// The type and subtype are compared after the `*` wildcard rules. A
+    /// parameter on this range then restricts the match: every parameter must
+    /// also appear on `candidate` with exactly the same value, compared
+    /// case-insensitively by name. A range without parameters (a plain media
+    /// type such as a registry manifest type) still matches a response that
+    /// carries parameters such as `charset`, so parameter-insensitive callers
+    /// keep their behavior.
     #[must_use]
     pub fn matches(&self, candidate: &MediaType) -> bool {
         let (left_type, left_subtype) = self.essence().split_once('/').unwrap_or_default();
         let (right_type, right_subtype) = candidate.essence().split_once('/').unwrap_or_default();
-        (left_type == "*" || left_type == right_type)
-            && (left_subtype == "*" || left_subtype == right_subtype)
+        if !((left_type == "*" || left_type == right_type)
+            && (left_subtype == "*" || left_subtype == right_subtype))
+        {
+            return false;
+        }
+        self.parameters()
+            .all(|(name, value)| candidate.parameter(name) == Some(value))
+    }
+
+    /// Returns the media type's parameters as canonical name/value pairs.
+    fn parameters(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.split(';').skip(1).filter_map(|parameter| {
+            let (name, value) = parameter.trim().split_once('=')?;
+            Some((name.trim(), value.trim()))
+        })
+    }
+
+    /// Returns the value of `name`, comparing parameter names case-insensitively.
+    fn parameter(&self, name: &str) -> Option<&str> {
+        self.parameters()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
     }
 }
 
@@ -993,6 +1021,73 @@ mod tests {
         assert!(!debug.contains("super-secret-body-bytes"));
         assert!(debug.contains("body_len"));
         assert!(debug.contains(&digest.to_string()));
+    }
+
+    #[test]
+    fn media_type_matching_honors_parameters() {
+        let plain = MediaType::parse("text/plain").expect("type");
+        let utf8 = MediaType::parse("text/plain; charset=utf-8").expect("type");
+        let latin1 = MediaType::parse("text/plain; charset=latin1").expect("type");
+        // Parameter names are case-insensitive, values are not.
+        let upper_name = MediaType::parse("text/plain; Charset=utf-8").expect("type");
+        let upper_value = MediaType::parse("text/plain; charset=UTF-8").expect("type");
+
+        // A range without parameters matches any candidate parameters.
+        assert!(plain.matches(&utf8));
+        assert!(plain.matches(&latin1));
+        // A range with parameters requires exactly those values.
+        assert!(utf8.matches(&utf8));
+        assert!(upper_name.matches(&utf8));
+        assert!(utf8.matches(&upper_name));
+        assert!(!utf8.matches(&latin1));
+        assert!(!latin1.matches(&utf8));
+        assert!(!utf8.matches(&plain));
+        assert!(!utf8.matches(&upper_value));
+        // Wildcards still apply before parameters.
+        let wildcard = MediaType::parse("*/*; charset=utf-8").expect("type");
+        assert!(wildcard.matches(&utf8));
+        assert!(!wildcard.matches(&latin1));
+        assert!(!wildcard.matches(&MediaType::parse("text/html").expect("type")));
+    }
+
+    #[test]
+    fn content_policy_accepts_parameterized_responses_for_plain_manifest_types() {
+        let policy = ContentPolicy::default();
+        let body = b"{}";
+        let digest = Digest::sha256(body);
+        let content_type = format!("{OCI_IMAGE_MANIFEST}; charset=UTF-8");
+        let verified = policy
+            .verify(Some(&content_type), Some(digest.as_str()), body)
+            .expect("a parameterized manifest response is still the accepted type");
+        assert_eq!(
+            verified.media_type().as_str(),
+            "application/vnd.oci.image.manifest.v1+json; charset=UTF-8"
+        );
+
+        let restricted = ContentPolicy::new(
+            [MediaType::parse("text/plain; charset=utf-8").expect("type")],
+            1024,
+        )
+        .expect("policy");
+        let body = b"hello";
+        let digest = Digest::sha256(body);
+        assert!(
+            restricted
+                .verify(
+                    Some("text/plain; charset=utf-8"),
+                    Some(digest.as_str()),
+                    body
+                )
+                .is_ok()
+        );
+        assert!(matches!(
+            restricted.verify(
+                Some("text/plain; charset=latin1"),
+                Some(digest.as_str()),
+                body
+            ),
+            Err(NegotiationError::UnsupportedMediaType(_))
+        ));
     }
 
     #[test]

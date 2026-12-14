@@ -95,13 +95,16 @@ let values = loaded.into_parts().1;
 
 🎨 **Render templates before parsing.** With the `templates` feature, `render_template` accepts explicit source and caller-owned values, applies finite limits, and returns source without `{{` unchanged. The normalized JSON parser does not require the feature.
 
-```rust,ignore
+```rust
+# #[cfg(feature = "templates")]
+# {
 use neotales_docker_bake::{TemplateOptions, VariableValues, render_template};
 
 let values = VariableValues::from_pairs([("TAG", "2026.11")]);
 let source = render_template("tags: [app:{{ .TAG }}]", &values, &TemplateOptions::new())?;
 assert_eq!(source, "tags: [app:2026.11]");
-# Ok::<(), neotales_docker_bake::TemplateError>(())
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ## Limits

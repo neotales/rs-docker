@@ -8,9 +8,9 @@ use std::{
 };
 
 use neotales_docker_bake::{
-    DotenvOptions, MAX_TEMPLATE_VALUE_BYTES, TemplateError, TemplateOptions, TemplateParseOptions,
-    TemplateRenderOptions, TemplateValues, Value, VariableValues, load_dotenv,
-    parse_normalized_json, render_template,
+    DotenvOptions, MAX_TEMPLATE_VALUE_BYTES, Platform, PlatformEnvironment, TemplateError,
+    TemplateOptions, TemplateParseOptions, TemplateRenderOptions, TemplateValues, Value,
+    VariableValues, load_dotenv, parse_normalized_json, render_template,
 };
 
 const SAFE_HELPERS: &str = include_str!("fixtures/templates/safe-helpers.gotmpl");
@@ -175,5 +175,14 @@ fn aggregate_value_bytes_are_bounded() {
     );
     let error = render_template("{{ .value }}", &values, &options)
         .expect_err("the aggregate value budget is bounded");
+    assert_eq!(error, TemplateError::ResourceLimitExceeded);
+}
+
+#[test]
+fn environment_values_are_charged_before_they_are_copied() {
+    let mut environment = PlatformEnvironment::new(Platform::host());
+    environment.insert("BIG", "x".repeat(MAX_TEMPLATE_VALUE_BYTES + 1));
+    let error = render_template("{{ .BIG }}", &environment, &TemplateOptions::default())
+        .expect_err("the environment adapter is bounded before materialization");
     assert_eq!(error, TemplateError::ResourceLimitExceeded);
 }

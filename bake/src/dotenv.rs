@@ -178,9 +178,12 @@ impl DotenvSource {
 
 /// Policy and cooperative cancellation for explicit dotenv loading.
 ///
-/// The cancellation callback is a borrowed `&'a dyn Fn() -> bool`. It is not
-/// required to be `Send` or `Sync`, so these options are only `Send`/`Sync`
-/// when the borrowed callback reference is, and they cannot outlive the borrow.
+/// The cancellation callback is a borrowed `&'a dyn Fn() -> bool` with no
+/// `Send` or `Sync` bound on the erased trait object. That erasure is what lets
+/// a caller pass a closure that borrows local state, and it also means these
+/// options are neither `Send` nor `Sync`: the missing auto-trait comes from the
+/// callback type itself, not from the concrete closure it borrows, so no
+/// closure choice can add it back. They cannot outlive the borrow.
 ///
 /// The type is `#[non_exhaustive]`: build it from [`DotenvOptions::default`] or
 /// [`DotenvOptions::new`] and the `with_*` methods.

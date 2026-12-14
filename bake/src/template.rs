@@ -50,6 +50,55 @@ mod sprig_helpers {
         }
     }
 
+    /// Charges one borrowed engine value against `used` without copying it.
+    ///
+    /// The conversion that follows ([`from_engine`]) consumes an owned value,
+    /// so the only way to refuse an oversized argument before it is cloned is
+    /// to measure the borrow first. The walk is iterative and depth-bounded so
+    /// the measurement itself cannot overflow the stack.
+    pub(super) fn check_argument_budget(value: &EngineValue, used: usize) -> Result<(), Error> {
+        let mut total = used;
+        let mut stack = vec![(value, 1usize)];
+        while let Some((value, depth)) = stack.pop() {
+            if depth > MAX_TEMPLATE_VALUE_DEPTH {
+                return Err(Error::ResourceLimitExceeded);
+            }
+            let amount = match value {
+                EngineValue::String(text) => text.len(),
+                EngineValue::List(values) => {
+                    for value in values {
+                        stack.push((value, depth + 1));
+                    }
+                    0
+                }
+                EngineValue::Map(values) => {
+                    for (name, value) in values {
+                        total = total.saturating_add(name.len());
+                        stack.push((value, depth + 1));
+                    }
+                    0
+                }
+                EngineValue::Object { display, members } => {
+                    for (name, value) in members {
+                        total = total.saturating_add(name.len());
+                        stack.push((value, depth + 1));
+                    }
+                    display.len()
+                }
+                EngineValue::Method { helper, receiver } => {
+                    stack.push((receiver.as_ref(), depth + 1));
+                    helper.len()
+                }
+                _ => 0,
+            };
+            total = total.saturating_add(amount);
+            if total > MAX_TEMPLATE_VALUE_BYTES {
+                return Err(Error::ResourceLimitExceeded);
+            }
+        }
+        Ok(())
+    }
+
     /// Converts one caller value into the engine's value of the same shape.
     ///
     /// Both enums are `#[non_exhaustive]`. A future variant this adapter does
@@ -201,6 +250,10 @@ mod sprig_helpers {
             let arguments: Vec<HelperValue> = arguments
                 .iter()
                 .map(|argument| {
+                    // Charge the borrow before cloning it: `from_engine` takes
+                    // ownership, so an unmeasured argument would be duplicated
+                    // once before the shared budget could refuse it.
+                    check_argument_budget(argument, argument_bytes)?;
                     let value = from_engine(argument.clone(), &mut argument_bytes)?;
                     Ok(if rendered_arguments {
                         HelperValue::String(value.render())
@@ -222,7 +275,9 @@ mod sprig_helpers {
     ///
     /// A template with no `.env` namespace has an empty environment rather than
     /// none, so `env` reports an unset name as the empty string, which is what
-    /// Go's sprig `env` does. The aggregate rendered environment is bounded.
+    /// Go's sprig `env` does. The aggregate rendered environment is bounded,
+    /// and each entry is measured before it is rendered so an oversized value
+    /// is refused before the rendered copy exists.
     pub(super) fn environment(
         values: &BTreeMap<String, HelperValue>,
     ) -> Result<BTreeMap<String, String>, Error> {
@@ -230,6 +285,10 @@ mod sprig_helpers {
         let mut bytes = 0usize;
         if let Some(HelperValue::Map(entries)) = values.get("env") {
             for (name, value) in entries {
+                // The rendered text is a copy of the value, so verify the
+                // source's depth and string budget first.
+                let mut source_bytes = 0usize;
+                super::check_value_budget(value, &mut source_bytes)?;
                 let rendered = value.render();
                 account(&mut bytes, name.len())?;
                 account(&mut bytes, rendered.len())?;
@@ -246,9 +305,12 @@ mod sprig_helpers {
 /// `neotales-gotmpl`. A cancellation callback is observed during both parsing
 /// and rendering.
 ///
-/// The cancellation callback is a borrowed `&'a dyn Fn() -> bool`. It is not
-/// required to be `Send` or `Sync`, so these options are only `Send`/`Sync`
-/// when the borrowed callback reference is, and they cannot outlive the borrow.
+/// The cancellation callback is a borrowed `&'a dyn Fn() -> bool` with no
+/// `Send` or `Sync` bound on the erased trait object. That erasure is what lets
+/// a caller pass a closure that borrows local state, and it also means these
+/// options are neither `Send` nor `Sync`: the missing auto-trait comes from the
+/// callback type itself, not from the concrete closure it borrows, so no
+/// closure choice can add it back. They cannot outlive the borrow.
 ///
 /// The type is `#[non_exhaustive]`: build it from [`TemplateOptions::default`]
 /// or [`TemplateOptions::new`] and the `with_*` methods.
@@ -322,20 +384,30 @@ pub trait TemplateValues {
 
 impl TemplateValues for VariableValues {
     fn template_values(&self) -> Result<BTreeMap<String, Value>, TemplateError> {
-        Ok(self
-            .iter()
-            .map(|(name, value)| (name.to_owned(), Value::String(value.to_owned())))
-            .collect())
+        let mut bytes = 0usize;
+        let mut values = BTreeMap::new();
+        for (name, value) in self.iter() {
+            // Charge both strings against the budget before either is copied,
+            // so an oversized value set is refused rather than materialized
+            // once and measured afterwards.
+            add_value_bytes(&mut bytes, name.len())?;
+            add_value_bytes(&mut bytes, value.len())?;
+            values.insert(name.to_owned(), Value::String(value.to_owned()));
+        }
+        Ok(values)
     }
 }
 
 impl TemplateValues for Environment {
     fn template_values(&self) -> Result<BTreeMap<String, Value>, TemplateError> {
-        Ok(self
-            .as_map()
-            .iter()
-            .map(|(name, value)| (name.to_owned(), Value::String(value.to_owned())))
-            .collect())
+        let mut bytes = 0usize;
+        let mut values = BTreeMap::new();
+        for (name, value) in self.as_map() {
+            add_value_bytes(&mut bytes, name.len())?;
+            add_value_bytes(&mut bytes, value.len())?;
+            values.insert(name.to_owned(), Value::String(value.to_owned()));
+        }
+        Ok(values)
     }
 }
 
@@ -471,4 +543,42 @@ where
     let environment = Arc::new(sprig_helpers::environment(&values)?);
     let template = template.with_funcs(sprig_helpers::functions(environment));
     template.render_typed_with_options(&engine_values, options.render)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use neotales_gotmpl::{Error, Value as EngineValue};
+    use neotales_sprig::Value as HelperValue;
+
+    use super::{
+        MAX_TEMPLATE_VALUE_BYTES,
+        sprig_helpers::{check_argument_budget, environment},
+    };
+
+    #[test]
+    fn helper_argument_budget_refuses_oversized_values_before_cloning() {
+        let oversized = EngineValue::String("x".repeat(MAX_TEMPLATE_VALUE_BYTES + 1));
+        assert_eq!(
+            check_argument_budget(&oversized, 0),
+            Err(Error::ResourceLimitExceeded)
+        );
+        assert!(check_argument_budget(&EngineValue::String("ok".to_owned()), 0).is_ok());
+        // A value that only crosses the budget once earlier arguments are
+        // charged is refused before the next clone happens.
+        let small = EngineValue::String("x".repeat(64));
+        assert!(check_argument_budget(&small, MAX_TEMPLATE_VALUE_BYTES).is_err());
+    }
+
+    #[test]
+    fn environment_budget_is_charged_before_rendering() {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "BIG".to_owned(),
+            HelperValue::String("x".repeat(MAX_TEMPLATE_VALUE_BYTES + 1)),
+        );
+        let values = BTreeMap::from([("env".to_owned(), HelperValue::Map(entries))]);
+        assert_eq!(environment(&values), Err(Error::ResourceLimitExceeded));
+    }
 }
