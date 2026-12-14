@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{RawEngine, RawRequest, SwitchedConnection};
 use crate::Error;
@@ -28,11 +28,26 @@ const SECRET_PATH: &str = "/moby.buildkit.secrets.v1.Secrets/GetSecret";
 const FILESYNC_PATH: &str = "/moby.filesync.v1.FileSync/DiffCopy";
 const SSH_CHECK_PATH: &str = "/moby.sshforward.v1.SSH/CheckAgent";
 const SSH_FORWARD_PATH: &str = "/moby.sshforward.v1.SSH/ForwardAgent";
+/// The daemon polls this method every five seconds; two failures close the session.
+const HEALTH_CHECK_PATH: &str = "/grpc.health.v1.Health/Check";
+/// `grpc.health.v1.HealthCheckResponse{status: SERVING}`: field 1, varint 1.
+const HEALTH_SERVING: &[u8] = &[0x08, 0x01];
 const MAX_SECRETS: usize = 128;
 const MAX_SECRET_ID_BYTES: usize = 256;
 // Leave room for the protobuf tag and length within the gRPC message cap.
 const MAX_SECRET_BYTES: usize = MAX_MESSAGE_BYTES - 16;
 const MAX_SECRET_TOTAL: usize = MAX_MESSAGE_BYTES;
+
+// `http2-settings: AAMAAABk` encodes SETTINGS_MAX_CONCURRENT_STREAMS = 100.
+// The h2 server must apply the same limit; otherwise a hostile daemon can open
+// unbounded streams and the driver then spawns an unbounded number of tasks.
+const MAX_CONCURRENT_STREAMS: u32 = 100;
+const MAX_ACTIVE_STREAMS: usize = 100;
+const INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
+const MAX_FRAME_SIZE: u32 = 16 * 1024;
+const MAX_HEADER_LIST_SIZE: u32 = 256 * 1024;
+// A unary peer that never finishes its frame must not pin a handler forever.
+const UNARY_READ_BUDGET: Duration = Duration::from_secs(30);
 
 /// An explicit allow-list. Values are wiped when the last session drops.
 pub(crate) struct Secrets(BTreeMap<String, Zeroizing<Vec<u8>>>);
@@ -107,6 +122,7 @@ pub(crate) enum SecretError {
 // Only methods we intend to provide may be dispatched. They remain explicitly
 // unimplemented until their individual providers are installed.
 const SESSION_PATHS: &[&str] = &[
+    HEALTH_CHECK_PATH,
     "/moby.filesync.v1.FileSync/DiffCopy",
     "/moby.filesync.v1.FileSend/DiffCopy",
     "/moby.buildkit.v1.Auth/Credentials",
@@ -178,19 +194,27 @@ where
             tokio::select! {
                 accepted = connection.accept() => match accepted {
                     Some(Ok((request, response))) => {
-                        let secrets = secrets.clone();
-                        let context = context.clone();
-                        let ssh = ssh.clone();
-                        streams.spawn(async move {
-                            if request.method() == Method::POST && request.uri().path() == SSH_FORWARD_PATH {
-                                return serve_ssh_forward(request, response, budget, ssh.as_deref()).await;
-                            }
-                            if request.method() == Method::POST && request.uri().path() == FILESYNC_PATH
-                                && let Some(context) = context.as_deref() {
-                                return serve_filesync(request, response, budget, context).await;
-                            }
-                            serve(request, response, budget, secrets.as_deref(), ssh.as_deref()).await
-                        });
+                        // The h2 SETTINGS cap already bounds this, but a
+                        // second bound on live tasks means a peer that trips a
+                        // settings bug cannot exhaust memory. Dropping the
+                        // response resets the stream.
+                        if streams.len() >= MAX_ACTIVE_STREAMS {
+                            drop(response);
+                        } else {
+                            let secrets = secrets.clone();
+                            let context = context.clone();
+                            let ssh = ssh.clone();
+                            streams.spawn(async move {
+                                if request.method() == Method::POST && request.uri().path() == SSH_FORWARD_PATH {
+                                    return serve_ssh_forward(request, response, budget, ssh.as_deref()).await;
+                                }
+                                if request.method() == Method::POST && request.uri().path() == FILESYNC_PATH
+                                    && let Some(context) = context.as_deref() {
+                                    return serve_filesync(request, response, budget, context).await;
+                                }
+                                serve(request, response, budget, secrets.as_deref(), ssh.as_deref()).await
+                            });
+                        }
                     }
                     Some(Err(_)) | None => break,
                 },
@@ -202,8 +226,26 @@ where
 }
 
 async fn read_message(stream: &mut h2::RecvStream) -> Result<Vec<u8>, StreamError> {
+    read_message_with_deadline(stream, UNARY_READ_BUDGET).await
+}
+
+/// Read exactly one framed unary request, failing if the peer stalls.
+///
+/// Each wait for the next DATA chunk is bounded by `budget`, so a peer that
+/// opens a stream and never sends (or stops mid-frame) cannot hold a handler
+/// open indefinitely.
+async fn read_message_with_deadline(
+    stream: &mut h2::RecvStream,
+    budget: Duration,
+) -> Result<Vec<u8>, StreamError> {
     let mut buffer = BytesMut::new();
-    while let Some(chunk) = stream.data().await {
+    loop {
+        let data = tokio::time::timeout(budget, stream.data())
+            .await
+            .map_err(|_| StreamError::Timeout)?;
+        let Some(chunk) = data else {
+            return Err(StreamError::Wire(GrpcError::Truncated));
+        };
         let chunk = chunk.map_err(|_| StreamError::Closed)?;
         // Check the header as soon as it is available, without allowing an
         // unbounded peer-controlled body to accumulate.
@@ -226,7 +268,6 @@ async fn read_message(stream: &mut h2::RecvStream) -> Result<Vec<u8>, StreamErro
             Err(error) => return Err(StreamError::Wire(error)),
         }
     }
-    Err(StreamError::Wire(GrpcError::Truncated))
 }
 
 /// Incremental reader for bidirectional RPCs. A DATA frame can contain
@@ -588,7 +629,13 @@ fn dispatch(
     message: &[u8],
     secrets: Option<&Secrets>,
     ssh: Option<&SshRegistry>,
-) -> Result<Vec<u8>, StreamError> {
+) -> Result<Zeroizing<Vec<u8>>, StreamError> {
+    if path == HEALTH_CHECK_PATH {
+        // `HealthCheckRequest` is empty or carries `service` in field 1. This
+        // session reports SERVING for every service it serves, so the request
+        // body is not inspected; the response is a fixed SERVING enum.
+        return Ok(Zeroizing::new(HEALTH_SERVING.to_vec()));
+    }
     if path == SSH_CHECK_PATH {
         let request =
             CheckAgentRequest::decode(message).map_err(|_| StreamError::InvalidArgument)?;
@@ -597,7 +644,7 @@ fn dispatch(
             return Err(StreamError::InvalidArgument);
         }
         return if ssh.is_some_and(|registry| registry.forwards.contains_key(id)) {
-            Ok(CheckAgentResponse.encode())
+            Ok(Zeroizing::new(CheckAgentResponse.encode()))
         } else {
             if let Some(registry) = ssh
                 && let Ok(mut missing) = registry.missing.lock()
@@ -616,10 +663,15 @@ fn dispatch(
     let secrets = secrets.ok_or(StreamError::Unimplemented)?;
     let request = GetSecretRequest::decode(message).map_err(|_| StreamError::InvalidArgument)?;
     let value = secrets.0.get(&request.id).ok_or(StreamError::NotFound)?;
-    Ok(BytesMessage {
+    // The response body carries the secret verbatim. The protobuf copy and the
+    // gRPC frame are both wiped once the write completes; the source stays in a
+    // `Zeroizing` map, and the frame is wrapped by the caller.
+    let mut message = BytesMessage {
         data: value.to_vec(),
-    }
-    .encode())
+    };
+    let encoded = message.encode();
+    message.data.zeroize();
+    Ok(Zeroizing::new(encoded))
 }
 
 fn selected_files(
@@ -798,9 +850,18 @@ async fn serve(
         .send_response(head, false)
         .map_err(|_| StreamError::Closed)?;
     if let Ok(payload) = &result {
-        let frame = neotales_docker_buildkit::grpc::encode_message(0, payload, MAX_MESSAGE_BYTES)
-            .map_err(StreamError::Wire)?;
-        write_body(&mut send, Bytes::from(frame), budget).await?;
+        let frame = Zeroizing::new(
+            neotales_docker_buildkit::grpc::encode_message(
+                0,
+                payload.as_slice(),
+                MAX_MESSAGE_BYTES,
+            )
+            .map_err(StreamError::Wire)?,
+        );
+        // Copy into the h2 send buffer, then wipe our frame immediately. A
+        // unary payload may be a secret response, so it must not linger in a
+        // dropped `Vec`.
+        write_body(&mut send, Bytes::copy_from_slice(frame.as_slice()), budget).await?;
     }
     let mut trailers = http::HeaderMap::new();
     trailers.insert("grpc-status", http::HeaderValue::from_static(status));
@@ -822,7 +883,8 @@ async fn serve(
 }
 
 // HTTP2-Settings contains a SETTINGS_MAX_CONCURRENT_STREAMS value of 100.
-// The server-side HTTP/2 handshake remains responsible for its own settings.
+// `handshake` applies the same cap (and explicit flow-control limits) to the
+// server-side HTTP/2 connection.
 #[allow(dead_code)] // Used by the future internal session connection driver.
 pub(crate) async fn upgrade(
     engine: &RawEngine,
@@ -836,10 +898,18 @@ pub(crate) async fn upgrade(
         .with_header(UPGRADE, "h2c")
         .with_header(HeaderName::from_static("http2-settings"), "AAMAAABk")
         .with_header(HeaderName::from_static("x-docker-expose-session-uuid"), id);
+    // BuildKit's client always serves the gRPC health service and lists it
+    // among the exposed methods, because the daemon health-checks the session
+    // every five seconds. Append so it is not replaced by the provider methods
+    // added below.
+    request.headers.append(
+        HeaderName::from_static("x-docker-expose-session-grpc-method"),
+        http::HeaderValue::from_static(HEALTH_CHECK_PATH),
+    );
     if expose_secrets {
-        request = request.with_header(
+        request.headers.append(
             HeaderName::from_static("x-docker-expose-session-grpc-method"),
-            SECRET_PATH,
+            http::HeaderValue::from_static(SECRET_PATH),
         );
     }
     if expose_filesync {
@@ -890,7 +960,18 @@ pub(crate) async fn handshake(
     .await?;
     // `Upgraded` includes hyper's read-ahead buffer; unsplitting preserves it.
     let io = read.unsplit(write);
-    let connection = h2::server::handshake(io)
+    // Match the `http2-settings: AAMAAABk` advertisement (100 concurrent
+    // streams) and pin the remaining flow-control limits explicitly. The bare
+    // `h2::server::handshake` used `Settings::default()`, which left the stream
+    // count unbounded.
+    let mut builder = h2::server::Builder::new();
+    builder
+        .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
+        .initial_window_size(INITIAL_STREAM_WINDOW)
+        .max_frame_size(MAX_FRAME_SIZE)
+        .max_header_list_size(MAX_HEADER_LIST_SIZE);
+    let connection = builder
+        .handshake(io)
         .await
         .map_err(|_| Error::transport("Engine session HTTP/2 handshake failed"))?;
     Ok(drive_with_providers(
@@ -1338,6 +1419,146 @@ mod tests {
         assert!(matches!(Secrets::new(many), Err(SecretError::TooLarge)));
     }
 
+    /// Send one framed request and return its gRPC status plus decoded payload.
+    async fn call_message(
+        client: &mut h2::client::SendRequest<Bytes>,
+        request: http::Request<()>,
+        body: Bytes,
+    ) -> (u32, Vec<u8>) {
+        let (response, mut send) = client.send_request(request, false).unwrap();
+        send.send_data(body, true).unwrap();
+        let mut body = response.await.unwrap().into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            received.extend_from_slice(&chunk);
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+        }
+        let trailers = body.trailers().await.unwrap().unwrap();
+        let status = trailers["grpc-status"].to_str().unwrap();
+        let code = match neotales_docker_buildkit::grpc::parse_status(Some(status), None) {
+            Ok(()) => 0,
+            Err(GrpcError::Status {
+                code,
+                message: None,
+            }) => code,
+            other => panic!("unexpected status: {other:?}"),
+        };
+        (code, received)
+    }
+
+    #[tokio::test]
+    async fn health_check_serves_repeatedly_alongside_session_providers() {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move { h2::server::handshake(server_io).await.unwrap() });
+        let (mut client, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let secrets =
+            Arc::new(Secrets::new([("token".into(), b"test-value".to_vec())].into()).unwrap());
+        let registry = Arc::new(SshRegistry::new(SshForwards::from([(
+            "default".into(),
+            SshForward::Socket("unused".into()),
+        )])));
+        let snapshot = Arc::new(super::super::buildkit_context::Snapshot {
+            entries: Vec::new(),
+        });
+        let handle = drive_with_providers(
+            server.await.unwrap(),
+            WRITE_CAPACITY_BUDGET,
+            Some(secrets),
+            Some(snapshot),
+            Some(registry),
+        );
+        let health = Bytes::from(
+            neotales_docker_buildkit::grpc::encode_message(0, b"", MAX_MESSAGE_BYTES).unwrap(),
+        );
+        // Several check intervals, with the other providers in between, so a
+        // regression that closes the session after a health check is visible.
+        for round in 0..5 {
+            let (status, body) = call_message(
+                &mut client,
+                http::Request::post(HEALTH_CHECK_PATH).body(()).unwrap(),
+                health.clone(),
+            )
+            .await;
+            assert_eq!(status, 0, "health round {round}");
+            let (_, payload, used) = decode_message(&body, MAX_MESSAGE_BYTES).unwrap();
+            assert_eq!(payload, HEALTH_SERVING);
+            assert_eq!(used, body.len());
+
+            let message = GetSecretRequest {
+                id: "token".into(),
+                ..GetSecretRequest::default()
+            }
+            .encode();
+            let frame =
+                neotales_docker_buildkit::grpc::encode_message(0, &message, MAX_MESSAGE_BYTES)
+                    .unwrap();
+            let (status, body) = call_message(
+                &mut client,
+                http::Request::post(SECRET_PATH).body(()).unwrap(),
+                Bytes::from(frame),
+            )
+            .await;
+            assert_eq!(status, 0, "secret round {round}");
+            let (_, payload, _) = decode_message(&body, MAX_MESSAGE_BYTES).unwrap();
+            assert_eq!(BytesMessage::decode(payload).unwrap().data, b"test-value");
+
+            let message = CheckAgentRequest { id: String::new() }.encode();
+            let frame =
+                neotales_docker_buildkit::grpc::encode_message(0, &message, MAX_MESSAGE_BYTES)
+                    .unwrap();
+            let (status, _) = call_message(
+                &mut client,
+                http::Request::post(SSH_CHECK_PATH).body(()).unwrap(),
+                Bytes::from(frame),
+            )
+            .await;
+            assert_eq!(status, 0, "ssh check round {round}");
+
+            // A filesync rejection keeps the filesync provider in the same
+            // task pool as the health checks.
+            let (status, _) = call_message(
+                &mut client,
+                http::Request::post(FILESYNC_PATH)
+                    .header("dir-name", "unregistered")
+                    .body(())
+                    .unwrap(),
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(status, 5, "filesync rejection round {round}");
+        }
+        drop(handle);
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn unary_read_deadline_bounds_a_stalled_peer() {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (request, _response) = conn.accept().await.unwrap().unwrap();
+            let mut body = request.into_body();
+            read_message_with_deadline(&mut body, Duration::from_millis(50)).await
+        });
+        let (mut client, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(connection);
+        // Keep the response future and send half alive so the peer sees an open
+        // request stream with no DATA and no end-of-stream.
+        let (_response, _send) = client
+            .send_request(http::Request::post(SECRET_PATH).body(()).unwrap(), false)
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(StreamError::Timeout)
+        );
+        driver.abort();
+    }
+
     async fn pair() -> (
         h2::client::SendRequest<Bytes>,
         SessionHandle,
@@ -1673,12 +1894,13 @@ mod tests {
         assert_eq!(call(&mut client, "/unknown", Bytes::new()).await, 12);
         let frame =
             neotales_docker_buildkit::grpc::encode_message(0, b"hello", MAX_MESSAGE_BYTES).unwrap();
+        // Filesync is dispatched but unimplemented without a context provider.
         assert_eq!(
-            call(&mut client, SESSION_PATHS[0], Bytes::from(frame)).await,
+            call(&mut client, FILESYNC_PATH, Bytes::from(frame)).await,
             12
         );
         let oversized = Bytes::from_static(&[0, 0, 64, 0, 1]);
-        assert_eq!(call(&mut client, SESSION_PATHS[0], oversized).await, 8);
+        assert_eq!(call(&mut client, FILESYNC_PATH, oversized).await, 8);
         drop(handle);
         let _ = tokio::time::timeout(Duration::from_secs(2), driver)
             .await
