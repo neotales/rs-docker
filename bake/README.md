@@ -6,7 +6,7 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-docker)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-docker-bake.svg)](https://crates.io/crates/neotales-docker-bake) [![docs.rs](https://docs.rs/neotales-docker-bake/badge.svg)](https://docs.rs/neotales-docker-bake) [![CI](https://github.com/neotales/rs-docker/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-docker/actions/workflows/ci.yml)
 
 ## Install
 
@@ -110,4 +110,4 @@ The default crate accepts Docker Bake's JSON shape, not HCL. The bounded target 
 
 ## Licence
 
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-docker/blob/dev/bake/LICENSE.md)

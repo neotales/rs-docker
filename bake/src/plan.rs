@@ -1,6 +1,13 @@
 //! Inheritance resolution, target selection, and dependency-first planning.
+//!
+//! Every graph walk in this module is iterative and depth-bounded so an
+//! untrusted document inside [`MAX_DOCUMENT_BYTES`](crate::MAX_DOCUMENT_BYTES)
+//! cannot overflow the thread stack with a long inheritance or dependency
+//! chain. Aggregate outputs are bounded as well: group expansion, the selected
+//! target graph, variable substitution, and the materialized document each have
+//! a finite budget.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::environment::Platform;
 use indexmap::IndexMap;
@@ -8,10 +15,27 @@ use indexmap::IndexMap;
 use crate::{
     BakeError, BakeResult,
     document::{
-        BakeDocument, DEFAULT_CONTEXT, DEFAULT_DOCKERFILE, DEFAULT_NAME, Group, ResolvedTarget,
-        TargetDefinition, Variable, VariableValues, validate_name,
+        BakeDocument, DEFAULT_CONTEXT, DEFAULT_DOCKERFILE, DEFAULT_NAME, Group, MAX_NAME_BYTES,
+        ResolvedTarget, TargetDefinition, Variable, VariableValues, validate_name,
     },
 };
+
+/// Maximum nesting depth accepted while resolving inheritance, groups, or named
+/// target contexts.
+///
+/// A document small enough to parse can chain tens of thousands of targets;
+/// this bound keeps every iterative walk finite and predictable instead of
+/// relying on the thread stack.
+pub const MAX_INHERITANCE_DEPTH: usize = 64;
+
+/// Maximum number of targets retained in one selected graph.
+pub const MAX_GRAPH_TARGETS: usize = 100_000;
+
+/// Maximum aggregate bytes produced by group expansion and materialization.
+pub const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum aggregate bytes produced by Bake variable substitution.
+pub const MAX_SUBSTITUTION_BYTES: usize = 4 * 1024 * 1024;
 
 /// A normalized document with every target inheritance chain resolved.
 ///
@@ -19,17 +43,39 @@ use crate::{
 /// contexts, even when a later selection uses only a subset. This keeps a
 /// document from acquiring different validity depending on which target a
 /// caller happens to request.
+///
+/// The fields are private: a normalized document is a validated graph, and
+/// allowing a caller to edit it would let a mutation bypass the cycle and
+/// resource checks performed during normalization.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NormalizedDocument {
-    /// Declared variables, copied without mutation.
-    pub variables: IndexMap<String, Variable>,
-    /// Declared groups, copied without mutation.
-    pub groups: IndexMap<String, Group>,
-    /// Fully resolved targets in declaration order.
-    pub targets: IndexMap<String, ResolvedTarget>,
+    variables: IndexMap<String, Variable>,
+    groups: IndexMap<String, Group>,
+    targets: IndexMap<String, ResolvedTarget>,
 }
 
 impl NormalizedDocument {
+    /// Returns declared variables in declaration order.
+    #[must_use]
+    pub fn variables(&self) -> &IndexMap<String, Variable> {
+        &self.variables
+    }
+
+    /// Returns declared groups in declaration order.
+    #[must_use]
+    pub fn groups(&self) -> &IndexMap<String, Group> {
+        &self.groups
+    }
+
+    /// Returns fully resolved targets in original declaration order.
+    ///
+    /// This is the order the targets appeared in the source document, not the
+    /// dependency-first order [`TargetGraph::execution_order`] reports.
+    #[must_use]
+    pub fn targets(&self) -> &IndexMap<String, ResolvedTarget> {
+        &self.targets
+    }
+
     /// Returns a normalized target by name.
     #[must_use]
     pub fn target(&self, name: &str) -> Option<&ResolvedTarget> {
@@ -42,7 +88,7 @@ impl NormalizedDocument {
         self.groups.get(name)
     }
 
-    /// Returns target names in declaration order.
+    /// Returns target names in original declaration order.
     pub fn target_names(&self) -> impl Iterator<Item = &str> {
         self.targets.keys().map(String::as_str)
     }
@@ -64,8 +110,10 @@ impl NormalizedDocument {
     /// # Errors
     ///
     /// Returns an error for an unknown selector, a malformed group reference,
-    /// or a dependency cycle. Normalization normally catches the latter before
-    /// this method is called.
+    /// a dependency cycle, or an exceeded graph/expansion budget. Normalization
+    /// normally catches cycles before this method is called, but planning keeps
+    /// its own visiting/completed state so it never trusts a graph it has not
+    /// walked itself.
     pub fn plan(&self, requested: &[&str]) -> BakeResult<TargetGraph> {
         self.plan_names(requested.iter().copied())
     }
@@ -99,24 +147,31 @@ impl NormalizedDocument {
             requested
         };
         deduplicate(&mut selectors);
+        if selectors.len() > MAX_GRAPH_TARGETS {
+            return Err(BakeError::ResourceLimitExceeded {
+                resource: "target graph",
+                limit: MAX_GRAPH_TARGETS,
+            });
+        }
 
         let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        let mut expansion_bytes = 0usize;
         for selector in &selectors {
-            self.expand_selector(selector, &mut selected)?;
+            self.expand_selector(selector, &mut selected, &mut seen, &mut expansion_bytes)?;
         }
-        deduplicate(&mut selected);
 
         let mut targets = IndexMap::with_capacity(selected.len());
         let mut edges = IndexMap::with_capacity(selected.len());
         let mut inheritance = IndexMap::with_capacity(selected.len());
-        let mut dependency_stack = Vec::new();
+        let mut states = HashMap::new();
         for name in selected {
             self.add_target_closure(
                 &name,
                 &mut targets,
                 &mut edges,
                 &mut inheritance,
-                &mut dependency_stack,
+                &mut states,
             )?;
         }
 
@@ -136,12 +191,25 @@ impl NormalizedDocument {
         }
     }
 
-    fn expand_selector(&self, selector: &str, selected: &mut Vec<String>) -> BakeResult<()> {
+    fn expand_selector(
+        &self,
+        selector: &str,
+        selected: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+        expansion_bytes: &mut usize,
+    ) -> BakeResult<()> {
+        // Selectors are names or name globs. A longer string cannot name a
+        // validated target or group, and refusing it here keeps glob matching
+        // inside a fixed cost.
+        if selector.len() > MAX_NAME_BYTES {
+            return Err(BakeError::UnknownSelection(selector.to_owned()));
+        }
+
         if !selector.contains(['*', '?', '[']) {
             if self.groups.contains_key(selector) {
-                self.expand_group(selector, selected, &mut Vec::new())?;
+                self.expand_group(selector, selected, seen, expansion_bytes)?;
             } else if self.targets.contains_key(selector) {
-                selected.push(selector.to_owned());
+                push_selected(selector.to_owned(), selected, seen, expansion_bytes)?;
             } else {
                 return Err(BakeError::UnknownSelection(selector.to_owned()));
             }
@@ -149,87 +217,118 @@ impl NormalizedDocument {
         }
 
         let mut matches = Vec::new();
+        let mut seen_names = HashSet::new();
         for name in self.groups.keys() {
-            if glob_matches(selector, name) {
+            if glob_matches(selector, name) && seen_names.insert(name.clone()) {
                 matches.push(name.clone());
             }
         }
         for name in self.targets.keys() {
-            if glob_matches(selector, name) {
+            if glob_matches(selector, name) && seen_names.insert(name.clone()) {
                 matches.push(name.clone());
             }
         }
-        matches.dedup();
         if matches.is_empty() {
             return Err(BakeError::UnknownSelection(selector.to_owned()));
         }
         for name in matches {
             if self.groups.contains_key(&name) {
-                self.expand_group(&name, selected, &mut Vec::new())?;
+                self.expand_group(&name, selected, seen, expansion_bytes)?;
             } else {
-                selected.push(name);
+                push_selected(name, selected, seen, expansion_bytes)?;
             }
         }
         Ok(())
     }
 
+    /// Expands a group without recursion, deduplicating targets as it goes.
     fn expand_group(
         &self,
-        name: &str,
+        root: &str,
         selected: &mut Vec<String>,
-        stack: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+        expansion_bytes: &mut usize,
     ) -> BakeResult<()> {
-        if let Some(position) = stack.iter().position(|item| item == name) {
-            let mut trace = stack[position..].to_vec();
-            trace.push(name.to_owned());
-            return Err(BakeError::GroupCycle { trace });
-        }
-        let Some(group) = self.groups.get(name) else {
-            return Err(BakeError::MissingGroup(name.to_owned()));
-        };
-        stack.push(name.to_owned());
-        for target in &group.targets {
-            if self.groups.contains_key(target) {
-                self.expand_group(target, selected, stack)?;
-            } else if self.targets.contains_key(target) {
-                selected.push(target.clone());
+        let mut states = HashMap::new();
+        let mut frames = Vec::new();
+        enter_group(root, self, &mut frames, &mut states)?;
+
+        while let Some(frame) = frames.last() {
+            let name = frame.name.clone();
+            let next = frame.next;
+            let target = self
+                .groups
+                .get(&name)
+                .ok_or_else(|| BakeError::MissingGroup(name.clone()))?
+                .targets
+                .get(next)
+                .cloned();
+            if let Some(target) = target {
+                if let Some(frame) = frames.last_mut() {
+                    frame.next += 1;
+                }
+                if self.groups.contains_key(&target) {
+                    match states.get(&target) {
+                        Some(ResolveState::Resolved) => {}
+                        Some(ResolveState::Visiting) => return Err(group_cycle(&frames, &target)),
+                        None => enter_group(&target, self, &mut frames, &mut states)?,
+                    }
+                } else if self.targets.contains_key(&target) {
+                    push_selected(target, selected, seen, expansion_bytes)?;
+                } else {
+                    return Err(BakeError::MissingTarget(target));
+                }
             } else {
-                return Err(BakeError::MissingTarget(target.clone()));
+                states.insert(name, ResolveState::Resolved);
+                frames.pop();
             }
         }
-        stack.pop();
         Ok(())
     }
 
     fn add_target_closure(
         &self,
-        name: &str,
+        root: &str,
         targets: &mut IndexMap<String, ResolvedTarget>,
         edges: &mut IndexMap<String, Vec<String>>,
         inheritance: &mut IndexMap<String, Vec<String>>,
-        stack: &mut Vec<String>,
+        states: &mut HashMap<String, ResolveState>,
     ) -> BakeResult<()> {
-        if targets.contains_key(name) {
-            return Ok(());
+        match states.get(root) {
+            Some(ResolveState::Resolved) => return Ok(()),
+            Some(ResolveState::Visiting) => {
+                return Err(BakeError::DependencyCycle {
+                    trace: vec![root.to_owned(), root.to_owned()],
+                });
+            }
+            None => {}
         }
-        if let Some(position) = stack.iter().position(|item| item == name) {
-            let mut trace = stack[position..].to_vec();
-            trace.push(name.to_owned());
-            return Err(BakeError::DependencyCycle { trace });
-        }
-        let Some(target) = self.targets.get(name) else {
-            return Err(BakeError::MissingTarget(name.to_owned()));
-        };
 
-        stack.push(name.to_owned());
-        targets.insert(name.to_owned(), target.clone());
-        let dependencies = target_dependencies(name, target)?;
-        for dependency in &dependencies {
-            self.add_target_closure(dependency, targets, edges, inheritance, stack)?;
+        let mut frames = Vec::new();
+        enter_closure(root, self, targets, states, &mut frames)?;
+
+        while let Some(frame) = frames.last() {
+            let name = frame.name.clone();
+            let next = frame.next;
+            let dependency = frame.dependencies.get(next).cloned();
+            if let Some(dependency) = dependency {
+                if let Some(frame) = frames.last_mut() {
+                    frame.next += 1;
+                }
+                match states.get(&dependency) {
+                    Some(ResolveState::Resolved) => {}
+                    Some(ResolveState::Visiting) => {
+                        return Err(closure_cycle(&frames, &dependency));
+                    }
+                    None => enter_closure(&dependency, self, targets, states, &mut frames)?,
+                }
+            } else {
+                states.insert(name.clone(), ResolveState::Resolved);
+                let frame = frames.pop().expect("the loop observed this frame");
+                edges.insert(name.clone(), frame.dependencies);
+                inheritance.insert(name, frame.inherits);
+            }
         }
-        stack.pop();
-        edges.insert(name.to_owned(), dependencies);
-        inheritance.insert(name.to_owned(), target.inherits.clone());
         Ok(())
     }
 }
@@ -239,20 +338,42 @@ impl NormalizedDocument {
 /// `edges` contains execution dependencies from named `target:` contexts.
 /// `inheritance` records the direct bases used to produce each node. The graph
 /// owns its targets, so it can outlive the parsed document without exposing
-/// mutable parser state or builder internals.
+/// mutable parser state or builder internals. Its fields are private so the
+/// validated edges and insertion order cannot be edited after construction.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TargetGraph {
-    /// Selectors supplied by the caller, or the implicit default selection.
-    pub requested: Vec<String>,
-    /// Selected target nodes and their normalized configurations.
-    pub targets: IndexMap<String, ResolvedTarget>,
-    /// Named-context execution edges, in deterministic declaration order.
-    pub edges: IndexMap<String, Vec<String>>,
-    /// Direct inheritance edges for selected target nodes.
-    pub inheritance: IndexMap<String, Vec<String>>,
+    requested: Vec<String>,
+    targets: IndexMap<String, ResolvedTarget>,
+    edges: IndexMap<String, Vec<String>>,
+    inheritance: IndexMap<String, Vec<String>>,
 }
 
 impl TargetGraph {
+    /// Returns the selectors supplied by the caller, or the implicit default
+    /// selection.
+    #[must_use]
+    pub fn requested(&self) -> &[String] {
+        &self.requested
+    }
+
+    /// Returns selected target nodes and their normalized configurations.
+    #[must_use]
+    pub fn targets(&self) -> &IndexMap<String, ResolvedTarget> {
+        &self.targets
+    }
+
+    /// Returns named-context execution edges keyed by target name.
+    #[must_use]
+    pub fn edges(&self) -> &IndexMap<String, Vec<String>> {
+        &self.edges
+    }
+
+    /// Returns the direct inheritance edges for selected target nodes.
+    #[must_use]
+    pub fn inheritance(&self) -> &IndexMap<String, Vec<String>> {
+        &self.inheritance
+    }
+
     /// Returns a selected target by name.
     #[must_use]
     pub fn target(&self, name: &str) -> Option<&ResolvedTarget> {
@@ -260,35 +381,56 @@ impl TargetGraph {
     }
 
     /// Returns the dependency-first execution order.
+    ///
+    /// This is the order a builder should execute targets so every named
+    /// context dependency is ready first. It is not declaration order; see
+    /// [`Self::target_names`].
     #[must_use]
     pub fn execution_order(&self) -> Vec<String> {
         let mut visited = vec![false; self.targets.len()];
         let mut order = Vec::with_capacity(self.targets.len());
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+
         for name in self.targets.keys() {
-            self.visit_for_order(name, &mut visited, &mut order);
+            let Some(root) = self.targets.get_index_of(name) else {
+                continue;
+            };
+            if visited[root] {
+                continue;
+            }
+            visited[root] = true;
+            stack.push((root, 0));
+            while let Some(&(index, next)) = stack.last() {
+                let Some(name) = self.targets.get_index(index).map(|(name, _)| name.as_str())
+                else {
+                    break;
+                };
+                let dependencies = self.edges.get(name).map_or(&[][..], Vec::as_slice);
+                if let Some(dependency) = dependencies.get(next) {
+                    if let Some(frame) = stack.last_mut() {
+                        frame.1 += 1;
+                    }
+                    if let Some(dependency) = self.targets.get_index_of(dependency)
+                        && !visited[dependency]
+                    {
+                        visited[dependency] = true;
+                        stack.push((dependency, 0));
+                    }
+                } else {
+                    order.push(name.to_owned());
+                    stack.pop();
+                }
+            }
         }
         order
     }
 
-    /// Returns the target names in graph insertion order.
+    /// Returns the selected target names in insertion order.
+    ///
+    /// Insertion order places a target before the dependencies it pulled in.
+    /// Use [`Self::execution_order`] for the dependency-first order.
     pub fn target_names(&self) -> impl Iterator<Item = &str> {
         self.targets.keys().map(String::as_str)
-    }
-
-    fn visit_for_order(&self, name: &str, visited: &mut [bool], order: &mut Vec<String>) {
-        let Some(index) = self.targets.get_index_of(name) else {
-            return;
-        };
-        if visited[index] {
-            return;
-        }
-        visited[index] = true;
-        if let Some(dependencies) = self.edges.get(name) {
-            for dependency in dependencies {
-                self.visit_for_order(dependency, visited, order);
-            }
-        }
-        order.push(name.to_owned());
     }
 }
 
@@ -296,7 +438,8 @@ impl TargetGraph {
 ///
 /// # Errors
 ///
-/// Returns an inheritance, group, named-context, or variable error.
+/// Returns an inheritance, group, named-context, depth, resource, or variable
+/// error.
 pub fn normalize(document: &BakeDocument) -> BakeResult<NormalizedDocument> {
     let values = document
         .variables
@@ -313,7 +456,8 @@ pub fn normalize(document: &BakeDocument) -> BakeResult<NormalizedDocument> {
 ///
 /// # Errors
 ///
-/// Returns an inheritance, group, named-context, or variable error.
+/// Returns an inheritance, group, named-context, depth, resource, or variable
+/// error.
 pub fn normalize_with_values(
     document: &BakeDocument,
     values: &VariableValues,
@@ -333,21 +477,36 @@ pub fn normalize_with_values(
 
     let mut resolved = IndexMap::with_capacity(document.targets.len());
     let mut states = HashMap::with_capacity(document.targets.len());
-    let mut stack = Vec::new();
     for name in document.targets.keys() {
-        resolve_target(name, document, &mut resolved, &mut states, &mut stack)?;
+        resolve_target(name, document, &mut resolved, &mut states)?;
     }
 
-    let mut normalized_targets = IndexMap::with_capacity(resolved.len());
-    for (name, definition) in &resolved {
-        let direct_inherits = document
-            .targets
+    // Materialize in the order the targets were declared. Resolution itself is
+    // necessarily base-before-child, but the normalized document and any
+    // selection keep the caller's declaration order.
+    let mut normalized_targets = IndexMap::with_capacity(document.targets.len());
+    let mut substitution_bytes = 0usize;
+    let mut expanded_bytes = 0usize;
+    for name in document.targets.keys() {
+        let definition = resolved
             .get(name)
-            .map_or_default(|target| target.inherits.clone());
-        normalized_targets.insert(
-            name.clone(),
-            materialize_target(name, &direct_inherits, definition, &effective_values)?,
-        );
+            .ok_or_else(|| BakeError::MissingTarget(name.clone()))?;
+        let direct_inherits = &document.targets[name].inherits;
+        let materialized = materialize_target(
+            name,
+            direct_inherits,
+            definition,
+            &effective_values,
+            &mut substitution_bytes,
+        )?;
+        expanded_bytes = expanded_bytes.saturating_add(resolved_target_bytes(&materialized));
+        if expanded_bytes > MAX_EXPANDED_BYTES {
+            return Err(BakeError::ResourceLimitExceeded {
+                resource: "expanded target document",
+                limit: MAX_EXPANDED_BYTES,
+            });
+        }
+        normalized_targets.insert(name.clone(), materialized);
     }
 
     let normalized = NormalizedDocument {
@@ -386,55 +545,112 @@ enum ResolveState {
     Resolved,
 }
 
+struct ResolveFrame {
+    name: String,
+    declaration: TargetDefinition,
+    merged: TargetDefinition,
+    next: usize,
+}
+
 fn resolve_target(
-    name: &str,
+    root: &str,
     document: &BakeDocument,
     resolved: &mut IndexMap<String, TargetDefinition>,
     states: &mut HashMap<String, ResolveState>,
-    stack: &mut Vec<String>,
-) -> BakeResult<TargetDefinition> {
-    if let Some(state) = states.get(name) {
-        if *state == ResolveState::Resolved {
-            return resolved
-                .get(name)
-                .cloned()
-                .ok_or_else(|| BakeError::MissingTarget(name.to_owned()));
-        }
-        let position = stack
-            .iter()
-            .position(|item| item == name)
-            .unwrap_or_default();
-        let mut trace = stack[position..].to_vec();
-        trace.push(name.to_owned());
-        return Err(BakeError::InheritanceCycle { trace });
-    }
-    let declaration = document
-        .targets
-        .get(name)
-        .cloned()
-        .ok_or_else(|| BakeError::MissingTarget(name.to_owned()))?;
-
-    states.insert(name.to_owned(), ResolveState::Visiting);
-    stack.push(name.to_owned());
-    let mut merged = TargetDefinition::default();
-    for base in &declaration.inherits {
-        if !document.targets.contains_key(base) {
-            return Err(BakeError::MissingInheritance {
-                target: name.to_owned(),
-                base: base.clone(),
+) -> BakeResult<()> {
+    match states.get(root) {
+        Some(ResolveState::Resolved) => return Ok(()),
+        Some(ResolveState::Visiting) => {
+            return Err(BakeError::InheritanceCycle {
+                trace: vec![root.to_owned(), root.to_owned()],
             });
         }
-        let base_definition = match resolved.get(base).cloned() {
-            Some(base_definition) => base_definition,
-            None => resolve_target(base, document, resolved, states, stack)?,
-        };
-        merge_definition(&mut merged, &base_definition);
+        None => {}
     }
-    merge_definition(&mut merged, &declaration);
-    stack.pop();
-    states.insert(name.to_owned(), ResolveState::Resolved);
-    resolved.insert(name.to_owned(), merged.clone());
-    Ok(merged)
+
+    let declaration = document
+        .targets
+        .get(root)
+        .cloned()
+        .ok_or_else(|| BakeError::MissingTarget(root.to_owned()))?;
+    states.insert(root.to_owned(), ResolveState::Visiting);
+    let mut frames = vec![ResolveFrame {
+        name: root.to_owned(),
+        declaration,
+        merged: TargetDefinition::default(),
+        next: 0,
+    }];
+
+    while let Some(frame) = frames.last() {
+        let name = frame.name.clone();
+        let next = frame.next;
+        let base = frame.declaration.inherits.get(next).cloned();
+        if let Some(base) = base {
+            if let Some(frame) = frames.last_mut() {
+                frame.next += 1;
+            }
+            if !document.targets.contains_key(&base) {
+                return Err(BakeError::MissingInheritance { target: name, base });
+            }
+            match states.get(&base) {
+                Some(ResolveState::Resolved) => {
+                    let base_definition = resolved
+                        .get(&base)
+                        .cloned()
+                        .ok_or_else(|| BakeError::MissingTarget(base.clone()))?;
+                    if let Some(frame) = frames.last_mut() {
+                        merge_definition(&mut frame.merged, &base_definition);
+                    }
+                }
+                Some(ResolveState::Visiting) => {
+                    return Err(inheritance_cycle(&frames, &base));
+                }
+                None => {
+                    if frames.len() >= MAX_INHERITANCE_DEPTH {
+                        return Err(BakeError::DepthLimitExceeded {
+                            graph: "inheritance",
+                            limit: MAX_INHERITANCE_DEPTH,
+                        });
+                    }
+                    let base_declaration = document
+                        .targets
+                        .get(&base)
+                        .cloned()
+                        .ok_or_else(|| BakeError::MissingTarget(base.clone()))?;
+                    states.insert(base.clone(), ResolveState::Visiting);
+                    frames.push(ResolveFrame {
+                        name: base,
+                        declaration: base_declaration,
+                        merged: TargetDefinition::default(),
+                        next: 0,
+                    });
+                }
+            }
+        } else {
+            states.insert(name.clone(), ResolveState::Resolved);
+            let frame = frames.pop().expect("the loop observed this frame");
+            let mut merged = frame.merged;
+            merge_definition(&mut merged, &frame.declaration);
+            resolved.insert(name.clone(), merged.clone());
+            if let Some(parent) = frames.last_mut() {
+                merge_definition(&mut parent.merged, &merged);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inheritance_cycle(frames: &[ResolveFrame], repeated: &str) -> BakeError {
+    let position = frames
+        .iter()
+        .position(|frame| frame.name == repeated)
+        .unwrap_or_default();
+    let mut trace = frames[position..]
+        .iter()
+        .map(|frame| frame.name.clone())
+        .collect::<Vec<_>>();
+    trace.push(repeated.to_owned());
+    BakeError::InheritanceCycle { trace }
 }
 
 fn merge_definition(base: &mut TargetDefinition, overlay: &TargetDefinition) {
@@ -514,87 +730,246 @@ fn validate_variable_names(document: &BakeDocument, values: &VariableValues) -> 
 
 fn validate_groups(document: &NormalizedDocument) -> BakeResult<()> {
     let mut states = HashMap::with_capacity(document.groups.len());
-    let mut stack = Vec::new();
     for name in document.groups.keys() {
-        validate_group(name, document, &mut states, &mut stack)?;
+        validate_group(name, document, &mut states)?;
     }
     Ok(())
 }
 
-fn validate_group(
+struct GroupFrame {
+    name: String,
+    next: usize,
+}
+
+fn enter_group(
     name: &str,
     document: &NormalizedDocument,
+    frames: &mut Vec<GroupFrame>,
     states: &mut HashMap<String, ResolveState>,
-    stack: &mut Vec<String>,
 ) -> BakeResult<()> {
-    if let Some(state) = states.get(name) {
-        if *state == ResolveState::Resolved {
-            return Ok(());
-        }
-        let position = stack
-            .iter()
-            .position(|item| item == name)
-            .unwrap_or_default();
-        let mut trace = stack[position..].to_vec();
-        trace.push(name.to_owned());
-        return Err(BakeError::GroupCycle { trace });
+    if frames.len() >= MAX_INHERITANCE_DEPTH {
+        return Err(BakeError::DepthLimitExceeded {
+            graph: "group",
+            limit: MAX_INHERITANCE_DEPTH,
+        });
     }
-    let group = document
-        .groups
-        .get(name)
-        .ok_or_else(|| BakeError::MissingGroup(name.to_owned()))?;
+    if !document.groups.contains_key(name) {
+        return Err(BakeError::MissingGroup(name.to_owned()));
+    }
     states.insert(name.to_owned(), ResolveState::Visiting);
-    stack.push(name.to_owned());
-    for target in &group.targets {
-        if document.groups.contains_key(target) {
-            validate_group(target, document, states, stack)?;
-        } else if !document.targets.contains_key(target) {
-            return Err(BakeError::MissingTarget(target.clone()));
+    frames.push(GroupFrame {
+        name: name.to_owned(),
+        next: 0,
+    });
+    Ok(())
+}
+
+fn group_cycle(frames: &[GroupFrame], repeated: &str) -> BakeError {
+    let position = frames
+        .iter()
+        .position(|frame| frame.name == repeated)
+        .unwrap_or_default();
+    let mut trace = frames[position..]
+        .iter()
+        .map(|frame| frame.name.clone())
+        .collect::<Vec<_>>();
+    trace.push(repeated.to_owned());
+    BakeError::GroupCycle { trace }
+}
+
+fn validate_group(
+    root: &str,
+    document: &NormalizedDocument,
+    states: &mut HashMap<String, ResolveState>,
+) -> BakeResult<()> {
+    match states.get(root) {
+        Some(ResolveState::Resolved) => return Ok(()),
+        Some(ResolveState::Visiting) => {
+            return Err(BakeError::GroupCycle {
+                trace: vec![root.to_owned(), root.to_owned()],
+            });
+        }
+        None => {}
+    }
+
+    let mut frames = Vec::new();
+    enter_group(root, document, &mut frames, states)?;
+    while let Some(frame) = frames.last() {
+        let name = frame.name.clone();
+        let next = frame.next;
+        let target = document
+            .groups
+            .get(&name)
+            .ok_or_else(|| BakeError::MissingGroup(name.clone()))?
+            .targets
+            .get(next)
+            .cloned();
+        if let Some(target) = target {
+            if let Some(frame) = frames.last_mut() {
+                frame.next += 1;
+            }
+            if document.groups.contains_key(&target) {
+                match states.get(&target) {
+                    Some(ResolveState::Resolved) => {}
+                    Some(ResolveState::Visiting) => return Err(group_cycle(&frames, &target)),
+                    None => enter_group(&target, document, &mut frames, states)?,
+                }
+            } else if !document.targets.contains_key(&target) {
+                return Err(BakeError::MissingTarget(target));
+            }
+        } else {
+            states.insert(name, ResolveState::Resolved);
+            frames.pop();
         }
     }
-    stack.pop();
-    states.insert(name.to_owned(), ResolveState::Resolved);
     Ok(())
 }
 
 fn validate_context_graph(document: &NormalizedDocument) -> BakeResult<()> {
     let mut states = HashMap::with_capacity(document.targets.len());
-    let mut stack = Vec::new();
     for name in document.targets.keys() {
-        validate_context_target(name, document, &mut states, &mut stack)?;
+        validate_context_target(name, document, &mut states)?;
     }
     Ok(())
 }
 
-fn validate_context_target(
+struct ContextFrame {
+    name: String,
+    dependencies: Vec<String>,
+    next: usize,
+}
+
+fn enter_context(
     name: &str,
     document: &NormalizedDocument,
+    frames: &mut Vec<ContextFrame>,
     states: &mut HashMap<String, ResolveState>,
-    stack: &mut Vec<String>,
 ) -> BakeResult<()> {
-    if let Some(state) = states.get(name) {
-        if *state == ResolveState::Resolved {
-            return Ok(());
-        }
-        let position = stack
-            .iter()
-            .position(|item| item == name)
-            .unwrap_or_default();
-        let mut trace = stack[position..].to_vec();
-        trace.push(name.to_owned());
-        return Err(BakeError::DependencyCycle { trace });
+    if frames.len() >= MAX_INHERITANCE_DEPTH {
+        return Err(BakeError::DepthLimitExceeded {
+            graph: "dependency",
+            limit: MAX_INHERITANCE_DEPTH,
+        });
     }
     let target = document
         .targets
         .get(name)
         .ok_or_else(|| BakeError::MissingTarget(name.to_owned()))?;
+    let dependencies = target_dependencies(name, target)?;
     states.insert(name.to_owned(), ResolveState::Visiting);
-    stack.push(name.to_owned());
-    for dependency in target_dependencies(name, target)? {
-        validate_context_target(&dependency, document, states, stack)?;
+    frames.push(ContextFrame {
+        name: name.to_owned(),
+        dependencies,
+        next: 0,
+    });
+    Ok(())
+}
+
+fn dependency_cycle(frames: &[ContextFrame], repeated: &str) -> BakeError {
+    let position = frames
+        .iter()
+        .position(|frame| frame.name == repeated)
+        .unwrap_or_default();
+    let mut trace = frames[position..]
+        .iter()
+        .map(|frame| frame.name.clone())
+        .collect::<Vec<_>>();
+    trace.push(repeated.to_owned());
+    BakeError::DependencyCycle { trace }
+}
+
+fn validate_context_target(
+    root: &str,
+    document: &NormalizedDocument,
+    states: &mut HashMap<String, ResolveState>,
+) -> BakeResult<()> {
+    match states.get(root) {
+        Some(ResolveState::Resolved) => return Ok(()),
+        Some(ResolveState::Visiting) => {
+            return Err(BakeError::DependencyCycle {
+                trace: vec![root.to_owned(), root.to_owned()],
+            });
+        }
+        None => {}
     }
-    stack.pop();
-    states.insert(name.to_owned(), ResolveState::Resolved);
+
+    let mut frames = Vec::new();
+    enter_context(root, document, &mut frames, states)?;
+    while let Some(frame) = frames.last() {
+        let name = frame.name.clone();
+        let next = frame.next;
+        let dependency = frame.dependencies.get(next).cloned();
+        if let Some(dependency) = dependency {
+            if let Some(frame) = frames.last_mut() {
+                frame.next += 1;
+            }
+            match states.get(&dependency) {
+                Some(ResolveState::Resolved) => {}
+                Some(ResolveState::Visiting) => {
+                    return Err(dependency_cycle(&frames, &dependency));
+                }
+                None => enter_context(&dependency, document, &mut frames, states)?,
+            }
+        } else {
+            states.insert(name, ResolveState::Resolved);
+            frames.pop();
+        }
+    }
+    Ok(())
+}
+
+struct ClosureFrame {
+    name: String,
+    dependencies: Vec<String>,
+    inherits: Vec<String>,
+    next: usize,
+}
+
+fn closure_cycle(frames: &[ClosureFrame], repeated: &str) -> BakeError {
+    let position = frames
+        .iter()
+        .position(|frame| frame.name == repeated)
+        .unwrap_or_default();
+    let mut trace = frames[position..]
+        .iter()
+        .map(|frame| frame.name.clone())
+        .collect::<Vec<_>>();
+    trace.push(repeated.to_owned());
+    BakeError::DependencyCycle { trace }
+}
+
+fn enter_closure(
+    name: &str,
+    document: &NormalizedDocument,
+    targets: &mut IndexMap<String, ResolvedTarget>,
+    states: &mut HashMap<String, ResolveState>,
+    frames: &mut Vec<ClosureFrame>,
+) -> BakeResult<()> {
+    if frames.len() >= MAX_INHERITANCE_DEPTH {
+        return Err(BakeError::DepthLimitExceeded {
+            graph: "dependency",
+            limit: MAX_INHERITANCE_DEPTH,
+        });
+    }
+    if targets.len() >= MAX_GRAPH_TARGETS {
+        return Err(BakeError::ResourceLimitExceeded {
+            resource: "target graph",
+            limit: MAX_GRAPH_TARGETS,
+        });
+    }
+    let target = document
+        .targets
+        .get(name)
+        .ok_or_else(|| BakeError::MissingTarget(name.to_owned()))?;
+    let dependencies = target_dependencies(name, target)?;
+    targets.insert(name.to_owned(), target.clone());
+    states.insert(name.to_owned(), ResolveState::Visiting);
+    frames.push(ClosureFrame {
+        name: name.to_owned(),
+        dependencies,
+        inherits: target.inherits.clone(),
+        next: 0,
+    });
     Ok(())
 }
 
@@ -622,105 +997,144 @@ fn materialize_target(
     direct_inherits: &[String],
     definition: &TargetDefinition,
     values: &VariableValues,
+    substitution_bytes: &mut usize,
 ) -> BakeResult<ResolvedTarget> {
     let context = definition
         .context
         .as_deref()
         .filter(|value| !value.is_empty())
         .map_or(Ok(DEFAULT_CONTEXT.to_owned()), |value| {
-            expand_string(value, values)
+            expand_string(value, values, substitution_bytes)
         })?;
     let dockerfile = definition
         .dockerfile
         .as_deref()
         .filter(|value| !value.is_empty())
         .map_or(Ok(DEFAULT_DOCKERFILE.to_owned()), |value| {
-            expand_string(value, values)
+            expand_string(value, values, substitution_bytes)
         })?;
     Ok(ResolvedTarget {
         name: name.to_owned(),
         inherits: direct_inherits.to_vec(),
         context,
         dockerfile,
-        args: expand_optional_map(definition.args.clone(), values)?,
-        labels: expand_optional_map(definition.labels.clone(), values)?,
-        contexts: expand_map(definition.contexts.clone(), values)?,
-        tags: expand_list(definition.tags.clone(), values)?,
-        platforms: expand_list(definition.platforms.clone(), values)?,
-        target: expand_optional(definition.target.clone(), values)?,
+        args: expand_optional_map(definition.args.clone(), values, substitution_bytes)?,
+        labels: expand_optional_map(definition.labels.clone(), values, substitution_bytes)?,
+        contexts: expand_map(definition.contexts.clone(), values, substitution_bytes)?,
+        tags: expand_list(definition.tags.clone(), values, substitution_bytes)?,
+        platforms: expand_list(definition.platforms.clone(), values, substitution_bytes)?,
+        target: expand_optional(definition.target.clone(), values, substitution_bytes)?,
         no_cache: definition.no_cache.unwrap_or(false),
         pull: definition.pull.unwrap_or(false),
         description: definition.description.clone(),
     })
 }
 
-fn deduplicate(values: &mut Vec<String>) {
-    let mut seen = Vec::new();
-    values.retain(|value| {
-        if seen.iter().any(|item| item == value) {
-            false
-        } else {
-            seen.push(value.clone());
-            true
-        }
-    });
+fn resolved_target_bytes(target: &ResolvedTarget) -> usize {
+    let mut bytes = target.name.len()
+        + target.context.len()
+        + target.dockerfile.len()
+        + target.description.as_ref().map_or(0, String::len)
+        + target.target.as_ref().map_or(0, String::len);
+    for value in target
+        .inherits
+        .iter()
+        .chain(&target.tags)
+        .chain(&target.platforms)
+    {
+        bytes = bytes.saturating_add(value.len());
+    }
+    for (name, value) in target.args.iter().chain(&target.labels) {
+        bytes = bytes
+            .saturating_add(name.len())
+            .saturating_add(value.as_ref().map_or(0, String::len));
+    }
+    for (name, value) in &target.contexts {
+        bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
+    }
+    bytes
 }
 
-fn glob_matches(pattern: &str, value: &str) -> bool {
-    fn visit(
-        pattern: &[char],
-        pattern_index: usize,
-        value: &[char],
-        value_index: usize,
-        memo: &mut [Vec<Option<bool>>],
-    ) -> bool {
-        if let Some(result) = memo[pattern_index][value_index] {
-            return result;
-        }
-        let result = if pattern_index == pattern.len() {
-            value_index == value.len()
-        } else {
-            match pattern[pattern_index] {
-                '*' => {
-                    visit(pattern, pattern_index + 1, value, value_index, memo)
-                        || (value_index < value.len()
-                            && visit(pattern, pattern_index, value, value_index + 1, memo))
-                }
-                '?' => {
-                    value_index < value.len()
-                        && visit(pattern, pattern_index + 1, value, value_index + 1, memo)
-                }
-                '[' => value
-                    .get(value_index)
-                    .copied()
-                    .and_then(|value| character_class(pattern, pattern_index, value))
-                    .is_some_and(|(class_length, matches_character)| {
-                        matches_character
-                            && visit(
-                                pattern,
-                                pattern_index + class_length,
-                                value,
-                                value_index + 1,
-                                memo,
-                            )
-                    }),
-                character => {
-                    value.get(value_index).copied() == Some(character)
-                        && visit(pattern, pattern_index + 1, value, value_index + 1, memo)
+fn push_selected(
+    name: String,
+    selected: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    expansion_bytes: &mut usize,
+) -> BakeResult<()> {
+    if !seen.insert(name.clone()) {
+        return Ok(());
+    }
+    if selected.len() >= MAX_GRAPH_TARGETS {
+        return Err(BakeError::ResourceLimitExceeded {
+            resource: "target graph",
+            limit: MAX_GRAPH_TARGETS,
+        });
+    }
+    let next = expansion_bytes.saturating_add(name.len());
+    if next > MAX_EXPANDED_BYTES {
+        return Err(BakeError::ResourceLimitExceeded {
+            resource: "group expansion",
+            limit: MAX_EXPANDED_BYTES,
+        });
+    }
+    *expansion_bytes = next;
+    selected.push(name);
+    Ok(())
+}
+
+fn deduplicate(values: &mut Vec<String>) {
+    let mut seen = HashSet::with_capacity(values.len());
+    values.retain(|value| seen.insert(value.clone()));
+}
+
+/// One compiled glob token. Character classes are parsed once so matching is a
+/// linear-space two-row dynamic program rather than a recursive walk.
+enum GlobToken {
+    Literal(char),
+    Any,
+    Star,
+    Class(CharacterClass),
+    Never,
+}
+
+struct CharacterClass {
+    negated: bool,
+    ranges: Vec<(char, char)>,
+}
+
+fn compile_glob(pattern: &str) -> Vec<GlobToken> {
+    let characters: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < characters.len() {
+        match characters[index] {
+            '*' => {
+                tokens.push(GlobToken::Star);
+                index += 1;
+            }
+            '?' => {
+                tokens.push(GlobToken::Any);
+                index += 1;
+            }
+            '[' => {
+                if let Some((length, class)) = parse_character_class(&characters, index) {
+                    tokens.push(GlobToken::Class(class));
+                    index += length;
+                } else {
+                    tokens.push(GlobToken::Never);
+                    index += 1;
                 }
             }
-        };
-        memo[pattern_index][value_index] = Some(result);
-        result
+            literal => {
+                tokens.push(GlobToken::Literal(literal));
+                index += 1;
+            }
+        }
     }
-
-    let pattern: Vec<char> = pattern.chars().collect();
-    let value: Vec<char> = value.chars().collect();
-    let mut memo = vec![vec![None; value.len() + 1]; pattern.len() + 1];
-    visit(&pattern, 0, &value, 0, &mut memo)
+    tokens
 }
 
-fn character_class(pattern: &[char], start: usize, value: char) -> Option<(usize, bool)> {
+fn parse_character_class(pattern: &[char], start: usize) -> Option<(usize, CharacterClass)> {
     if pattern.get(start) != Some(&'[') {
         return None;
     }
@@ -737,7 +1151,7 @@ fn character_class(pattern: &[char], start: usize, value: char) -> Option<(usize
         return None;
     }
 
-    let mut matches_character = false;
+    let mut ranges = Vec::new();
     let mut item_start = class_start;
     while item_start < index {
         let item_end = if item_start + 2 < index && pattern[item_start + 1] == '-' {
@@ -745,77 +1159,150 @@ fn character_class(pattern: &[char], start: usize, value: char) -> Option<(usize
         } else {
             item_start
         };
-        let first = pattern[item_start];
-        let last = pattern[item_end];
-        if item_end > item_start + 1 {
-            matches_character |= first <= value && value <= last;
-        } else {
-            matches_character |= first == value;
-        }
+        ranges.push((pattern[item_start], pattern[item_end]));
         item_start = item_end + 1;
     }
-    Some((index - start + 1, matches_character != negated))
+    Some((index - start + 1, CharacterClass { negated, ranges }))
 }
 
-fn expand_string(value: &str, values: &VariableValues) -> BakeResult<String> {
+fn glob_matches(pattern: &str, value: &str) -> bool {
+    // Names and selectors are capped by `validate_name` and `expand_selector`.
+    // The guard keeps direct callers from turning the matcher into a large
+    // allocation or a long loop.
+    if pattern.len() > MAX_NAME_BYTES || value.len() > MAX_NAME_BYTES {
+        return false;
+    }
+
+    let tokens = compile_glob(pattern);
+    let characters: Vec<char> = value.chars().collect();
+    let mut previous = vec![false; characters.len() + 1];
+    let mut current = vec![false; characters.len() + 1];
+    previous[0] = true;
+
+    for token in &tokens {
+        current.fill(false);
+        match token {
+            GlobToken::Star => {
+                if let Some(first) = current.first_mut() {
+                    *first = previous[0];
+                }
+                for index in 1..=characters.len() {
+                    current[index] = previous[index] || current[index - 1];
+                }
+            }
+            GlobToken::Any => {
+                let length = characters.len();
+                if length > 0 {
+                    current[1..=length].copy_from_slice(&previous[..length]);
+                }
+            }
+            GlobToken::Literal(expected) => {
+                for index in 1..=characters.len() {
+                    current[index] = previous[index - 1] && characters[index - 1] == *expected;
+                }
+            }
+            GlobToken::Class(class) => {
+                for index in 1..=characters.len() {
+                    let matches = class.ranges.iter().any(|&(first, last)| {
+                        first <= characters[index - 1] && characters[index - 1] <= last
+                    });
+                    current[index] = previous[index - 1] && matches != class.negated;
+                }
+            }
+            GlobToken::Never => {}
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[characters.len()]
+}
+
+fn expand_string(value: &str, values: &VariableValues, used: &mut usize) -> BakeResult<String> {
     let mut output = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(start) = rest.find("${") {
-        output.push_str(&rest[..start]);
+        push_bounded(&mut output, &rest[..start], used)?;
         let after_start = &rest[start + 2..];
         let Some(end) = after_start.find('}') else {
-            output.push_str(&rest[start..]);
+            push_bounded(&mut output, &rest[start..], used)?;
             return Ok(output);
         };
         let name = &after_start[..end];
         if name.is_empty() {
-            output.push_str(&rest[start..=(start + 2 + end)]);
+            let literal = &rest[start..=(start + 2 + end)];
+            push_bounded(&mut output, literal, used)?;
         } else if let Some(replacement) = values.get(name) {
-            output.push_str(replacement);
+            push_bounded(&mut output, replacement, used)?;
         } else {
             return Err(BakeError::UnresolvedVariable(name.to_owned()));
         }
         rest = &after_start[end + 1..];
     }
-    output.push_str(rest);
+    push_bounded(&mut output, rest, used)?;
     Ok(output)
 }
 
-fn expand_optional(value: Option<String>, values: &VariableValues) -> BakeResult<Option<String>> {
-    value.map(|value| expand_string(&value, values)).transpose()
+fn push_bounded(output: &mut String, piece: &str, used: &mut usize) -> BakeResult<()> {
+    let next = used.saturating_add(piece.len());
+    if next > MAX_SUBSTITUTION_BYTES {
+        return Err(BakeError::ResourceLimitExceeded {
+            resource: "variable substitution",
+            limit: MAX_SUBSTITUTION_BYTES,
+        });
+    }
+    *used = next;
+    output.push_str(piece);
+    Ok(())
+}
+
+fn expand_optional(
+    value: Option<String>,
+    values: &VariableValues,
+    used: &mut usize,
+) -> BakeResult<Option<String>> {
+    value
+        .map(|value| expand_string(&value, values, used))
+        .transpose()
 }
 
 fn expand_map(
     values: Option<IndexMap<String, String>>,
     variables: &VariableValues,
+    used: &mut usize,
 ) -> BakeResult<IndexMap<String, String>> {
     values
         .unwrap_or_default()
         .into_iter()
-        .map(|(name, value)| expand_string(&value, variables).map(|value| (name, value)))
+        .map(|(name, value)| expand_string(&value, variables, used).map(|value| (name, value)))
         .collect()
 }
 
 fn expand_optional_map(
     values: Option<IndexMap<String, Option<String>>>,
     variables: &VariableValues,
+    used: &mut usize,
 ) -> BakeResult<IndexMap<String, Option<String>>> {
     values
         .unwrap_or_default()
         .into_iter()
         .map(|(name, value)| {
             value
-                .map_or(Ok(None), |value| expand_string(&value, variables).map(Some))
+                .map_or(Ok(None), |value| {
+                    expand_string(&value, variables, used).map(Some)
+                })
                 .map(|value| (name, value))
         })
         .collect()
 }
 
-fn expand_list(values: Option<Vec<String>>, variables: &VariableValues) -> BakeResult<Vec<String>> {
+fn expand_list(
+    values: Option<Vec<String>>,
+    variables: &VariableValues,
+    used: &mut usize,
+) -> BakeResult<Vec<String>> {
     let values = values.unwrap_or_default();
     let mut normalized = Vec::with_capacity(values.len());
     for value in values {
-        let value = expand_string(&value, variables)?;
+        let value = expand_string(&value, variables, used)?;
         if value.is_empty() || normalized.iter().any(|item| item == &value) {
             continue;
         }
@@ -826,9 +1313,12 @@ fn expand_list(values: Option<Vec<String>>, variables: &VariableValues) -> BakeR
 
 #[cfg(test)]
 mod tests {
-    use indexmap::indexmap;
+    use indexmap::{IndexMap, indexmap};
 
-    use super::{VariableValues, glob_matches, normalize_with_values};
+    use super::{
+        MAX_NAME_BYTES, NormalizedDocument, ResolvedTarget, VariableValues, glob_matches,
+        normalize_with_values,
+    };
     use crate::{BakeError, parse_json};
 
     #[test]
@@ -935,5 +1425,65 @@ mod tests {
         assert!(glob_matches("web-[ab]", "web-a"));
         assert!(!glob_matches("web-[ab]", "web-c"));
         assert!(glob_matches("web-[!a]", "web-b"));
+        assert!(glob_matches("web-[a-c]", "web-b"));
+        assert!(!glob_matches("web-[a-c]", "web-d"));
+        assert!(glob_matches("web-[!a-c]x", "web-dx"));
+        assert!(glob_matches("a*b*c", "aXXXbYYYc"));
+        assert!(!glob_matches("a*b*c", "aXXXbYYY"));
+    }
+
+    #[test]
+    fn glob_matching_is_bounded_for_oversized_inputs() {
+        let oversized = "a".repeat(MAX_NAME_BYTES + 1);
+        assert!(!glob_matches(&oversized, &oversized));
+        assert!(!glob_matches("*", &oversized));
+    }
+
+    #[test]
+    fn planning_detects_cycles_without_trusting_prior_normalization() {
+        let mut document = NormalizedDocument::default();
+        document.targets.insert(
+            "first".to_owned(),
+            ResolvedTarget {
+                name: "first".to_owned(),
+                inherits: Vec::new(),
+                context: ".".to_owned(),
+                dockerfile: "Dockerfile".to_owned(),
+                args: IndexMap::new(),
+                labels: IndexMap::new(),
+                contexts: indexmap! { "next".to_owned() => "target:second".to_owned() },
+                tags: Vec::new(),
+                platforms: Vec::new(),
+                target: None,
+                no_cache: false,
+                pull: false,
+                description: None,
+            },
+        );
+        document.targets.insert(
+            "second".to_owned(),
+            ResolvedTarget {
+                name: "second".to_owned(),
+                inherits: Vec::new(),
+                context: ".".to_owned(),
+                dockerfile: "Dockerfile".to_owned(),
+                args: IndexMap::new(),
+                labels: IndexMap::new(),
+                contexts: indexmap! { "next".to_owned() => "target:first".to_owned() },
+                tags: Vec::new(),
+                platforms: Vec::new(),
+                target: None,
+                no_cache: false,
+                pull: false,
+                description: None,
+            },
+        );
+
+        assert_eq!(
+            document.plan(&["first"]),
+            Err(BakeError::DependencyCycle {
+                trace: vec!["first".to_owned(), "second".to_owned(), "first".to_owned()]
+            })
+        );
     }
 }

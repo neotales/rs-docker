@@ -9,6 +9,13 @@ pub use neotales_sprig::Value;
 
 use crate::VariableValues;
 
+/// Maximum nesting depth accepted while converting a caller value into the
+/// engine value graph and back.
+pub const MAX_TEMPLATE_VALUE_DEPTH: usize = 64;
+
+/// Maximum aggregate string bytes accepted while converting caller values.
+pub const MAX_TEMPLATE_VALUE_BYTES: usize = 4 * 1024 * 1024;
+
 /// The engine-to-helper value bridge and the safe helper set.
 ///
 /// `neotales-gotmpl` ships no helper library, and `neotales-sprig` does not
@@ -30,75 +37,156 @@ mod sprig_helpers {
     use neotales_gotmpl::{Error, FuncMap, Value as EngineValue};
     use neotales_sprig::{Context, Value as HelperValue};
 
+    use super::{MAX_TEMPLATE_VALUE_BYTES, MAX_TEMPLATE_VALUE_DEPTH};
+
+    /// Accounts for `amount` bytes and refuses the conversion when the shared
+    /// budget is exceeded.
+    fn account(bytes: &mut usize, amount: usize) -> Result<(), Error> {
+        *bytes = bytes.saturating_add(amount);
+        if *bytes > MAX_TEMPLATE_VALUE_BYTES {
+            Err(Error::ResourceLimitExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Converts one caller value into the engine's value of the same shape.
     ///
     /// Both enums are `#[non_exhaustive]`. A future variant this adapter does
     /// not know yet is carried as its rendered text: the value survives with
-    /// the meaning it displays, rather than being dropped or guessed at.
-    pub(super) fn to_engine(value: &HelperValue) -> EngineValue {
-        match value {
-            HelperValue::String(value) => EngineValue::String(value.clone()),
+    /// the meaning it displays, rather than being dropped or guessed at. The
+    /// walk is depth- and byte-bounded so a caller cannot overflow the stack or
+    /// the renderer's memory with a deeply nested value.
+    pub(super) fn to_engine(value: &HelperValue, bytes: &mut usize) -> Result<EngineValue, Error> {
+        convert_to_engine(value, 0, bytes)
+    }
+
+    fn convert_to_engine(
+        value: &HelperValue,
+        depth: usize,
+        bytes: &mut usize,
+    ) -> Result<EngineValue, Error> {
+        if depth > MAX_TEMPLATE_VALUE_DEPTH {
+            return Err(Error::ResourceLimitExceeded);
+        }
+        let converted = match value {
+            HelperValue::String(value) => {
+                account(bytes, value.len())?;
+                EngineValue::String(value.clone())
+            }
             HelperValue::Bool(value) => EngineValue::Bool(*value),
             HelperValue::Int(value) => EngineValue::Int(*value),
             HelperValue::Uint(value) => EngineValue::Uint(*value),
             HelperValue::Float(value) => EngineValue::Float(*value),
             HelperValue::Null => EngineValue::Null,
-            HelperValue::List(values) => EngineValue::List(values.iter().map(to_engine).collect()),
-            HelperValue::Map(values) => EngineValue::Map(
+            HelperValue::List(values) => EngineValue::List(
                 values
                     .iter()
-                    .map(|(key, value)| (key.clone(), to_engine(value)))
-                    .collect(),
+                    .map(|value| convert_to_engine(value, depth + 1, bytes))
+                    .collect::<Result<_, _>>()?,
             ),
-            HelperValue::Object { display, members } => EngineValue::Object {
-                display: display.clone(),
-                members: members
-                    .iter()
-                    .map(|(key, value)| (key.clone(), to_engine(value)))
-                    .collect(),
-            },
-            HelperValue::Method { helper, receiver } => EngineValue::Method {
-                helper: helper.clone(),
-                receiver: Box::new(to_engine(receiver)),
-            },
-            _ => EngineValue::String(value.render()),
-        }
+            HelperValue::Map(values) => {
+                let mut converted = BTreeMap::new();
+                for (key, value) in values {
+                    account(bytes, key.len())?;
+                    converted.insert(key.clone(), convert_to_engine(value, depth + 1, bytes)?);
+                }
+                EngineValue::Map(converted)
+            }
+            HelperValue::Object { display, members } => {
+                account(bytes, display.len())?;
+                let mut converted = BTreeMap::new();
+                for (key, value) in members {
+                    account(bytes, key.len())?;
+                    converted.insert(key.clone(), convert_to_engine(value, depth + 1, bytes)?);
+                }
+                EngineValue::Object {
+                    display: display.clone(),
+                    members: converted,
+                }
+            }
+            HelperValue::Method { helper, receiver } => {
+                account(bytes, helper.len())?;
+                EngineValue::Method {
+                    helper: helper.clone(),
+                    receiver: Box::new(convert_to_engine(receiver, depth + 1, bytes)?),
+                }
+            }
+            _ => {
+                let rendered = value.render();
+                account(bytes, rendered.len())?;
+                EngineValue::String(rendered)
+            }
+        };
+        Ok(converted)
     }
 
     /// Converts one helper result back into the engine's value type.
     ///
-    /// The unknown-variant rule is the one [`to_engine`] documents: rendered
-    /// text rather than a dropped value.
-    pub(super) fn from_engine(value: EngineValue) -> HelperValue {
-        match value {
-            EngineValue::String(value) => HelperValue::String(value),
+    /// The unknown-variant and resource rules are the ones [`to_engine`]
+    /// documents.
+    pub(super) fn from_engine(value: EngineValue, bytes: &mut usize) -> Result<HelperValue, Error> {
+        convert_from_engine(value, 0, bytes)
+    }
+
+    fn convert_from_engine(
+        value: EngineValue,
+        depth: usize,
+        bytes: &mut usize,
+    ) -> Result<HelperValue, Error> {
+        if depth > MAX_TEMPLATE_VALUE_DEPTH {
+            return Err(Error::ResourceLimitExceeded);
+        }
+        let converted = match value {
+            EngineValue::String(value) => {
+                account(bytes, value.len())?;
+                HelperValue::String(value)
+            }
             EngineValue::Bool(value) => HelperValue::Bool(value),
             EngineValue::Int(value) => HelperValue::Int(value),
             EngineValue::Uint(value) => HelperValue::Uint(value),
             EngineValue::Float(value) => HelperValue::Float(value),
             EngineValue::Null => HelperValue::Null,
-            EngineValue::List(values) => {
-                HelperValue::List(values.into_iter().map(from_engine).collect())
-            }
-            EngineValue::Map(values) => HelperValue::Map(
+            EngineValue::List(values) => HelperValue::List(
                 values
                     .into_iter()
-                    .map(|(key, value)| (key, from_engine(value)))
-                    .collect(),
+                    .map(|value| convert_from_engine(value, depth + 1, bytes))
+                    .collect::<Result<_, _>>()?,
             ),
-            EngineValue::Object { display, members } => HelperValue::Object {
-                display,
-                members: members
-                    .into_iter()
-                    .map(|(key, value)| (key, from_engine(value)))
-                    .collect(),
-            },
-            EngineValue::Method { helper, receiver } => HelperValue::Method {
-                helper,
-                receiver: Box::new(from_engine(*receiver)),
-            },
-            _ => HelperValue::String(value.render()),
-        }
+            EngineValue::Map(values) => {
+                let mut converted = BTreeMap::new();
+                for (key, value) in values {
+                    account(bytes, key.len())?;
+                    converted.insert(key, convert_from_engine(value, depth + 1, bytes)?);
+                }
+                HelperValue::Map(converted)
+            }
+            EngineValue::Object { display, members } => {
+                account(bytes, display.len())?;
+                let mut converted = BTreeMap::new();
+                for (key, value) in members {
+                    account(bytes, key.len())?;
+                    converted.insert(key, convert_from_engine(value, depth + 1, bytes)?);
+                }
+                HelperValue::Object {
+                    display,
+                    members: converted,
+                }
+            }
+            EngineValue::Method { helper, receiver } => {
+                account(bytes, helper.len())?;
+                HelperValue::Method {
+                    helper,
+                    receiver: Box::new(convert_from_engine(*receiver, depth + 1, bytes)?),
+                }
+            }
+            _ => {
+                let rendered = value.render();
+                account(bytes, rendered.len())?;
+                HelperValue::String(rendered)
+            }
+        };
+        Ok(converted)
     }
 
     /// Builds a function map holding every safe helper, reading `environment`.
@@ -109,21 +197,23 @@ mod sprig_helpers {
             // of the helper set, so it is asked here once per call rather than
             // guessed from the name.
             let rendered_arguments = neotales_sprig::takes_rendered_strings(name);
+            let mut argument_bytes = 0usize;
             let arguments: Vec<HelperValue> = arguments
                 .iter()
                 .map(|argument| {
-                    let value = from_engine(argument.clone());
-                    if rendered_arguments {
+                    let value = from_engine(argument.clone(), &mut argument_bytes)?;
+                    Ok(if rendered_arguments {
                         HelperValue::String(value.render())
                     } else {
                         value
-                    }
+                    })
                 })
-                .collect();
+                .collect::<Result<_, Error>>()?;
             let context = Context::with_environment(environment.as_ref());
-            neotales_sprig::call_with(name, &arguments, &context)
-                .map(|value| to_engine(&value))
-                .map_err(|error| Error::from(error.to_string()))
+            let value = neotales_sprig::call_with(name, &arguments, &context)
+                .map_err(|error| Error::from(error.to_string()))?;
+            let mut result_bytes = 0usize;
+            to_engine(&value, &mut result_bytes)
         });
         functions
     }
@@ -132,15 +222,21 @@ mod sprig_helpers {
     ///
     /// A template with no `.env` namespace has an empty environment rather than
     /// none, so `env` reports an unset name as the empty string, which is what
-    /// Go's sprig `env` does.
-    pub(super) fn environment(values: &BTreeMap<String, HelperValue>) -> BTreeMap<String, String> {
+    /// Go's sprig `env` does. The aggregate rendered environment is bounded.
+    pub(super) fn environment(
+        values: &BTreeMap<String, HelperValue>,
+    ) -> Result<BTreeMap<String, String>, Error> {
         let mut environment = BTreeMap::new();
+        let mut bytes = 0usize;
         if let Some(HelperValue::Map(entries)) = values.get("env") {
             for (name, value) in entries {
-                environment.insert(name.clone(), value.render());
+                let rendered = value.render();
+                account(&mut bytes, name.len())?;
+                account(&mut bytes, rendered.len())?;
+                environment.insert(name.clone(), rendered);
             }
         }
-        environment
+        Ok(environment)
     }
 }
 
@@ -149,6 +245,14 @@ mod sprig_helpers {
 /// The parse and render limits are the stable public contracts from
 /// `neotales-gotmpl`. A cancellation callback is observed during both parsing
 /// and rendering.
+///
+/// The cancellation callback is a borrowed `&'a dyn Fn() -> bool`. It is not
+/// required to be `Send` or `Sync`, so these options are only `Send`/`Sync`
+/// when the borrowed callback reference is, and they cannot outlive the borrow.
+///
+/// The type is `#[non_exhaustive]`: build it from [`TemplateOptions::default`]
+/// or [`TemplateOptions::new`] and the `with_*` methods.
+#[non_exhaustive]
 #[derive(Clone, Copy, Default)]
 pub struct TemplateOptions<'a> {
     /// Bounds applied while parsing the template source.
@@ -202,31 +306,101 @@ impl fmt::Debug for TemplateOptions<'_> {
 /// order and platform-aware key identity. The typed-map implementation keeps
 /// the pre-RD-009 template API source-compatible for callers that need helper
 /// values which are not environment strings.
+///
+/// Returning a [`Result`] lets an implementation refuse a value set before the
+/// renderer copies or walks it, so a deeply nested or oversized map fails with
+/// [`TemplateError::ResourceLimitExceeded`] instead of overflowing the stack.
 pub trait TemplateValues {
     /// Converts this value set into the deterministic typed template context.
-    fn template_values(&self) -> BTreeMap<String, Value>;
+    ///
+    /// # Errors
+    ///
+    /// Returns a resource-limit error when the value set exceeds the crate's
+    /// depth or aggregate byte budget.
+    fn template_values(&self) -> Result<BTreeMap<String, Value>, TemplateError>;
 }
 
 impl TemplateValues for VariableValues {
-    fn template_values(&self) -> BTreeMap<String, Value> {
-        self.iter()
+    fn template_values(&self) -> Result<BTreeMap<String, Value>, TemplateError> {
+        Ok(self
+            .iter()
             .map(|(name, value)| (name.to_owned(), Value::String(value.to_owned())))
-            .collect()
+            .collect())
     }
 }
 
 impl TemplateValues for Environment {
-    fn template_values(&self) -> BTreeMap<String, Value> {
-        self.as_map()
+    fn template_values(&self) -> Result<BTreeMap<String, Value>, TemplateError> {
+        Ok(self
+            .as_map()
             .iter()
             .map(|(name, value)| (name.to_owned(), Value::String(value.to_owned())))
-            .collect()
+            .collect())
     }
 }
 
 impl TemplateValues for BTreeMap<String, Value> {
-    fn template_values(&self) -> BTreeMap<String, Value> {
-        self.clone()
+    fn template_values(&self) -> Result<BTreeMap<String, Value>, TemplateError> {
+        // Verify the tree before cloning it: a derived clone of a deeply nested
+        // value would recurse just like the conversion did.
+        let mut bytes = 0usize;
+        for (name, value) in self {
+            bytes = bytes.saturating_add(name.len());
+            check_value_budget(value, &mut bytes)?;
+        }
+        Ok(self.clone())
+    }
+}
+
+/// Iteratively verifies a caller value's depth and aggregate string bytes.
+///
+/// The walk uses an explicit worklist, so an attacker cannot trade the clone's
+/// stack for this check's stack.
+fn check_value_budget(value: &Value, bytes: &mut usize) -> Result<(), TemplateError> {
+    let mut stack = vec![(value, 1usize)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth > MAX_TEMPLATE_VALUE_DEPTH {
+            return Err(TemplateError::ResourceLimitExceeded);
+        }
+        match value {
+            Value::String(text) => add_value_bytes(bytes, text.len())?,
+            Value::List(values) => {
+                for value in values {
+                    stack.push((value, depth + 1));
+                }
+            }
+            Value::Map(values) => {
+                for (name, value) in values {
+                    add_value_bytes(bytes, name.len())?;
+                    stack.push((value, depth + 1));
+                }
+            }
+            Value::Object { display, members } => {
+                add_value_bytes(bytes, display.len())?;
+                for (name, value) in members {
+                    add_value_bytes(bytes, name.len())?;
+                    stack.push((value, depth + 1));
+                }
+            }
+            Value::Method { helper, receiver } => {
+                add_value_bytes(bytes, helper.len())?;
+                stack.push((receiver, depth + 1));
+            }
+            // Scalars need no accounting, and a future variant this adapter
+            // cannot see into is bounded by the conversion's rendered-text
+            // fallback.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn add_value_bytes(bytes: &mut usize, amount: usize) -> Result<(), TemplateError> {
+    *bytes = bytes.saturating_add(amount);
+    if *bytes > MAX_TEMPLATE_VALUE_BYTES {
+        Err(TemplateError::ResourceLimitExceeded)
+    } else {
+        Ok(())
     }
 }
 
@@ -270,6 +444,11 @@ where
         return Err(TemplateError::ResourceLimitExceeded);
     }
     if !source.contains("{{") {
+        // The fast path produces the source itself, so it must respect the
+        // render output limit just as the engine path does.
+        if source.len() > options.render.max_output_length {
+            return Err(TemplateError::ResourceLimitExceeded);
+        }
         return Ok(source.to_owned());
     }
 
@@ -278,12 +457,18 @@ where
     } else {
         Template::parse_with_options(source, options.parse)?
     };
-    let values = values.template_values();
-    let environment = Arc::new(sprig_helpers::environment(&values));
-    let template = template.with_funcs(sprig_helpers::functions(environment));
-    let values: BTreeMap<String, EngineValue> = values
+    let values = values.template_values()?;
+    // Convert before building the helper environment, so the depth and byte
+    // bounds reject a deep tree before any helper rendering walks it.
+    let mut value_bytes = 0usize;
+    let engine_values: BTreeMap<String, EngineValue> = values
         .iter()
-        .map(|(name, value)| (name.clone(), sprig_helpers::to_engine(value)))
-        .collect();
-    template.render_typed_with_options(&values, options.render)
+        .map(|(name, value)| {
+            value_bytes = value_bytes.saturating_add(name.len());
+            sprig_helpers::to_engine(value, &mut value_bytes).map(|value| (name.clone(), value))
+        })
+        .collect::<Result<_, _>>()?;
+    let environment = Arc::new(sprig_helpers::environment(&values)?);
+    let template = template.with_funcs(sprig_helpers::functions(environment));
+    template.render_typed_with_options(&engine_values, options.render)
 }

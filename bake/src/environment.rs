@@ -10,6 +10,8 @@
 //! depend on each other, and a shared crate holding this type would have to be
 //! published for either to be publishable. Keep the two copies in step.
 
+use std::fmt;
+
 use indexmap::IndexMap;
 pub use neotales_env::Platform;
 
@@ -18,10 +20,25 @@ pub use neotales_env::Platform;
 /// On Windows, keys are compared ASCII case-insensitively and the spelling first
 /// inserted wins, so `Path` and `PATH` are one entry. No constructor reads the
 /// process environment: the values are the caller's.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `Debug` reports only the platform, the entry count, and the aggregate value
+/// length; values are never printed.
+#[derive(Clone, Eq, PartialEq)]
 pub struct Environment {
     platform: Platform,
     values: IndexMap<String, String>,
+}
+
+impl fmt::Debug for Environment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes = self.values.values().map(String::len).sum::<usize>();
+        formatter
+            .debug_struct("Environment")
+            .field("platform", &self.platform)
+            .field("entries", &self.values.len())
+            .field("value_bytes", &bytes)
+            .finish()
+    }
 }
 
 impl Environment {

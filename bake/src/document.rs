@@ -1,6 +1,6 @@
 //! Parsed and normalized Docker Bake document values.
 
-use std::{fs, io::Read, path::Path};
+use std::{fmt, fs, io::Read, path::Path};
 
 use crate::environment::{Environment, Platform};
 use indexmap::IndexMap;
@@ -16,13 +16,19 @@ pub const DEFAULT_DOCKERFILE: &str = "Dockerfile";
 pub const DEFAULT_NAME: &str = "default";
 /// Maximum size accepted by the bounded JSON document reader.
 pub const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
+/// Maximum accepted byte length for a target, group, or variable name.
+///
+/// Docker names are short identifiers. Bounding them keeps each name and the
+/// non-recursive glob matcher that consumes selectors inside a fixed cost.
+pub const MAX_NAME_BYTES: usize = 256;
 
 /// A parsed Bake document, retaining declaration order.
 ///
 /// The first slice intentionally models only normalized, non-template Bake
 /// JSON. It owns all values and can be normalized without contacting a Docker
 /// daemon or `BuildKit` builder.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct BakeDocument {
     /// Declared Bake variables in declaration order.
     pub variables: IndexMap<String, Variable>,
@@ -32,8 +38,20 @@ pub struct BakeDocument {
     pub targets: IndexMap<String, TargetDefinition>,
 }
 
+impl fmt::Debug for BakeDocument {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BakeDocument")
+            .field("variables", &self.variables.len())
+            .field("groups", &self.groups.len())
+            .field("targets", &self.targets.len())
+            .finish()
+    }
+}
+
 /// A declared Bake variable.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct Variable {
     /// Declared default value. `None` represents a null or absent default.
     pub default: Option<String>,
@@ -44,6 +62,7 @@ pub struct Variable {
 }
 
 /// A named collection of target selectors.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Group {
     /// Optional human-readable description.
@@ -57,7 +76,8 @@ pub struct Group {
 /// `Option` fields are significant during inheritance: an absent field inherits
 /// the base value, while a present field replaces it. Map fields merge by key;
 /// list fields replace the inherited list.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct TargetDefinition {
     /// Targets whose values are inherited, in precedence order.
     pub inherits: Vec<String>,
@@ -87,11 +107,43 @@ pub struct TargetDefinition {
     pub description: Option<String>,
 }
 
+impl fmt::Debug for Variable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Variable")
+            .field("default", &self.default.as_ref().map(String::len))
+            .field("type_name", &self.type_name)
+            .field("description", &self.description)
+            .finish()
+    }
+}
+
+impl fmt::Debug for TargetDefinition {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TargetDefinition")
+            .field("inherits", &self.inherits)
+            .field("context", &self.context)
+            .field("dockerfile", &self.dockerfile)
+            .field("args", &self.args.as_ref().map(IndexMap::len))
+            .field("labels", &self.labels.as_ref().map(IndexMap::len))
+            .field("contexts", &self.contexts.as_ref().map(IndexMap::len))
+            .field("tags", &self.tags)
+            .field("platforms", &self.platforms)
+            .field("target", &self.target)
+            .field("no_cache", &self.no_cache)
+            .field("pull", &self.pull)
+            .field("description", &self.description)
+            .finish()
+    }
+}
+
 /// A fully merged target with normalized defaults.
 ///
 /// This is an owned planning value. It does not borrow the parsed document and
 /// contains no builder, session, or template-rendering state.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ResolvedTarget {
     /// Target name.
     pub name: String,
@@ -121,14 +173,44 @@ pub struct ResolvedTarget {
     pub description: Option<String>,
 }
 
+impl fmt::Debug for ResolvedTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResolvedTarget")
+            .field("name", &self.name)
+            .field("inherits", &self.inherits)
+            .field("context", &self.context)
+            .field("dockerfile", &self.dockerfile)
+            .field("args", &self.args.len())
+            .field("labels", &self.labels.len())
+            .field("contexts", &self.contexts.len())
+            .field("tags", &self.tags)
+            .field("platforms", &self.platforms)
+            .field("target", &self.target)
+            .field("no_cache", &self.no_cache)
+            .field("pull", &self.pull)
+            .field("description", &self.description)
+            .finish()
+    }
+}
+
 /// Ordered, platform-aware values supplied for Bake normalization.
 ///
 /// The backing store is this crate's ordered [`Environment`]. No constructor
 /// reads the process environment. On Windows, variable lookup is ASCII
 /// case-insensitive and the first selected key spelling is retained.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct VariableValues {
     environment: Environment,
+}
+
+impl fmt::Debug for VariableValues {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VariableValues")
+            .field("environment", &self.environment)
+            .finish()
+    }
 }
 
 impl VariableValues {
@@ -268,7 +350,7 @@ pub fn parse_json(input: &str) -> BakeResult<BakeDocument> {
             limit: MAX_DOCUMENT_BYTES,
         });
     }
-    let raw: RawDocument = serde_json::from_str(input).map_err(|error| from_json_error(&error))?;
+    let raw: RawDocument = serde_json::from_str(input).map_err(from_json_error)?;
     raw.into_document()
 }
 
@@ -283,14 +365,13 @@ pub fn parse_reader<R: Read>(mut reader: R) -> BakeResult<BakeDocument> {
         .by_ref()
         .take((MAX_DOCUMENT_BYTES as u64) + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| BakeError::Io(error.to_string()))?;
+        .map_err(BakeError::io)?;
     if bytes.len() > MAX_DOCUMENT_BYTES {
         return Err(BakeError::DocumentTooLarge {
             limit: MAX_DOCUMENT_BYTES,
         });
     }
-    let input =
-        std::str::from_utf8(&bytes).map_err(|error| BakeError::InvalidJson(error.to_string()))?;
+    let input = std::str::from_utf8(&bytes).map_err(BakeError::invalid_json_utf8)?;
     parse_json(input)
 }
 
@@ -300,7 +381,7 @@ pub fn parse_reader<R: Read>(mut reader: R) -> BakeResult<BakeDocument> {
 ///
 /// Returns an I/O, size, JSON, or document error.
 pub fn parse_path(path: impl AsRef<Path>) -> BakeResult<BakeDocument> {
-    let file = fs::File::open(path).map_err(|error| BakeError::Io(error.to_string()))?;
+    let file = fs::File::open(path).map_err(BakeError::io)?;
     parse_reader(file)
 }
 
@@ -452,6 +533,7 @@ impl RawDocument {
 
 pub(crate) fn validate_name(kind: &'static str, name: &str) -> BakeResult<()> {
     let valid = !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
         && name
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'));

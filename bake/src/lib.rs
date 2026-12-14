@@ -20,22 +20,35 @@ mod template;
 
 pub use environment::{Environment as PlatformEnvironment, Platform};
 
+/// Re-exported so callers of public signatures can name the ordered map type
+/// without adding their own direct `indexmap` dependency.
+pub use indexmap::IndexMap;
+/// The source-preserving dotenv document returned by dotenv loading.
+///
+/// Re-exported so callers can name the concrete type without depending on
+/// `neotales-dotenv` directly.
+pub use neotales_dotenv::Document as DotenvDocument;
+
 pub use document::{
     BakeDocument, DEFAULT_CONTEXT, DEFAULT_DOCKERFILE, DEFAULT_NAME, Group, MAX_DOCUMENT_BYTES,
-    ResolvedTarget, TargetDefinition, Variable, VariableValues, parse_json, parse_path,
-    parse_reader,
+    MAX_NAME_BYTES, ResolvedTarget, TargetDefinition, Variable, VariableValues, parse_json,
+    parse_path, parse_reader,
 };
 pub use dotenv::{
     DotenvInterpolationPolicy, DotenvOptions, DotenvPolicy, DotenvPrecedence, DotenvSource,
     InvalidDotenvNodePolicy, InvalidEnvironmentKeyPolicy, LoadedDotenv, MAX_DOTENV_BYTES,
     load_dotenv, load_dotenv_path, load_dotenv_sources, load_dotenv_with_values,
 };
-pub use error::{BakeError, BakeResult};
-pub use plan::{NormalizedDocument, TargetGraph, normalize, normalize_with_values};
+pub use error::{BakeError, BakeResult, Cause};
+pub use plan::{
+    MAX_EXPANDED_BYTES, MAX_GRAPH_TARGETS, MAX_INHERITANCE_DEPTH, MAX_SUBSTITUTION_BYTES,
+    NormalizedDocument, TargetGraph, normalize, normalize_with_values,
+};
 #[cfg(feature = "templates")]
 pub use template::{
-    ParseOptions as TemplateParseOptions, RenderOptions as TemplateRenderOptions, TemplateError,
-    TemplateOptions, TemplateValues, Value, render_template,
+    MAX_TEMPLATE_VALUE_BYTES, MAX_TEMPLATE_VALUE_DEPTH, ParseOptions as TemplateParseOptions,
+    RenderOptions as TemplateRenderOptions, TemplateError, TemplateOptions, TemplateValues, Value,
+    render_template,
 };
 
 /// Parses and normalizes a Bake JSON document.

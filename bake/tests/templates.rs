@@ -8,8 +8,9 @@ use std::{
 };
 
 use neotales_docker_bake::{
-    DotenvOptions, TemplateError, TemplateOptions, TemplateParseOptions, TemplateRenderOptions,
-    Value, VariableValues, load_dotenv, parse_normalized_json, render_template,
+    DotenvOptions, MAX_TEMPLATE_VALUE_BYTES, TemplateError, TemplateOptions, TemplateParseOptions,
+    TemplateRenderOptions, TemplateValues, Value, VariableValues, load_dotenv,
+    parse_normalized_json, render_template,
 };
 
 const SAFE_HELPERS: &str = include_str!("fixtures/templates/safe-helpers.gotmpl");
@@ -111,4 +112,68 @@ fn legacy_typed_template_values_remain_source_compatible() {
         render_template("{{ .value }}", &values, &TemplateOptions::default()),
         Ok("legacy".to_owned())
     );
+}
+
+#[test]
+fn readme_template_example_uses_the_public_api() {
+    let values = VariableValues::from_pairs([("TAG", "2026.11")]);
+    let source = render_template("tags: [app:{{ .TAG }}]", &values, &TemplateOptions::new())
+        .expect("README example renders");
+    assert_eq!(source, "tags: [app:2026.11]");
+}
+
+#[test]
+fn non_template_fast_path_enforces_the_output_limit() {
+    let options = TemplateOptions::default()
+        .with_render_options(TemplateRenderOptions::default().with_max_output_length(2));
+    assert_eq!(
+        render_template("abc", &VariableValues::new(), &options),
+        Err(TemplateError::ResourceLimitExceeded)
+    );
+    assert_eq!(
+        render_template("ab", &VariableValues::new(), &options),
+        Ok("ab".to_owned())
+    );
+}
+
+struct DeepValues;
+
+impl TemplateValues for DeepValues {
+    fn template_values(&self) -> Result<BTreeMap<String, Value>, TemplateError> {
+        let mut value = Value::String("leaf".to_owned());
+        for _ in 0..200 {
+            value = Value::Map(BTreeMap::from([("next".to_owned(), value)]));
+        }
+        Ok(BTreeMap::from([("value".to_owned(), value)]))
+    }
+}
+
+#[test]
+fn deeply_nested_values_fail_with_a_resource_limit() {
+    let error = render_template("{{ .value }}", &DeepValues, &TemplateOptions::default())
+        .expect_err("the conversion depth is bounded");
+    assert_eq!(error, TemplateError::ResourceLimitExceeded);
+}
+
+#[test]
+fn typed_map_values_are_checked_before_they_are_cloned() {
+    let mut value = Value::String("leaf".to_owned());
+    for _ in 0..200 {
+        value = Value::Map(BTreeMap::from([("next".to_owned(), value)]));
+    }
+    let values = BTreeMap::from([("value".to_owned(), value)]);
+    let error = render_template("{{ .value }}", &values, &TemplateOptions::default())
+        .expect_err("the pre-clone check is bounded");
+    assert_eq!(error, TemplateError::ResourceLimitExceeded);
+}
+
+#[test]
+fn aggregate_value_bytes_are_bounded() {
+    let values = VariableValues::from_pairs([("value", "x".repeat(MAX_TEMPLATE_VALUE_BYTES + 1))]);
+    let options = TemplateOptions::default().with_render_options(
+        TemplateRenderOptions::default().with_max_output_length(64 * 1024 * 1024),
+    );
+    let error = render_template("{{ .value }}", &values, &options)
+        .expect_err("the aggregate value budget is bounded");
+    assert_eq!(error, TemplateError::ResourceLimitExceeded);
 }

@@ -72,10 +72,7 @@ fn invalid_node_and_key_policies_are_explicit() {
         BakeError::InvalidDotenvNode { line: 2, .. }
     ));
 
-    let key_policy = DotenvPolicy {
-        invalid_nodes: InvalidDotenvNodePolicy::Ignore,
-        ..DotenvPolicy::default()
-    };
+    let key_policy = DotenvPolicy::default().with_invalid_nodes(InvalidDotenvNodePolicy::Ignore);
     let key_error = load_dotenv(
         INVALID,
         "invalid.env",
@@ -87,11 +84,9 @@ fn invalid_node_and_key_policies_are_explicit() {
         BakeError::InvalidEnvironmentKey { line: 3, .. }
     ));
 
-    let ignore_policy = DotenvPolicy {
-        invalid_nodes: InvalidDotenvNodePolicy::Ignore,
-        invalid_keys: InvalidEnvironmentKeyPolicy::Ignore,
-        ..DotenvPolicy::default()
-    };
+    let ignore_policy = DotenvPolicy::default()
+        .with_invalid_nodes(InvalidDotenvNodePolicy::Ignore)
+        .with_invalid_keys(InvalidEnvironmentKeyPolicy::Ignore);
     let loaded = load_dotenv(
         INVALID,
         "invalid.env",
@@ -199,10 +194,7 @@ fn windows_variable_lookup_reaches_declared_bake_variables() {
 
 #[test]
 fn interpolation_can_be_disabled_without_process_reads() {
-    let policy = DotenvPolicy {
-        interpolation: DotenvInterpolationPolicy::Disabled,
-        ..DotenvPolicy::default()
-    };
+    let policy = DotenvPolicy::default().with_interpolation(DotenvInterpolationPolicy::Disabled);
     let values = load_dotenv(
         "VALUE=$OTHER\n",
         "literal.env",

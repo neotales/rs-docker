@@ -13,7 +13,7 @@ readme = "README.md"
 # include LICENSE.md; cargo package accepts that licence file with the SPDX
 # `license` field above.
 include = ["/Cargo.toml", "/README.md", "/LICENSE.md", "/src/**", "/tests/**", "/docs/**"]
-keywords = ["docker", "bake", "build", "hcl", "oci"]
+keywords = ["docker", "bake", "build", "oci"]
 categories = ["config", "compilers"]
 
 [package.metadata.docs.rs]

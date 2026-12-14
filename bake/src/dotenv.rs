@@ -11,6 +11,7 @@ use crate::{BakeError, BakeResult, VariableValues};
 pub const MAX_DOTENV_BYTES: usize = 1024 * 1024;
 
 /// Controls interpolation in unquoted and double-quoted dotenv values.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DotenvInterpolationPolicy {
     /// Preserve interpolation-looking text without consulting values.
@@ -21,6 +22,7 @@ pub enum DotenvInterpolationPolicy {
 }
 
 /// Controls malformed nodes retained by `neotales-dotenv`.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum InvalidDotenvNodePolicy {
     /// Reject the first invalid node with its source line.
@@ -31,6 +33,7 @@ pub enum InvalidDotenvNodePolicy {
 }
 
 /// Controls assignments whose names are not environment variable names.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum InvalidEnvironmentKeyPolicy {
     /// Reject the assignment with its source line and key.
@@ -41,6 +44,7 @@ pub enum InvalidEnvironmentKeyPolicy {
 }
 
 /// Controls conflicts between injected values and explicitly loaded dotenvs.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DotenvPrecedence {
     /// Injected values are protected; later dotenv values win among themselves.
@@ -54,6 +58,11 @@ pub enum DotenvPrecedence {
 ///
 /// `neotales-dotenv` remains the only assignment parser. This policy owns key
 /// validation, malformed-node behavior, interpolation, and precedence.
+///
+/// The type is `#[non_exhaustive]`: build it from [`DotenvPolicy::default`] or
+/// [`DotenvPolicy::new`] and the `with_*` methods so a later field cannot break
+/// a caller.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DotenvPolicy {
     /// Platform rules for key identity. The default uses the host platform.
@@ -69,6 +78,13 @@ pub struct DotenvPolicy {
 }
 
 impl DotenvPolicy {
+    /// Creates the default policy: host platform rules, rejection, injected
+    /// precedence, and explicit interpolation.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Returns this policy with different platform-aware key rules.
     #[must_use]
     pub const fn with_platform(mut self, platform: Platform) -> Self {
@@ -118,10 +134,23 @@ impl Default for DotenvPolicy {
 }
 
 /// One caller-supplied dotenv document and its diagnostic name.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `Debug` reports the source name and byte length but never the source text.
+#[non_exhaustive]
+#[derive(Clone, Eq, PartialEq)]
 pub struct DotenvSource {
     path: String,
     source: String,
+}
+
+impl fmt::Debug for DotenvSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DotenvSource")
+            .field("path", &self.path)
+            .field("source_bytes", &self.source.len())
+            .finish()
+    }
 }
 
 impl DotenvSource {
@@ -148,6 +177,14 @@ impl DotenvSource {
 }
 
 /// Policy and cooperative cancellation for explicit dotenv loading.
+///
+/// The cancellation callback is a borrowed `&'a dyn Fn() -> bool`. It is not
+/// required to be `Send` or `Sync`, so these options are only `Send`/`Sync`
+/// when the borrowed callback reference is, and they cannot outlive the borrow.
+///
+/// The type is `#[non_exhaustive]`: build it from [`DotenvOptions::default`] or
+/// [`DotenvOptions::new`] and the `with_*` methods.
+#[non_exhaustive]
 #[derive(Clone, Copy, Default)]
 pub struct DotenvOptions<'a> {
     /// Repository-owned parsing and precedence policy.
@@ -189,10 +226,23 @@ impl fmt::Debug for DotenvOptions<'_> {
 }
 
 /// A parsed source document and the ordered values selected from it.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `Debug` delegates to the redacted document and value summaries, so the
+/// dotenv source and resolved values are never printed.
+#[derive(Clone, Eq, PartialEq)]
 pub struct LoadedDotenv {
     document: Document,
     values: VariableValues,
+}
+
+impl fmt::Debug for LoadedDotenv {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LoadedDotenv")
+            .field("document", &self.document)
+            .field("values", &self.values)
+            .finish()
+    }
 }
 
 impl LoadedDotenv {
@@ -313,18 +363,13 @@ pub fn load_dotenv_path(
     let path = path.as_ref();
     let display_path = path.display().to_string();
     check_cancelled(options.is_cancelled, &display_path)?;
-    let mut file = File::open(path).map_err(|error| BakeError::DotenvIo {
-        path: display_path.clone(),
-        message: error.to_string(),
-    })?;
+    let mut file =
+        File::open(path).map_err(|error| BakeError::dotenv_io(display_path.clone(), error))?;
     let mut bytes = Vec::new();
     file.by_ref()
         .take((MAX_DOTENV_BYTES as u64) + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| BakeError::DotenvIo {
-            path: display_path.clone(),
-            message: error.to_string(),
-        })?;
+        .map_err(|error| BakeError::dotenv_io(display_path.clone(), error))?;
     if bytes.len() > MAX_DOTENV_BYTES {
         return Err(BakeError::DotenvTooLarge {
             path: display_path,
@@ -332,10 +377,8 @@ pub fn load_dotenv_path(
         });
     }
     check_cancelled(options.is_cancelled, &display_path)?;
-    let source = std::str::from_utf8(&bytes).map_err(|error| BakeError::DotenvEncoding {
-        path: display_path.clone(),
-        message: error.to_string(),
-    })?;
+    let source = std::str::from_utf8(&bytes)
+        .map_err(|error| BakeError::dotenv_encoding(display_path.clone(), error))?;
     load_dotenv(source, &display_path, options)
 }
 
