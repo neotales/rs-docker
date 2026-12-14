@@ -37,9 +37,9 @@ slices over the foundation: typed image list/inspect/history/tag/search/prune
 values, network and volume operations, Swarm services/nodes/configs/secrets/tasks,
 container and Swarm log streams, stats, daemon events, authenticated image
 pull/push progress, image archive downloads, container filesystem archive
-stat/download/upload, and safe Docker context TAR/ZIP import/export. Bollard request, response, stream, and credential models are not
-part of the public contract. `BuildKit`, `Compose`, `Bake`, `OCI`
-Distribution, and environment policy remain separate concerns.
+stat/download/upload, and safe Docker context TAR/ZIP import/export.
+`BuildKit`, `Compose`, `Bake`, `OCI` Distribution, and environment policy remain
+separate concerns.
 
 ## Usage
 
@@ -89,9 +89,9 @@ SSH mounts and backslash-escaped followpaths are refused.
 are private to the facade. Search and prune filters are ordered `BTreeMap`
 values and are encoded as Docker's JSON filter query deterministically.
 `ImageInspectOptions` and `ImageHistoryOptions` carry the v1.55 JSON-encoded
-platform selector without exposing a Bollard OCI model. `ImageTagOptions` also
-preserves the Engine `force` query flag, which is absent from Bollard 0.21.1's
-generated tag option type; the owned transport encodes this query directly.
+platform selector without exposing an OCI model. `ImageTagOptions` also
+preserves the Engine `force` query flag; the owned transport encodes this query
+directly.
 
 Image inspection includes stable configuration, root-filesystem, storage-driver,
 and local-metadata projections. Experimental OCI descriptors, manifest
@@ -104,15 +104,16 @@ it is **not** a claim that every field 1.54 or 1.55 defined is reachable through
 a type in this crate, and it is not a claim about v1.56.
 
 Build, load, and import use bounded owned request-body streams; save and
-export provide owned archive streams. Platform-specific image deletion remains
-outside this typed slice.
+export provide owned archive streams. Image deletion has no platform selector:
+Docker's `DELETE /images/{name}` endpoint accepts only `force` and `noprune`,
+both carried by `ImageRemoveOptions`.
 
-`tests/engine_resources.rs` and `tests/image_operations.rs`, together with the
-JSON files under `tests/fixtures/docker/engine/images/` (paths are relative to
-the crate root), provide deterministic local HTTP fixtures
-for response mapping, request paths, query encoding, and Docker API errors. API
-failures are available as `Error::api_error()` with a repository-owned
-status/message pair.
+The image, network, volume, plugin, and system fixtures under
+`tests/fixtures/docker/engine/` (paths are relative to the crate root), together
+with the integration tests that read them, provide deterministic local HTTP
+coverage for response mapping, request paths, query encoding, and Docker API
+errors. API failures are available as `Error::api_error()` with a
+repository-owned status/message pair.
 
 ## Container list projection
 
@@ -140,11 +141,11 @@ one request answers the whole question:
   spelling also projects to `None` so the value is never a bare empty string.
 - `running: Option<bool>` is `State.Running`, or `None` when the daemon omits it.
 
-Bollard's `ContainerState`, `Health`, and `HealthStatusEnum` models stay
-private to this adapter, exactly like every other generated model. No existing
-field or behavior changes with the addition. The Compose adapter in this repository is the
-current consumer: it polls this projection to honor `depends_on`
-`service_healthy` and `service_completed_successfully`.
+Generated-container state and health models stay private to this adapter,
+exactly like every other generated model. No existing field or behavior changes
+with the addition. The Compose adapter in this repository is the current
+consumer: it polls this projection to honor `depends_on` `service_healthy` and
+`service_completed_successfully`.
 
 ## Container archive slice
 
@@ -228,7 +229,7 @@ update/rollback/remove, node list/inspect/update/remove, config and secret
 CRUD, and task list/inspect. Service and task log methods return the same
 caller-owned `DockerStream<ContainerLogFrame>` used by container logs. Filters
 are `BTreeMap` values and are encoded in stable key order, so request fixtures
-do not depend on Bollard's unordered filter maps.
+do not depend on an unordered filter map.
 
 Swarm, service, node, config, secret, and task operations use the owned
 transport and repository models. Flexible specification members use ordered JSON;
@@ -643,6 +644,14 @@ classify as `Console`. Cancellation is ownership: dropping the handle or calling
 `cancel()` releases the response body and closes the socket, which is also how
 a `follow` stream ends; the handle is lazy and opens no connection until it is
 first polled.
+
+**`SwarmLogOptions::until` is accepted but not honoured by the Engine.** The
+Swarm log handler applies `since` and ignores `until`; the query member is sent
+for parity with the container log route, and setting it does not bound the
+answer. A caller that needs a stop time must cancel the stream itself.
+`SwarmLogOptions::default()` selects both `stdout` and `stderr`, because the
+handler rejects a request that selects neither; an explicit all-false selection
+is refused locally before dispatch.
 
 `task_logs` uses the owned transport, including the local socket captured at
 construction, with no generated fallback: generated failures can expose task
@@ -1171,12 +1180,12 @@ request is `POST /v<owned>/swarm/unlock` with the Engine's
 older than `<owned>` rejects the versioned request as too new, and that
 rejection is returned, not retried.
 
-The fallback was removed rather than weakened. Bollard 0.21.1 has no method for
-`POST /swarm/unlock`; borrowing a unit-returning generated method would put the
-key in Bollard's buffered-request `trace!` and would treat `304 Not Modified`
+The fallback was removed rather than weakened. The removed generated client had
+no method for `POST /swarm/unlock`; borrowing a unit-returning generated method
+would put the key in its buffered-request `trace!` and would treat `304 Not Modified`
 and `101 Switching Protocols` as success without exposing the status. A caller
 would either leak the key at trace level or see `Ok(())` for a status the Engine
-did not mean as an accepted unlock. No public Bollard API exposes the response
+did not mean as an accepted unlock. No generated API exposed the response
 status without that buffered path, and the endpoint is never inferred from
 `DOCKER_HOST` here.
 
@@ -1507,7 +1516,7 @@ The facade exposes repository-owned plugin, registry-auth, local context, and
 Docker-config credential boundaries in addition to network/volume and system
 operations. Plugin list/inspect/enable/disable/remove/set, bounded plugin TAR
 creation,
-privilege lookup, install progress, upgrade, and push keep Bollard models
+privilege lookup, install progress, upgrade, and push keep generated models
 private. Registry authentication uses Engine v1.55 `POST /auth`; credentials
 are bounded, redacted, and zeroized. `RegistryConfigStore` honors
 `credHelpers` before `credsStore`, preserves unrelated config keys, and invokes
@@ -1524,7 +1533,7 @@ because no Engine API version through v1.55 defines a daemon-wide
 
 ## Streams
 
-`logs`, `stats`, and `events` return a `DockerStream<T>` rather than a Bollard
+`logs`, `stats`, and `events` return a `DockerStream<T>` rather than a generated
 stream. The handle owns the response body, implements the standard
 `futures_core::Stream` trait, and also provides an inherent async `next`
 method. It does not buffer: each poll yields at most one decoded item.
@@ -1697,14 +1706,15 @@ client is used for authenticated image operations.
 Network operations cover list, inspect, create, remove, connect/disconnect,
 and resource-specific prune; volume operations cover list, inspect, create,
 remove, and resource-specific prune. Image build, load, import, high-level
-save/archive writing, and platform-specific delete are exposed by the bounded
-image-transfer and image-operation boundaries. Cluster-volume objects and other
-daemon-specific nested fields remain outside this slice. Attach and exec
-sessions are typed and caller-owned; `resize_exec` resizes an exec pseudo-TTY
-through repository-owned `ExecResizeOptions`. Container creation serializes
+save/archive writing, and image deletion are exposed by the bounded
+image-transfer and image-operation boundaries. Image deletion carries the
+Engine's `force` and `noprune` flags; the delete endpoint has no platform
+selector. Cluster-volume objects and other daemon-specific nested fields remain
+outside this slice. Attach and exec sessions are typed and caller-owned;
+`resize_exec` resizes an exec pseudo-TTY through repository-owned
+`ExecResizeOptions`. Container creation serializes
 `ContainerHostConfig::umask` as the Engine `HostConfig.Umask` value through a
-request modifier, because Bollard 0.21.1's generated host-config model has no
-such field. The repository type carries the octal spelling a person writes
+request modifier. The repository type carries the octal spelling a person writes
 (`0022`) while the Engine declares a `uint32`, so the modifier sends a JSON
 **number** (`18`); sending the string is rejected outright by Docker Engine
 29.8.0, and a non-octal value is refused locally rather than becoming a `400`
@@ -1715,12 +1725,32 @@ The former generated client was limited to v1.53; the owned transport targets
 v1.55. Typed coverage limitations are listed in the
 [conformance table](#conformance-boundary-for-154-and-155).
 
-Enable transport features as needed:
+Enable transport and optional surfaces as needed. The default set is the lean
+Engine API client and links none of the optional dependencies below:
+
+| Feature | Default | Adds |
+| --- | --- | --- |
+| `buildkit` | off | The `/session` h2c upgrade, filesync, secrets, `SshForward`, and `Control.Solve`/`Status`; pulls `neotales-docker-buildkit` and `h2` |
+| `context-archive` | off | `ContextArchiveStore` and bounded TAR/ZIP import/export; pulls `zip` |
+| `ssh` | off | Native `ssh` on Unix and the managed `neotales-ssh` transport; pulls `neotales-ssh` and `rsa` |
+| `tls` | off | HTTPS, CA verification, and client identity; pulls `rustls`, `rustls-native-certs`, `rustls-pki-types`, and `tokio-rustls` |
 
 ```toml
 [dependencies]
-neotales-docker = { path = "../lib/neotales-docker", features = ["ssh", "tls"] }
+neotales-docker = { path = "../engine", features = ["buildkit", "context-archive", "ssh", "tls"] }
 ```
+
+`SshForward::Socket` needs only `buildkit`; `SshForward::Key` needs `buildkit`
+and `ssh` together. The managed `connect_ssh_managed` and
+`connect_ssh_with_known_hosts` constructors need `ssh`; the native
+`connect_ssh` and `ssh://` endpoints also require Unix.
+
+The `tls` feature selects `rustls` with the `ring` provider. That is deliberate
+rather than incidental: the workspace already builds `rustls` and `ring` for its
+test fixtures and sibling crates, so choosing the same provider avoids a second
+crypto backend (and a second copy of the associated C/assembly) in a consumer's
+graph. The `tls` feature does not add `aws-lc-rs`, OpenSSL, or a platform
+provider selector.
 
 `connect_defaults` resolves `DOCKER_CONTEXT`, the Docker config current
 context, `DOCKER_HOST`, and platform defaults through the repository-owned
@@ -2031,8 +2061,7 @@ shape, including repeated `type` parameters and JSON-encoded filters.
 `cancel()` (or drop the handle) to release/cancel the response.
 
 No Engine API version through v1.55 defines a daemon-wide `/system/prune`
-endpoint, and
-Bollard 0.21.1 does not expose one. This crate deliberately does not compose
+endpoint. This crate deliberately does not compose
 container, image, network, and volume prune calls under a misleading system
 method. Those resource-specific operations remain part of RD-003d, while
 `prune_build_cache` maps only to Docker's `/build/prune` endpoint. Verbose
@@ -2040,13 +2069,14 @@ disk-usage entries are projected into repository-owned types; daemon-specific
 nested fields are intentionally omitted.
 
 `ContextArchiveStore` imports and exports Docker's root-level `meta.json` and
-`tls/<endpoint>/<file>` archive layout. TAR export is deterministic; TAR and
+`tls/<endpoint>/<file>` archive layout. It is available with the
+`context-archive` feature. TAR export is deterministic; TAR and
 ZIP import are both supported. The default limits bound entry count, individual
 and total uncompressed size, physical container size, path length, and ZIP
 compression ratio. `ContextArchiveLimits` can tighten those bounds for an
 application.
 
-```rust,no_run
+```rust,ignore
 use std::fs::File;
 use neotales_docker::ContextArchiveStore;
 

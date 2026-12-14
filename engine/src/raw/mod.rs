@@ -302,8 +302,11 @@ pub(crate) fn api_version_prefix() -> String {
 }
 
 mod body;
+#[cfg(feature = "buildkit")]
 pub(crate) mod buildkit_context;
+#[cfg(feature = "buildkit")]
 mod buildkit_filter;
+#[cfg(feature = "buildkit")]
 pub(crate) mod buildkit_grpc;
 mod checkpoints;
 mod containers;
@@ -317,6 +320,7 @@ mod networks;
 mod plugins;
 mod registry;
 mod resources;
+#[cfg(feature = "buildkit")]
 pub(crate) mod session;
 mod stats;
 mod swarm;

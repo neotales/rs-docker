@@ -469,10 +469,10 @@ pub type LogStream = ContainerLogStream;
 
 /// Options for the container logs endpoint.
 ///
-/// [`DockerClient::logs`] selects both stdout and stderr when no options are
-/// passed; the struct `Default` keeps both streams off because the same type is
-/// the service/task log option type, whose contract is unchanged. Pass
-/// [`ContainerLogsOptions::all_streams`] for the container default explicitly.
+/// The default selects both stdout and stderr, matching Moby's container log
+/// handler and [`SwarmLogOptions`](crate::SwarmLogOptions). A request that
+/// selects neither stream is refused locally before dispatch. Pass [`Self::all_streams`]
+/// when stating that selection explicitly.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ContainerLogsOptions {
@@ -493,11 +493,12 @@ pub struct ContainerLogsOptions {
 }
 
 impl Default for ContainerLogsOptions {
+    /// Selects both streams, as Moby's container log handler requires.
     fn default() -> Self {
         Self {
             follow: false,
-            stdout: false,
-            stderr: false,
+            stdout: true,
+            stderr: true,
             since: 0,
             until: 0,
             timestamps: false,
@@ -510,16 +511,12 @@ impl ContainerLogsOptions {
     /// Selects both stdout and stderr with the remaining defaults.
     ///
     /// This is the selection [`DockerClient::logs`] uses when the caller passes
-    /// no options. It is a constructor rather than `Default` because the swarm
-    /// service/task log options are the same type and their contract defaults
-    /// both streams to `false`.
+    /// no options. It is the same value as [`Self::default`], kept as a named
+    /// constructor so a call site can state the intent rather than relying on
+    /// the struct's default.
     #[must_use]
     pub fn all_streams() -> Self {
-        Self {
-            stdout: true,
-            stderr: true,
-            ..Self::default()
-        }
+        Self::default()
     }
 }
 
@@ -1557,10 +1554,18 @@ impl DockerClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContainerLogFrame, OwnedResponse, PendingResponse};
+    use super::{ContainerLogFrame, ContainerLogsOptions, OwnedResponse, PendingResponse};
     use std::future::Future;
     use std::mem::size_of;
     use std::pin::Pin;
+
+    #[test]
+    fn the_container_log_default_selects_both_streams() {
+        let options = ContainerLogsOptions::default();
+        assert!(options.stdout, "the default must include stdout");
+        assert!(options.stderr, "the default must include stderr");
+        assert_eq!(options, ContainerLogsOptions::all_streams());
+    }
 
     /// The unfold state is moved twice per poll, so its size is a per-poll cost.
     ///

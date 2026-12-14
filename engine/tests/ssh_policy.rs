@@ -21,6 +21,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Output},
+    time::Duration,
 };
 
 use neotales_docker::DockerClient;
@@ -92,6 +93,13 @@ fn fake_ssh_child() {
         .password("explicit-password".into())
         .connect()
         .expect("a managed client")
+    } else if transport == "native-timeout" {
+        DockerClient::connect_ssh(
+            &std::env::var(ENDPOINT_ENV).unwrap(),
+            Duration::from_secs(7),
+            None,
+        )
+        .expect("an ssh client with an explicit timeout")
     } else {
         DockerClient::connect_endpoint_with_version(&endpoint, neotales_docker::API_VERSION)
             .expect("an ssh client")
@@ -107,7 +115,7 @@ fn fake_ssh_child() {
                 Ok(_) => Ok(()),
                 Err(error) => Err(error.to_string()),
             },
-            "native" => {
+            "native" | "native-timeout" => {
                 let engine = client.raw_engine().map_err(|error| error.to_string())?;
                 neotales_docker::raw::ping(&engine)
                     .await
@@ -375,4 +383,24 @@ fn a_known_host_carries_a_real_engine_request() {
             recordings[0]
         );
     }
+}
+
+/// The caller's timeout must reach the native `ssh` process, not be discarded
+/// after validation.
+#[test]
+fn the_caller_timeout_reaches_ssh_as_a_connect_timeout() {
+    let scenario = Scenario::new();
+    scenario.configure("StrictHostKeyChecking accept-new\n");
+    let output = scenario.run("ssh://deploy@example.test", "native-timeout", "known");
+    assert_success(&output, "native-timeout");
+    let recordings = scenario.recorded_argvs();
+    assert_eq!(recordings.len(), 1, "one ssh invocation");
+    assert!(
+        recordings[0]
+            .windows(2)
+            .any(|pair| pair == ["-o", "ConnectTimeout=7"]),
+        "the explicit connect timeout was dropped: {:?}",
+        recordings[0]
+    );
+    assert_dial_stdio(&recordings[0]);
 }

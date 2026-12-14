@@ -1587,7 +1587,11 @@ fn decode_record(line: &[u8]) -> Result<Option<serde_json::Value>, crate::Error>
 }
 
 /// Errors from reading a response body.
+///
+/// The enum is `#[non_exhaustive]` so a new transport failure can be added
+/// without breaking a caller's exhaustive match.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RawBodyError {
     /// A locally observed timeout retained even if hyper discarded its I/O cause.
     Timeout(crate::TransportTimeoutKind),

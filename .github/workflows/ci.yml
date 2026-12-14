@@ -11,7 +11,8 @@ name: ci
 # well.
 #
 # `--all-features` enables every feature at once: `templates` on bake and
-# compose, `ssh` and `tls` on the engine.
+# compose, `fixture` on buildkit, and `buildkit`, `context-archive`, `ssh`, and
+# `tls` on the engine.
 #
 # Where the steps run, and why they are not identical on every platform:
 #
@@ -140,9 +141,10 @@ jobs:
   # package that only compiles because a sibling turned a feature on. This job
   # names one package and one feature set per matrix entry, so no union can mask
   # a broken combination. Each optional feature is exercised alone and together
-  # with the others. Every crate's `default` list is empty today, so
-  # `--no-default-features` would run the same build as the default entry and is
-  # not listed; add it here if a crate ever gains a default feature.
+  # with the others. BuildKit's default is the fixture adapter, so its removable
+  # default is checked as `--no-default-features`; every other crate's default
+  # list is empty, so `--no-default-features` would run the same build as its
+  # default entry and is not a separate entry.
   features:
     name: features (${{ matrix.package }} ${{ matrix.name }})
     runs-on: ubuntu-latest
@@ -164,8 +166,11 @@ jobs:
             name: templates
             args: "--features templates"
           - package: neotales-docker-buildkit
-            name: default
+            name: fixture
             args: ""
+          - package: neotales-docker-buildkit
+            name: no-default-features
+            args: "--no-default-features"
           - package: neotales-oci-distribution
             name: default
             args: ""
@@ -173,14 +178,23 @@ jobs:
             name: default
             args: ""
           - package: neotales-docker
+            name: buildkit
+            args: "--features buildkit"
+          - package: neotales-docker
+            name: context-archive
+            args: "--features context-archive"
+          - package: neotales-docker
             name: ssh
             args: "--features ssh"
           - package: neotales-docker
             name: tls
             args: "--features tls"
           - package: neotales-docker
-            name: ssh-tls
-            args: "--features ssh,tls"
+            name: buildkit-ssh
+            args: "--features buildkit,ssh"
+          - package: neotales-docker
+            name: all-features
+            args: "--all-features"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

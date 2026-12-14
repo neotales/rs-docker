@@ -10,10 +10,12 @@ use std::time::Duration;
 
 mod build_ignore;
 pub use build_ignore::IgnoreMatcher;
+#[cfg(feature = "buildkit")]
 mod buildkit;
 mod config;
 mod containers;
 mod context;
+#[cfg(feature = "context-archive")]
 mod context_archive;
 mod context_store;
 mod credentials;
@@ -32,6 +34,7 @@ mod swarm;
 mod system;
 mod volumes;
 
+#[cfg(feature = "buildkit")]
 pub use buildkit::{
     BuildKitBuildError, BuildKitBuildOptions, BuildKitProgress, SshForward, parse_registry_cache,
     validate_buildkit_cache,
@@ -61,7 +64,6 @@ mod ssh_dial_stdio;
 #[cfg(all(feature = "ssh", unix))]
 mod ssh_neotales;
 
-#[cfg(all(feature = "ssh", unix))]
 #[cfg(all(feature = "ssh", unix))]
 pub use ssh_auth::{
     ManagedSshClient, ManagedSshEstablishmentFailure, ManagedSshHostKeyRejection, SshIdentity,
@@ -96,6 +98,7 @@ pub use context::{
     PODMAN_ROOTFUL_SOCKET, PathProbe, ResolvedEndpoint, nerdctl_socket_candidates,
     nerdctl_socket_sources, podman_socket_candidates, podman_socket_sources,
 };
+#[cfg(feature = "context-archive")]
 pub use context_archive::{
     ContextArchiveError, ContextArchiveLimits, ContextArchiveStore, ContextArchiveSummary,
 };
@@ -1508,7 +1511,8 @@ impl DockerClient {
     /// unknown or changed host is handled by that policy rather than by an
     /// option this crate injects. A port named by the endpoint, including
     /// `:22`, is passed as `-p`; a port the endpoint did not name is left to
-    /// `ssh_config`.
+    /// `ssh_config`. The timeout is passed to `ssh` as
+    /// `-o ConnectTimeout=<secs>`.
     ///
     /// The managed [`Self::connect_ssh_with_known_hosts`] alternative is a
     /// separate, explicit choice; its failures never downgrade to native OpenSSH.
@@ -1657,7 +1661,30 @@ impl DockerClient {
     fn ssh_raw_target(
         endpoint: &str,
         identity_path: Option<&std::path::Path>,
+        timeout: Duration,
     ) -> Result<raw::RawTarget, Error> {
+        Ok(crate::ssh_dial_stdio::native_ssh_target(
+            Self::ssh_native_options(endpoint, identity_path, timeout)?,
+        ))
+    }
+
+    /// Builds the native `ssh` invocation for an endpoint.
+    ///
+    /// Split out from [`Self::ssh_raw_target`] so a test can inspect the
+    /// arguments without spawning a process: the connect timeout the caller
+    /// passed is the difference between `-o ConnectTimeout=<secs>` being sent
+    /// and being silently dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the address is not an `ssh://` endpoint or cannot
+    /// be split into a destination.
+    #[cfg(all(feature = "ssh", unix))]
+    fn ssh_native_options(
+        endpoint: &str,
+        identity_path: Option<&std::path::Path>,
+        timeout: Duration,
+    ) -> Result<crate::ssh_dial_stdio::NativeSshOptions, Error> {
         let parsed = Endpoint::parse(endpoint).map_err(|source| Error {
             kind: ErrorKind::InvalidEndpoint,
             source: Some(Box::new(source)),
@@ -1671,13 +1698,9 @@ impl DockerClient {
             });
         }
         let destination = ssh_dial_stdio::SshDestination::parse(endpoint)?;
-        Ok(crate::ssh_dial_stdio::native_ssh_target(
-            destination.native_options(
-                "ssh",
-                identity_path.map(std::path::Path::to_path_buf),
-                None,
-            ),
-        ))
+        Ok(destination
+            .native_options("ssh", identity_path.map(std::path::Path::to_path_buf), None)
+            .with_timeout(Some(timeout)))
     }
 
     /// The shared body of both `ssh://` constructors, for the native `ssh`
@@ -1701,7 +1724,7 @@ impl DockerClient {
                 api: None,
             });
         }
-        let target = Self::ssh_raw_target(endpoint, identity_path)?;
+        let target = Self::ssh_raw_target(endpoint, identity_path, timeout)?;
         Ok(Self::from_target(
             OwnedTarget::Reachable(target),
             ProxyPolicy::Direct,
@@ -3418,5 +3441,37 @@ mod tests {
             .expect("the peer did not observe the close")
             .expect("the peer did not signal the close");
         assert_peer_finished(&mut server).await;
+    }
+}
+
+#[cfg(all(test, feature = "ssh", unix))]
+mod ssh_timeout_tests {
+    use super::DockerClient;
+    use std::time::Duration;
+
+    /// Renders the native `ssh` arguments as text for the ASCII cases.
+    fn arguments(options: &crate::ssh_dial_stdio::NativeSshOptions) -> Vec<String> {
+        options
+            .arguments()
+            .expect("valid arguments")
+            .into_iter()
+            .map(|argument| argument.into_string().expect("a UTF-8 test argument"))
+            .collect()
+    }
+
+    #[test]
+    fn the_caller_timeout_reaches_the_ssh_arguments() {
+        let options = DockerClient::ssh_native_options(
+            "ssh://deploy@example.test",
+            None,
+            Duration::from_secs(7),
+        )
+        .expect("native ssh options");
+        assert!(
+            arguments(&options)
+                .windows(2)
+                .any(|pair| pair == ["-o", "ConnectTimeout=7"]),
+            "the caller's timeout was dropped instead of becoming -o ConnectTimeout"
+        );
     }
 }

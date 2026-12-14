@@ -1719,9 +1719,9 @@ where
 
 /// Options for service or task log streams.
 ///
-/// The default selects both streams. Unlike [`ContainerLogsOptions`](crate::ContainerLogsOptions),
-/// whose all-false default mirrors the former generated client, the Swarm log
-/// handler rejects a request that asks for neither `stdout` nor `stderr`, so an
+/// The default selects both streams. Both [`ContainerLogsOptions`](crate::ContainerLogsOptions)
+/// and this type now select both by default, because both Engine handlers
+/// reject a request that asks for neither `stdout` nor `stderr`, so an
 /// all-false default produced an error rather than empty output. A caller that
 /// explicitly disables both streams is refused locally before dispatch.
 ///

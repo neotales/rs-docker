@@ -71,18 +71,23 @@ never add one to make a red build green.
 
 CI also runs a `features` job that checks each crate's default build plus every
 optional feature on its own, because `--all-features` can hide a crate that only
-builds because a sibling turned a feature on. Every crate's default feature list
-is empty today, so `--no-default-features` is the same build as the default entry
-and is not a separate matrix entry. Locally, the equivalent for one package is:
+builds because a sibling turned a feature on. BuildKit's default is its `fixture`
+adapter, so that crate also gets a `--no-default-features` entry; every other
+crate's default list is empty, so its `--no-default-features` build is the same
+as its default entry. Locally, the equivalent for one package is:
 
 ```sh
-cargo clippy -p neotales-docker-bake --all-targets --locked -- -D warnings
-cargo clippy -p neotales-docker-bake --all-targets --features templates --locked -- -D warnings
-cargo test -p neotales-docker-bake --all-targets --no-default-features --locked
+cargo clippy -p neotales-docker --all-targets --locked -- -D warnings
+cargo clippy -p neotales-docker --all-targets --features buildkit --locked -- -D warnings
+cargo clippy -p neotales-docker --all-targets --features context-archive --locked -- -D warnings
+cargo clippy -p neotales-docker --all-targets --features ssh --locked -- -D warnings
+cargo clippy -p neotales-docker --all-targets --features tls --locked -- -D warnings
+cargo test -p neotales-docker --all-targets --no-default-features --locked
 ```
 
-The optional features are `templates` on bake and compose, and `ssh`/`tls` on
-the engine. `buildkit` and `oci` have none.
+The optional features are `templates` on bake and compose, `fixture` on
+buildkit, and `buildkit`, `context-archive`, `ssh`, and `tls` on the engine.
+`oci` has none.
 
 ## Branches and releases
 

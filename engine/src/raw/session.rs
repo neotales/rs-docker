@@ -56,6 +56,7 @@ pub(crate) struct Secrets(BTreeMap<String, Zeroizing<Vec<u8>>>);
 #[allow(dead_code)]
 pub(crate) enum SshForward {
     Socket(std::path::PathBuf),
+    #[cfg(feature = "ssh")]
     Key(std::sync::Mutex<neotales_ssh::agent_server::AgentServer>),
 }
 
@@ -401,6 +402,7 @@ async fn ssh_bridge<T: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+#[cfg(feature = "ssh")]
 async fn ssh_key_agent(
     mut io: tokio::io::DuplexStream,
     server: &std::sync::Mutex<neotales_ssh::agent_server::AgentServer>,
@@ -468,6 +470,7 @@ async fn serve_ssh_forward(
         }
         #[cfg(not(unix))]
         Ok(SshForward::Socket(_)) => Err(StreamError::Unimplemented),
+        #[cfg(feature = "ssh")]
         Ok(SshForward::Key(server)) => {
             let (bridge, agent) = tokio::io::duplex(32 * 1024);
             tokio::select! {
@@ -984,6 +987,7 @@ pub(crate) async fn handshake(
 }
 
 #[cfg(test)]
+#[cfg(feature = "ssh")]
 pub(crate) async fn check_missing_default_for_test() {
     let (client_io, server_io) = tokio::io::duplex(65536);
     let server = tokio::spawn(async move { h2::server::handshake(server_io).await.unwrap() });
@@ -1635,7 +1639,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "ssh"))]
     #[tokio::test]
     async fn ssh_forward_socket_and_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -1734,7 +1738,7 @@ mod tests {
         driver.abort();
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "ssh"))]
     #[tokio::test]
     #[ignore = "opt-in: requires local sshd and /run/sshd"]
     #[allow(clippy::too_many_lines)] // One test owns the sshd and both transport ends.

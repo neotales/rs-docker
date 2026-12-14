@@ -241,13 +241,10 @@ impl NativeSshOptions {
     ///
     /// A builder rather than a fourth [`SshDestination::native_options`]
     /// argument, so the constructor lib.rs calls keeps its shape while the
-    /// caller that has a timeout can attach it.
-    ///
-    /// This is the hook the native `connect_ssh` timeout is wired through; it
-    /// is unused until that caller passes its budget, so the dead-code lint is
-    /// suppressed rather than hiding the API.
+    /// caller that has a timeout can attach it. `DockerClient::connect_ssh`
+    /// and the `ssh://` endpoint constructor both pass their resolved budget
+    /// through here, which is what turns it into `-o ConnectTimeout=<secs>`.
     #[must_use]
-    #[allow(dead_code)]
     pub(crate) fn with_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
         self.timeout = timeout;
         self

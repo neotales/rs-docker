@@ -1216,6 +1216,7 @@ impl RawEngine {
         self.send_upgrading_to_uri(request, "/session").await
     }
 
+    #[cfg(feature = "buildkit")]
     pub(crate) async fn send_upgrading_grpc(
         &self,
         request: RawRequest,
@@ -1224,6 +1225,7 @@ impl RawEngine {
         self.send_upgrading_to_uri(request, "/grpc").await
     }
 
+    #[cfg(feature = "buildkit")]
     pub(crate) fn grpc_deadline(&self) -> Option<Duration> {
         self.overall_request_deadline
             .or(self.local_overall_deadline)

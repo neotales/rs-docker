@@ -6,7 +6,13 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-docker)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate names and first versions exist. -->
+[![CI](https://github.com/neotales/rs-docker/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-docker/actions/workflows/ci.yml)
+[![crates.io: neotales-docker](https://img.shields.io/crates/v/neotales-docker.svg)](https://crates.io/crates/neotales-docker)
+[![crates.io: neotales-docker-bake](https://img.shields.io/crates/v/neotales-docker-bake.svg)](https://crates.io/crates/neotales-docker-bake)
+[![crates.io: neotales-docker-buildkit](https://img.shields.io/crates/v/neotales-docker-buildkit.svg)](https://crates.io/crates/neotales-docker-buildkit)
+[![crates.io: neotales-docker-compose](https://img.shields.io/crates/v/neotales-docker-compose.svg)](https://crates.io/crates/neotales-docker-compose)
+[![crates.io: neotales-oci-distribution](https://img.shields.io/crates/v/neotales-oci-distribution.svg)](https://crates.io/crates/neotales-oci-distribution)
+[![docs.rs: neotales-docker](https://img.shields.io/docsrs/neotales-docker)](https://docs.rs/neotales-docker)
 
 ## Install
 
@@ -17,10 +23,22 @@ cargo add neotales-docker-bake neotales-docker-buildkit neotales-docker-compose 
 Add features only where the crate offers them:
 
 ```sh
+# Bake and Compose template functions.
 cargo add neotales-docker-bake --features templates
 cargo add neotales-docker-compose --features templates
+
+# The Engine client is lean by default. Each feature is independent.
+cargo add neotales-docker --features buildkit
+cargo add neotales-docker --features buildkit,ssh
+cargo add neotales-docker --features context-archive
+cargo add neotales-docker --features tls
 cargo add neotales-docker --features tls,ssh
+
+# BuildKit's fixture adapter is its default. Build the contract alone with:
+cargo add neotales-docker-buildkit --no-default-features
 ```
+
+`fixture` is the BuildKit crate's default adapter; `--no-default-features` builds the wire and contract types without a tokio runtime or `serde_json`. The Engine client's defaults cover Unix sockets, named pipes, plain TCP, containers, images, volumes, networks, plugins, system, Swarm, streams, exec, logs, stats, and classic TAR build contexts.
 
 ## What you can do
 
@@ -56,7 +74,7 @@ This repository is a virtual Cargo workspace. Every crate directory is shippable
 | `neotales-docker` | `engine/` | Repository-native Docker Engine API client |
 | `neotales-oci-distribution` | `oci/` | OCI Distribution references, digests, media types, and registry policy |
 
-Each crate has its own README with samples: [bake](bake/README.md), [buildkit](buildkit/README.md), [compose](compose/README.md), [engine](engine/README.md), [oci](oci/README.md).
+Each crate has its own README with samples: [bake](https://github.com/neotales/rs-docker/blob/dev/bake/README.md), [buildkit](https://github.com/neotales/rs-docker/blob/dev/buildkit/README.md), [compose](https://github.com/neotales/rs-docker/blob/dev/compose/README.md), [engine](https://github.com/neotales/rs-docker/blob/dev/engine/README.md), [oci](https://github.com/neotales/rs-docker/blob/dev/oci/README.md).
 
 The Engine client and the Compose resolver do not share code: `neotales-docker` speaks to a daemon over its own transport, and `neotales-docker-compose` is daemon-free. A program that needs both depends on both.
 
@@ -64,4 +82,4 @@ The Engine client and the Compose resolver do not share code: `neotales-docker` 
 
 ## Licence
 
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-docker/blob/dev/LICENSE.md)

@@ -9,8 +9,10 @@ use std::{
 use serde_json::{Map, Value};
 use tempfile::Builder as TempFileBuilder;
 
+#[cfg(feature = "context-archive")]
+use crate::{ContextArchiveLimits, ContextArchiveStore};
 use crate::{
-    ContextArchiveLimits, ContextArchiveStore, ContextError, Endpoint,
+    ContextError, Endpoint,
     config::{read_config_object, write_config_object},
     context::context_hash,
 };
@@ -77,6 +79,7 @@ pub struct ContextUpdateOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextStore {
     config_directory: PathBuf,
+    #[cfg(feature = "context-archive")]
     archive_limits: ContextArchiveLimits,
 }
 
@@ -86,11 +89,13 @@ impl ContextStore {
     pub fn new(config_directory: impl Into<PathBuf>) -> Self {
         Self {
             config_directory: config_directory.into(),
+            #[cfg(feature = "context-archive")]
             archive_limits: ContextArchiveLimits::default(),
         }
     }
 
     /// Creates a store with explicit context-archive limits.
+    #[cfg(feature = "context-archive")]
     #[must_use]
     pub fn with_archive_limits(
         config_directory: impl Into<PathBuf>,
@@ -109,6 +114,7 @@ impl ContextStore {
     }
 
     /// Returns a safe archive facade sharing this store's limits.
+    #[cfg(feature = "context-archive")]
     #[must_use]
     pub fn archive_store(&self) -> ContextArchiveStore {
         ContextArchiveStore::with_limits(self.config_directory.clone(), self.archive_limits)

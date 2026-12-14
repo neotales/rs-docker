@@ -17,12 +17,28 @@ keywords = ["docker", "engine-api", "containers", "oci", "api-client"]
 categories = ["api-bindings", "network-programming"]
 
 [package.metadata.docs.rs]
-# Document the whole surface, including the optional `tls` and `ssh` features,
-# so a doc.rs reader sees the same API a caller of either feature gets.
+# Document the whole surface, including every optional feature, so a docs.rs
+# reader sees the same API a caller of each feature gets.
 all-features = true
 
 [features]
+# The default is the lean Engine API client: Unix sockets, named pipes, plain
+# TCP, containers, images, volumes, networks, plugins, system, Swarm, streams,
+# exec, logs, stats, and classic TAR build contexts. Nothing outside that list
+# links a TLS stack, an SSH implementation, an HTTP/2 server, or a ZIP reader.
 default = []
+# The explicit BuildKit build route, its `/session` h2c server, filesync context
+# transfer, secrets and SSH-agent providers, and `Control.Solve`/`Status`.
+#
+# This pulls the sibling `neotales-docker-buildkit` contract crate and the `h2`
+# server. The classic `/build` route does not depend on it.
+buildkit = ["dep:neotales-docker-buildkit", "dep:h2"]
+# Bounded Docker context TAR/ZIP import and export.
+#
+# The ZIP reader and writer are the only reason the `zip` tree is in this
+# crate's graph, so they are opt-in; TAR-only contexts can use `ContextStore`
+# without this feature.
+context-archive = ["dep:zip"]
 # Talk to a remote Docker daemon over an SSH connection rather than a socket.
 #
 # Unix only. The transport spawns the system `ssh` binary for `docker system
@@ -33,7 +49,10 @@ default = []
 # other platforms the feature is accepted and an `ssh://` endpoint is refused
 # when a client is built, rather than failing the build.
 #
-ssh = ["dep:rsa"]
+# This also enables the managed `neotales-ssh` transport and the
+# `SshForward::Key` BuildKit provider. That build variant additionally needs
+# the `buildkit` feature on this crate.
+ssh = ["dep:neotales-ssh", "dep:rsa"]
 # TLS for a remote daemon, and a certificate authority to verify it against.
 tls = [
     "dep:rustls",
@@ -41,6 +60,27 @@ tls = [
     "dep:rustls-pki-types",
     "dep:tokio-rustls",
 ]
+
+# Integration tests that exercise a feature-only surface are skipped, not
+# compiled empty, when the feature is off.
+[[test]]
+name = "managed_ssh_fail_closed"
+required-features = ["ssh"]
+[[test]]
+name = "managed_ssh_openssh_password"
+required-features = ["ssh"]
+[[test]]
+name = "managed_ssh_password_endpoint"
+required-features = ["ssh"]
+[[test]]
+name = "raw_https"
+required-features = ["tls"]
+[[test]]
+name = "ssh_dial_stdio"
+required-features = ["ssh"]
+[[test]]
+name = "ssh_policy"
+required-features = ["ssh"]
 
 [dependencies]
 base64.workspace = true
@@ -50,12 +90,15 @@ bytes.workspace = true
 # resolves, and refuses to publish this crate without it. It is an exact
 # requirement on purpose: the two crates share a version and are released from
 # one tag, so the engine must never resolve a BuildKit build that is not the
-# one from the same tree.
-neotales-docker-buildkit = { path = "../buildkit", version = "=0.0.0-alpha.4" }
+# one from the same tree. It is optional because the classic API client does
+# not need the BuildKit contract or the h2 server below.
+neotales-docker-buildkit = { path = "../buildkit", version = "=0.0.0-alpha.4", optional = true }
 futures-core.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
-h2 = "0.4"
+# The HTTP/2 server for the `/session` upgrade BuildKit opens. It is linked
+# only by the `buildkit` feature.
+h2 = { version = "0.4", optional = true }
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -74,15 +117,16 @@ rustls-pki-types = { version = "1.7", features = ["std"], optional = true }
 # only the `tls` feature links a TLS stack at all.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 # The SSH wire implementation, used by the owned transport's managed
-# `docker system dial-stdio` mechanism. It is the same crate the `ssh` area
-# publishes, not a fork of it. The BuildKit SSH agent provider also uses it,
-# independently of the managed-transport `ssh` feature.
+# `docker system dial-stdio` mechanism and by the BuildKit SSH-agent provider.
+# It is the same crate the `ssh` area publishes, not a fork of it. It is
+# optional: without the `ssh` feature this crate speaks only sockets, named
+# pipes, plain TCP, and TLS.
 #
 # The version is the one on crates.io. The source checkout this crate was
 # imported from named a later prerelease of the same code by path; a path that
 # leaves this repository cannot be published, and the registry is the only
 # honest edge.
-neotales-ssh = "0.1"
+neotales-ssh = { version = "0.1", optional = true }
 # Only for the RSA branch of `PublicKeySigner`, which takes `rsa::BigUint`
 # components. It is the same version `neotales-ssh` is built against, so the
 # types unify; declaring it here is cheaper than depending on the whole crypto
@@ -96,13 +140,18 @@ tar.workspace = true
 # A regular dependency rather than a development one, in the source manifest as
 # well: a layer is unpacked into a temporary directory that a caller can name.
 tempfile.workspace = true
-# The shared entry carries macros, rt, sync and time. This crate additionally needs
-# the filesystem, I/O, network and process drivers.
-tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
+# The shared entry carries macros, rt, sync and time. This crate additionally
+# needs the filesystem, I/O, network and process drivers, and the multi-thread
+# runtime feature because the image-save path checks the runtime flavor and uses
+# `block_in_place` on a multi-thread runtime. That feature used to arrive through
+# the always-on SSH dependency; it is declared here now that SSH is optional.
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt-multi-thread"] }
 tokio-util.workspace = true
 tower-service.workspace = true
 url.workspace = true
-zip.workspace = true
+# ZIP is only needed by the bounded context archive; TAR-only use does not pull
+# the ZIP tree in.
+zip = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
