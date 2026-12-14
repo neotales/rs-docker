@@ -24,6 +24,7 @@ const DEFAULT_HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DOCKER_HUB_REGISTRY: &str = "https://index.docker.io/v1/";
 
 /// Errors returned while reading or mutating Docker configuration.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DockerConfigError {
     /// The configuration path is unsafe or has the wrong file type.
@@ -185,7 +186,7 @@ impl RegistryConfigStore {
                     .or_insert_with(|| Value::Object(Map::new())),
                 "auth entry",
             )?;
-            let encoded = BASE64.encode(Zeroizing::new(format!("{username}:{secret}")));
+            let encoded = BASE64.encode(Zeroizing::new(format!("{username}:{}", secret.as_str())));
             entry.insert("auth".to_owned(), Value::String(encoded));
             entry.remove("password");
             if username == "<token>" {
@@ -297,6 +298,19 @@ impl RegistryConfigStore {
     }
 
     fn helper(&self, suffix: &str) -> Result<DockerCredentialHelper, DockerConfigError> {
+        // The suffix is joined into a file name and searched for on `PATH`, so
+        // a separator would turn it into a path of its own. A control character
+        // would do the same on a platform that treats one as a separator, and
+        // neither is a Docker credential-helper name.
+        if suffix.is_empty()
+            || suffix.contains('/')
+            || suffix.contains('\\')
+            || suffix
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(CredentialError::InvalidHelper.into());
+        }
         let file_name = format!("docker-credential-{suffix}");
         let paths = self.helper_search_paths.as_ref().map_or_else(
             || {
@@ -408,7 +422,7 @@ pub(crate) fn read_config_object(path: &Path) -> Result<Map<String, Value>, Dock
             )));
         }
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if crate::link_guard::is_link_or_reparse_point(&metadata) || !metadata.is_file() {
         return Err(DockerConfigError::UnsafePath(path.display().to_string()));
     }
     if metadata.len() > MAX_CONFIG_BYTES {
@@ -460,14 +474,14 @@ pub(crate) fn write_config_object(
         let metadata = fs::symlink_metadata(config_directory).map_err(|error| {
             DockerConfigError::Io(format!("{}: {error}", config_directory.display()))
         })?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        if crate::link_guard::is_link_or_reparse_point(&metadata) || !metadata.is_dir() {
             return Err(DockerConfigError::UnsafePath(
                 config_directory.display().to_string(),
             ));
         }
     }
     if let Ok(metadata) = fs::symlink_metadata(destination)
-        && (metadata.file_type().is_symlink() || !metadata.is_file())
+        && (crate::link_guard::is_link_or_reparse_point(&metadata) || !metadata.is_file())
     {
         return Err(DockerConfigError::UnsafePath(
             destination.display().to_string(),

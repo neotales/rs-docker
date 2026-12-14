@@ -62,6 +62,25 @@ pub fn path_is_link_or_reparse_point(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| is_link_or_reparse_point(&metadata))
 }
 
+/// Opens a file for reading without following a final-component link.
+///
+/// A stat-then-open pair is a time-of-check/time-of-use gap: the entry can be
+/// replaced between the two calls. On Linux the open itself refuses a symlink
+/// with `O_NOFOLLOW`, closing the gap for untrusted local files. Other
+/// platforms have no equivalent flag in the standard library, so the caller's
+/// `symlink_metadata` check remains the guard there.
+pub(crate) fn open_read_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[allow(unused_mut)]
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+    }
+    options.open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{is_link_or_reparse_point, path_is_link_or_reparse_point};

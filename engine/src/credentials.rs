@@ -13,10 +13,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_REGISTRY_BYTES: usize = 255;
-const MAX_CREDENTIAL_FIELD_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CREDENTIAL_FIELD_BYTES: usize = 64 * 1024;
 const MAX_CREDENTIAL_REQUEST_BYTES: usize = 128 * 1024;
 const DEFAULT_MAX_HELPER_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_HELPER_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -132,6 +132,20 @@ impl RegistryCredentials {
         if self.username.as_deref().is_some_and(str::is_empty) {
             return Err(CredentialError::InvalidCredentials);
         }
+        // A credential field is written into a JSON body and, for a helper,
+        // into a line-oriented payload. A control character is never a valid
+        // part of either and can only be an injection attempt.
+        for field in self
+            .username
+            .as_deref()
+            .into_iter()
+            .chain(self.secret())
+            .chain(self.server_address.as_deref())
+        {
+            if field.chars().any(char::is_control) {
+                return Err(CredentialError::InvalidCredentials);
+            }
+        }
         if self
             .username
             .as_deref()
@@ -166,31 +180,35 @@ impl RegistryCredentials {
         Ok(())
     }
 
-    pub(crate) fn into_stored_parts(self) -> (String, String) {
+    pub(crate) fn into_stored_parts(self) -> (String, Zeroizing<String>) {
         let RegistryCredentials {
             username,
             password,
             identity_token,
             ..
         } = self;
-        let secret = password
-            .map(SecretValue::into_inner)
-            .or_else(|| identity_token.map(SecretValue::into_inner))
-            .expect("validated credentials contain a secret");
+        let secret = Zeroizing::new(
+            password
+                .map(SecretValue::into_inner)
+                .or_else(|| identity_token.map(SecretValue::into_inner))
+                .expect("validated credentials contain a secret"),
+        );
         (username.unwrap_or_else(|| "<token>".to_owned()), secret)
     }
 
-    pub(crate) fn into_auth_parts(self) -> (String, String, String) {
+    pub(crate) fn into_auth_parts(self) -> (String, Zeroizing<String>, String) {
         let RegistryCredentials {
             username,
             password,
             identity_token,
             server_address,
         } = self;
-        let secret = password
-            .map(SecretValue::into_inner)
-            .or_else(|| identity_token.map(SecretValue::into_inner))
-            .unwrap_or_default();
+        let secret = Zeroizing::new(
+            password
+                .map(SecretValue::into_inner)
+                .or_else(|| identity_token.map(SecretValue::into_inner))
+                .unwrap_or_default(),
+        );
         let username = username.unwrap_or_else(|| "<token>".to_owned());
         let server_address = server_address.unwrap_or_default();
         (username, secret, server_address)
@@ -201,6 +219,11 @@ impl RegistryCredentials {
             .as_ref()
             .or(self.identity_token.as_ref())
             .map(SecretValue::expose)
+    }
+
+    /// Returns the identity token, when the credential was created with one.
+    pub(crate) fn identity_token(&self) -> Option<&str> {
+        self.identity_token.as_ref().map(SecretValue::expose)
     }
 
     pub(crate) fn secret_parts(&self) -> Option<(&str, &str)> {
@@ -214,6 +237,7 @@ impl RegistryCredentials {
 }
 
 /// Errors returned by a registry credential provider.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CredentialError {
     /// No credentials were available for the requested registry.
@@ -399,8 +423,14 @@ impl InMemoryRegistryCredentialProvider {
     }
 
     /// Adds or replaces credentials for a registry.
+    ///
+    /// The registry key is normalized with the same rule a lookup uses, so a
+    /// key inserted as `https://Index.Docker.IO/v1/` is found by a lookup for
+    /// `index.docker.io` instead of silently missing.
     pub fn insert(&mut self, registry: impl Into<String>, credentials: RegistryCredentials) {
-        self.credentials.insert(registry.into(), credentials);
+        let registry = registry.into();
+        let key = normalize_registry(&registry).unwrap_or(registry);
+        self.credentials.insert(key, credentials);
     }
 }
 
@@ -409,10 +439,11 @@ impl RegistryCredentialProvider for InMemoryRegistryCredentialProvider {
         if registry.trim().is_empty() {
             return Err(CredentialError::InvalidRegistry);
         }
+        let registry = normalize_registry(registry)?;
         self.credentials
-            .get(registry)
+            .get(&registry)
             .cloned()
-            .ok_or_else(|| CredentialError::Unavailable(registry.to_owned()))
+            .ok_or(CredentialError::Unavailable(registry))
     }
 }
 
@@ -544,16 +575,19 @@ impl DockerCredentialHelper {
         let (username, secret) = credentials
             .secret_parts()
             .ok_or(CredentialError::InvalidCredentials)?;
-        let payload = serde_json::json!({
-            "ServerURL": registry,
-            "Username": username,
-            "Secret": secret,
-        })
-        .to_string();
+        let payload = Zeroizing::new(
+            serde_json::json!({
+                "ServerURL": registry,
+                "Username": username,
+                "Secret": secret,
+            })
+            .to_string(),
+        );
         if payload.len() > self.max_output_bytes {
             return Err(CredentialError::HelperOutputTooLarge);
         }
-        self.invoke("store", registry, Some(&payload)).await?;
+        self.invoke("store", registry, Some(payload.as_str()))
+            .await?;
         Ok(())
     }
 
@@ -678,11 +712,24 @@ fn valid_helper_path(path: &Path) -> bool {
     let Some(suffix) = name.strip_prefix("docker-credential-") else {
         return false;
     };
-    !suffix.is_empty()
-        && !matches!(suffix, "." | "..")
-        && suffix
+    if suffix.is_empty()
+        || matches!(suffix, "." | "..")
+        || !suffix
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
+    {
+        return false;
+    }
+    // When the path resolves, it must be an ordinary file and not a link or
+    // reparse point. A bare name that does not exist yet is still a valid
+    // helper *name*; the caller that searches `PATH` supplies an existing file.
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            !crate::link_guard::is_link_or_reparse_point(&metadata) && metadata.is_file()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]

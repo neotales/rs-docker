@@ -184,18 +184,6 @@ impl<T> Stream for DockerStream<T> {
     }
 }
 
-pub(crate) fn map_owned_stream<S, B, T, F>(source: S, mut map: F) -> DockerStream<T>
-where
-    S: Stream<Item = Result<B, Error>> + Send + 'static,
-    B: 'static,
-    F: FnMut(B) -> Result<T, Error> + Send + 'static,
-{
-    DockerStream::new(source.map(move |item| match item {
-        Ok(value) => map(value),
-        Err(error) => Err(error),
-    }))
-}
-
 /// An open owned response, adapted to the item type its caller asked for.
 ///
 /// The owned transport's readers are `async fn`s on borrowed handles —
@@ -249,6 +237,9 @@ pub(crate) enum OwnedResponse<T> {
         frames: raw::FrameStream,
         /// Decodes one record from its bytes onto the facade's own item type.
         map: RecordDecoder<T>,
+        /// Whether read and decode failures must carry fixed text because the
+        /// request carried a registry credential.
+        withhold: bool,
     },
     /// Raw byte chunks, as an image archive is written.
     Chunks {
@@ -293,10 +284,20 @@ impl<T> OwnedResponse<T> {
                     .map_err(|error| withhold_in_band_error(error, frames))
                     .map(Some)
             }
-            Self::RawRecords { frames, map } => frames
+            Self::RawRecords {
+                frames,
+                map,
+                withhold,
+            } => frames
                 .next_record(|bytes| map(bytes))
                 .await
-                .map_err(|error| withhold_in_band_error(error, frames)),
+                .map_err(|error| {
+                    if *withhold {
+                        frames.withheld_error()
+                    } else {
+                        withhold_in_band_error(error, frames)
+                    }
+                }),
             Self::Chunks { frames, into_item } => Ok(frames
                 .next_data()
                 .await
@@ -468,8 +469,10 @@ pub type LogStream = ContainerLogStream;
 
 /// Options for the container logs endpoint.
 ///
-/// The default values match the former generated client's generated v1.53 request defaults.  Pass
-/// `None` to let Docker apply its endpoint defaults instead.
+/// [`DockerClient::logs`] selects both stdout and stderr when no options are
+/// passed; the struct `Default` keeps both streams off because the same type is
+/// the service/task log option type, whose contract is unchanged. Pass
+/// [`ContainerLogsOptions::all_streams`] for the container default explicitly.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ContainerLogsOptions {
@@ -499,6 +502,23 @@ impl Default for ContainerLogsOptions {
             until: 0,
             timestamps: false,
             tail: "all".to_owned(),
+        }
+    }
+}
+
+impl ContainerLogsOptions {
+    /// Selects both stdout and stderr with the remaining defaults.
+    ///
+    /// This is the selection [`DockerClient::logs`] uses when the caller passes
+    /// no options. It is a constructor rather than `Default` because the swarm
+    /// service/task log options are the same type and their contract defaults
+    /// both streams to `false`.
+    #[must_use]
+    pub fn all_streams() -> Self {
+        Self {
+            stdout: true,
+            stderr: true,
+            ..Self::default()
         }
     }
 }
@@ -636,6 +656,7 @@ pub struct ImageProgress {
 }
 
 /// One typed image-operation stream event.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ImageStreamEvent {
     /// Image or layer identifier, when supplied by Docker.
@@ -893,18 +914,59 @@ pub(crate) fn map_image_event(value: &serde_json::Value) -> ImageStreamEvent {
     }
 }
 
+/// The fixed text a credentialed image stream puts in place of an in-band error.
+const CREDENTIALED_TRANSFER_WITHHELD: &str =
+    "registry transfer error text withheld because the request carries a registry credential";
+
+/// Maps one image progress record, withholding a peer error when the request
+/// carried a registry credential.
+pub(crate) fn map_image_event_withheld(
+    value: &serde_json::Value,
+    confidential: bool,
+) -> ImageStreamEvent {
+    let mut event = map_image_event(value);
+    if confidential && event.error.is_some() {
+        event.error = Some(CREDENTIALED_TRANSFER_WITHHELD.to_owned());
+    }
+    event
+}
+
 impl DockerClient {
     /// Opens a typed container log stream using the owned inspect and logs
     /// endpoints. Inspect resolves the TTY mode before opening the logs body;
     /// that mode selects raw console bytes or stdcopy multiplexed decoding.
     /// The generated fallback is intentionally removed because its path can
     /// log response bodies containing streamed container output.
+    #[allow(clippy::too_many_lines)]
     pub fn logs(
         &self,
         container: &str,
         options: Option<ContainerLogsOptions>,
     ) -> DockerStream<ContainerLogFrame> {
-        let options = options.unwrap_or_default();
+        let options = options.unwrap_or_else(ContainerLogsOptions::all_streams);
+        // An explicitly empty selection is refused here rather than dispatched:
+        // the daemon rejects `stdout=false&stderr=false`, and a caller reading
+        // an empty stream would conclude the container logged nothing.
+        if !options.stdout && !options.stderr {
+            return DockerStream::new(futures_util::stream::once(async {
+                Err(Error::invalid_input(
+                    "container logs need stdout or stderr selected; both are disabled",
+                ))
+            }));
+        }
+        // `DockerStream::spawn` calls `tokio::spawn`, which panics outside a
+        // runtime. Report the missing runtime as a typed stream item instead.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return DockerStream::new(futures_util::stream::once(async {
+                Err(Error {
+                    kind: crate::ErrorKind::Runtime,
+                    source: Some(Box::new(std::io::Error::other(
+                        "container logs require an active Tokio runtime",
+                    ))),
+                    api: None,
+                })
+            }));
+        }
         let container = container.to_owned();
         let engine = self
             .container_stream_engine()
@@ -1005,30 +1067,53 @@ impl DockerClient {
     /// answer is one bounded document that yields exactly one item and then
     /// ends — which is what the generated client's stream did with it too.
     ///
-    /// `one_shot` is still accepted and is no longer put on the wire. The daemon
-    /// ignores it in favour of `stream`, so sending both made a recorded request
-    /// say two things where one decides the answer.
+    /// `one_shot` is sent as the Engine's deprecated `one-shot=true` alongside
+    /// `stream=false` when the caller asks for it. The combination
+    /// `one_shot && stream` is refused locally because the two disagree about
+    /// the shape of the answer.
     pub fn stats(
         &self,
         container: &str,
         options: Option<ContainerStatsOptions>,
     ) -> DockerStream<ContainerStatsResponse> {
         let options = options.unwrap_or_default();
+        // `one-shot` and `stream=true` disagree about the shape of the answer.
+        // Refuse the combination as a stream item instead of sending both.
+        if options.stream && options.one_shot {
+            return DockerStream::new(futures_util::stream::once(async {
+                Err(Error::invalid_input(
+                    "a stats request cannot be both streaming and one-shot",
+                ))
+            }));
+        }
         let engine = self.raw_engine();
         let container = container.to_owned();
         owned_response(async move {
             let engine = engine?;
             if options.stream {
-                let frames =
-                    raw::stats_stream(&engine, &container, raw::StatsOptions { stream: true })
-                        .await?;
+                let frames = raw::stats_stream(
+                    &engine,
+                    &container,
+                    raw::StatsOptions {
+                        stream: true,
+                        one_shot: false,
+                    },
+                )
+                .await?;
                 Ok(OwnedResponse::Records {
                     frames,
                     map: Box::new(|record| Ok(map_stats(&record))),
                 })
             } else {
-                let document =
-                    raw::stats(&engine, &container, raw::StatsOptions { stream: false }).await?;
+                let document = raw::stats(
+                    &engine,
+                    &container,
+                    raw::StatsOptions {
+                        stream: false,
+                        one_shot: options.one_shot,
+                    },
+                )
+                .await?;
                 Ok(OwnedResponse::Once(Some(map_stats(&document))))
             }
         })
@@ -1378,10 +1463,11 @@ impl DockerClient {
         Ok(owned_response(async move {
             let engine = engine?;
             let auth = raw::RegistryAuth::credentials(&registry, &credentials)?;
+            let confidential = auth.is_present();
             let frames = raw::push_stream(&engine, &image, &options, auth).await?;
             Ok(OwnedResponse::Records {
                 frames,
-                map: Box::new(|record| Ok(map_image_event(&record))),
+                map: Box::new(move |record| Ok(map_image_event_withheld(&record, confidential))),
             })
         }))
     }

@@ -67,8 +67,7 @@
 use crate::link_guard::is_link_or_reparse_point;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
-    fs::{self, File},
+    fmt, fs,
     io::{self, Cursor, Read, Write},
     path::Path,
     sync::Arc,
@@ -97,6 +96,10 @@ const DEFAULT_MAX_STREAM_BYTES: u64 = 256 * MEBIBYTE;
 const MAX_REFERENCE_BYTES: usize = 4096;
 const MAX_PLATFORM_BYTES: usize = 255;
 const MAX_TAG_BYTES: usize = 1024;
+
+/// The fixed failure text used when a credentialed transfer reports an in-band
+/// daemon error.
+const IMAGE_CREDENTIAL_WITHHELD: &str = "response text withheld for an image transfer because the request carries a registry credential";
 /// Resource limits applied to a build context or an upload stream.
 ///
 /// The defaults are intentionally finite so a caller cannot accidentally turn
@@ -185,6 +188,7 @@ impl ImageTransferLimits {
 }
 
 /// Errors raised before an Engine image-transfer request is opened.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ImageTransferError {
     /// A configured limit is unusable.
@@ -407,11 +411,23 @@ pub enum ImageBuildBackend {
 /// archive into chunks before returning the stream, on both transport routes.
 /// This temporarily requires an additional archive-sized allocation; a cloned
 /// context retains the original bytes while the request holds the copies.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ImageBuildContext {
     bytes: Arc<[u8]>,
     files: BTreeSet<String>,
     limits: ImageTransferLimits,
+}
+
+impl std::fmt::Debug for ImageBuildContext {
+    /// Reports the archive size and file count, never the archive bytes.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImageBuildContext")
+            .field("archive_bytes", &self.bytes.len())
+            .field("file_count", &self.files.len())
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ImageBuildContext {
@@ -524,7 +540,7 @@ impl ImageBuildContext {
                 limit: limits.max_archive_bytes,
             });
         }
-        let file = File::open(path)
+        let file = crate::link_guard::open_read_no_follow(path)
             .map_err(|error| ImageTransferError::Io(format!("{}: {error}", path.display())))?;
         Self::from_reader_with_limits(file, limits)
     }
@@ -627,8 +643,8 @@ impl ImageBuildContext {
                         .map_err(ImageTransferError::from)?;
                 }
                 DirectoryEntryKind::File { size } => {
-                    let file =
-                        File::open(root.join(&entry.path)).map_err(ImageTransferError::from)?;
+                    let file = crate::link_guard::open_read_no_follow(&root.join(&entry.path))
+                        .map_err(ImageTransferError::from)?;
                     let mut header = Header::new_gnu();
                     header.set_entry_type(EntryType::Regular);
                     header.set_mode(entry.mode);
@@ -1083,6 +1099,14 @@ fn validate_relative_path(path: &str, option: &str) -> Result<String, String> {
     {
         return Err(format!("{option} path contains a control character"));
     }
+    // A Windows drive-relative path (`C:foo`) is not a relative path on the
+    // platform that interprets it, even though it has no leading separator.
+    if path.split('/').any(|component| {
+        let bytes = component.as_bytes();
+        bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
+    }) {
+        return Err(format!("{option} path must not contain a drive prefix"));
+    }
     let mut components = Vec::new();
     for component in path.split('/') {
         if component.is_empty() || component == "." || component == ".." {
@@ -1324,7 +1348,7 @@ fn validate_source(source: &str) -> Result<(), ImageTransferError> {
 
 /// Options for the Engine `/build` endpoint.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ImageBuildOptions {
     /// Dockerfile path relative to the validated TAR context.
     pub dockerfile: String,
@@ -1383,6 +1407,30 @@ pub struct ImageBuildOptions {
     pub backend: ImageBuildBackend,
     /// Explicitly requested unsupported BuildKit options.
     pub buildkit_options: Vec<ImageBuildKitOption>,
+}
+
+impl std::fmt::Debug for ImageBuildOptions {
+    /// Prints the request shape and counts, never build arguments, labels, or
+    /// registry credentials. Build arguments routinely carry tokens, and labels
+    /// are caller data.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImageBuildOptions")
+            .field("dockerfile", &self.dockerfile)
+            .field("tags", &self.tags.len())
+            .field("target", &self.target)
+            .field("platform", &self.platform)
+            .field("quiet", &self.quiet)
+            .field("no_cache", &self.no_cache)
+            .field("pull", &self.pull)
+            .field("build_arg_count", &self.build_args.len())
+            .field("label_count", &self.labels.len())
+            .field("cache_from", &self.cache_from.len())
+            .field("credential_count", &self.registry_credentials.len())
+            .field("backend", &self.backend)
+            .field("buildkit_options", &self.buildkit_options.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ImageBuildOptions {
@@ -1960,6 +2008,7 @@ pub struct ImageSaveResult {
 }
 
 /// Errors returned while consuming a build/load/save response stream.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum ImageOperationError {
     /// Invalid request options or context.
@@ -2231,6 +2280,27 @@ fn parse_create_event_record(bytes: &[u8]) -> Result<ImageStreamEvent, Error> {
     })
 }
 
+/// Reads one `POST /images/create` progress record, withholding an in-band
+/// failure when the request carried a registry credential.
+fn parse_create_event_record_withheld(bytes: &[u8]) -> Result<ImageStreamEvent, Error> {
+    parse_create_event_record(bytes)
+        .map_err(|_| Error::withheld(crate::ErrorKind::Docker, IMAGE_CREDENTIAL_WITHHELD))
+}
+
+/// Reads one `POST /images/load` progress record, withholding an in-band failure
+/// when the request carried a registry credential.
+fn parse_load_event_record_withheld(bytes: &[u8]) -> Result<ImageLoadEvent, Error> {
+    parse_load_event_record(bytes)
+        .map_err(|_| Error::withheld(crate::ErrorKind::Docker, IMAGE_CREDENTIAL_WITHHELD))
+}
+
+/// Reads one `/build` progress record, withholding an in-band failure when the
+/// request carried a registry credential.
+fn parse_build_event_record_withheld(bytes: &[u8]) -> Result<ImageBuildEvent, Error> {
+    parse_build_event_record(bytes)
+        .map_err(|_| Error::withheld(crate::ErrorKind::Docker, IMAGE_CREDENTIAL_WITHHELD))
+}
+
 /// Selects the one registry credential a load or import request may carry.
 ///
 /// `POST /images/load` and `POST /images/create?fromSrc=` both read a single
@@ -2354,10 +2424,17 @@ impl DockerClient {
                 credentials.validate_for(&registry)?;
             }
             let body = context.request_body().map(Ok::<Bytes, io::Error>);
+            let decoder: fn(&[u8]) -> Result<ImageBuildEvent, Error> =
+                if options.registry_credentials.is_empty() {
+                    parse_build_event_record
+                } else {
+                    parse_build_event_record_withheld
+                };
             Ok(owned_response(async move {
                 Ok(OwnedResponse::RawRecords {
                     frames: raw::build(&engine?, body, &options).await?,
-                    map: Box::new(parse_build_event_record),
+                    map: Box::new(decoder),
+                    withhold: !options.registry_credentials.is_empty(),
                 })
             }))
         }
@@ -2435,10 +2512,40 @@ impl DockerClient {
             .build_image(context, options)
             .map_err(ImageOperationError::Transfer)?;
         let mut result = ImageBuildResult::default();
+        let mut bytes = 0_usize;
         while let Some(item) = stream.next().await {
             let event = item.map_err(ImageOperationError::Docker)?;
             if let Some(error) = &event.error {
                 return Err(ImageOperationError::Daemon(error.clone()));
+            }
+            bytes = bytes.saturating_add(
+                event
+                    .status
+                    .as_deref()
+                    .map_or(0, str::len)
+                    .saturating_add(event.stream.as_deref().map_or(0, str::len)),
+            );
+            if result.events.len() >= crate::raw::MAX_PROGRESS_RECORDS {
+                return Err(ImageOperationError::Transfer(
+                    ImageTransferError::InvalidOption {
+                        name: "build",
+                        detail: format!(
+                            "the build progress report exceeds the {}-record limit",
+                            crate::raw::MAX_PROGRESS_RECORDS
+                        ),
+                    },
+                ));
+            }
+            if bytes > crate::raw::MAX_DOCUMENT_BYTES {
+                return Err(ImageOperationError::Transfer(
+                    ImageTransferError::InvalidOption {
+                        name: "build",
+                        detail: format!(
+                            "the build progress report exceeds the {} byte limit",
+                            crate::raw::MAX_DOCUMENT_BYTES
+                        ),
+                    },
+                ));
             }
             if let Some(image_id) = event.aux.as_ref().and_then(|aux| aux.image_id.clone()) {
                 result.image_id = Some(image_id);
@@ -2511,6 +2618,7 @@ impl DockerClient {
                     frames: raw::import(&engine?, body, &options, raw::RegistryAuth::none())
                         .await?,
                     map: Box::new(parse_create_event_record),
+                    withhold: false,
                 })
             }))
         }
@@ -2598,9 +2706,16 @@ impl DockerClient {
                     }
                     None => raw::RegistryAuth::none(),
                 };
+                let decoder: fn(&[u8]) -> Result<ImageStreamEvent, Error> = if credentials.is_some()
+                {
+                    parse_create_event_record_withheld
+                } else {
+                    parse_create_event_record
+                };
                 Ok(OwnedResponse::RawRecords {
                     frames: raw::import_from_url(&engine?, &options, auth).await?,
-                    map: Box::new(parse_create_event_record),
+                    map: Box::new(decoder),
+                    withhold: credentials.is_some(),
                 })
             }))
         }
@@ -2708,9 +2823,16 @@ impl DockerClient {
                         }
                         None => raw::RegistryAuth::none(),
                     };
+                    let decoder: fn(&[u8]) -> Result<ImageLoadEvent, Error> =
+                        if credentials.is_some() {
+                            parse_load_event_record_withheld
+                        } else {
+                            parse_load_event_record
+                        };
                     Ok(OwnedResponse::RawRecords {
                         frames: raw::load(&engine, body, &options, auth).await?,
-                        map: Box::new(parse_load_event_record),
+                        map: Box::new(decoder),
+                        withhold: credentials.is_some(),
                     })
                 }))
             }
@@ -2813,9 +2935,23 @@ impl DockerClient {
         let mut result = ImageSaveResult::default();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(ImageOperationError::Docker)?;
-            writer
-                .write_all(&chunk)
-                .map_err(|error| ImageOperationError::Io(error.to_string()))?;
+            // A caller-supplied `Write` is blocking, and writing an archive on an
+            // async worker stalls every other task on that thread. Offload it to
+            // the blocking pool on a multi-thread runtime; on a current-thread
+            // runtime there is no pool to offload to, and `block_in_place` would
+            // panic, so the write stays inline there.
+            let mut write = || {
+                writer
+                    .write_all(&chunk)
+                    .map_err(|error| ImageOperationError::Io(error.to_string()))
+            };
+            if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            }) {
+                tokio::task::block_in_place(write)?;
+            } else {
+                write()?;
+            }
             result.chunks += 1;
             result.bytes = result
                 .bytes
@@ -2830,8 +2966,37 @@ impl DockerClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{IMAGE_PLATFORM_API_VERSION, image_platform_json, image_platform_supported};
+    use super::{
+        IMAGE_PLATFORM_API_VERSION, ImageBuildContext, ImageBuildOptions, image_platform_json,
+        image_platform_supported,
+    };
     use crate::ApiVersion;
+
+    #[test]
+    fn a_build_context_cannot_render_its_archive_or_arguments() {
+        const CANARY: &str = "canary-build-context-7c31a2d9-do-not-log-me";
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(CANARY.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "secret.txt", CANARY.as_bytes())
+            .expect("tar entry");
+        let archive = builder.into_inner().expect("tar bytes");
+        let context = ImageBuildContext::from_tar(&archive).expect("a valid context");
+        let rendered = format!("{context:?}");
+        assert!(!rendered.contains(CANARY), "{rendered}");
+        assert!(rendered.contains("file_count"), "{rendered}");
+
+        let options = ImageBuildOptions {
+            build_args: std::collections::BTreeMap::from([("TOKEN".to_owned(), CANARY.to_owned())]),
+            ..ImageBuildOptions::default()
+        };
+        let rendered = format!("{options:?}");
+        assert!(!rendered.contains(CANARY), "{rendered}");
+        assert!(rendered.contains("build_arg_count"), "{rendered}");
+    }
 
     /// The load/save platform boundary is exactly API 1.48, and the encoder
     /// emits the JSON object the Engine decodes.

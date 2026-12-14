@@ -67,15 +67,23 @@ use crate::raw::{HttpProxyRoute, RawTarget};
 /// # }
 /// ```
 #[cfg(feature = "tls")]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TlsServerTrust {
-    /// Verify certificate trust, validity times, and the server hostname.
+    /// Verify certificate trust, validity times, and the server hostname
+    /// against the supplied `ca.pem` bundle **only**.
     ///
-    /// Trust is the union of the platform root store and the CA bundle in the
-    /// `TlsMaterial`; the supplied bundle is required but is not an exclusive
-    /// pin.
+    /// When a `TlsMaterial` is supplied its CA bundle is an exclusive pin: the
+    /// platform root store is not consulted, so a public or enterprise CA that
+    /// happens to name the daemon's host cannot impersonate it.
     #[default]
     Verify,
+    /// Verify against the supplied `ca.pem` bundle **and** the platform roots.
+    ///
+    /// This is the explicit hybrid opt-in. It accepts a certificate from either
+    /// set, which is what a caller wants when a daemon may be reached through a
+    /// public certificate as well as a private one.
+    VerifyWithSystemRoots,
     /// Accept expired or untrusted certificates, but require parseable certificates
     /// and valid TLS handshake signatures. Also bypasses hostname checks: an
     /// untrusted certificate has no name to trust. This permits impersonation;
@@ -171,6 +179,7 @@ impl fmt::Display for TlsMaterialSource {
 /// public enum shapes are preserved; callers that need the detail downcast the
 /// source to this type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct TlsConfigError {
     /// The material or configuration role that failed.
     pub role: TlsMaterialRole,
@@ -187,6 +196,7 @@ impl fmt::Display for TlsConfigError {
 impl std::error::Error for TlsConfigError {}
 
 /// Errors returned while validating or applying explicit proxy policy.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProxyError {
     /// The proxy URL was not a valid absolute URL.
@@ -355,16 +365,16 @@ impl ProxyCredentials {
 
     fn authorization(&self) -> Result<HeaderValue, ProxyError> {
         let raw = Zeroizing::new(format!("{}:{}", self.username, self.password.0));
-        let encoded = STANDARD.encode(raw.as_bytes());
-        let value = format!("Basic {encoded}");
+        let encoded = Zeroizing::new(STANDARD.encode(raw.as_bytes()));
+        let value = Zeroizing::new(format!("Basic {}", encoded.as_str()));
         if value.len() > MAX_PROXY_AUTHORIZATION_BYTES {
             return Err(ProxyError::AuthorizationHeaderTooLong {
                 max: MAX_PROXY_AUTHORIZATION_BYTES,
             });
         }
 
-        let mut header =
-            HeaderValue::from_str(&value).map_err(|_| ProxyError::AuthorizationHeaderInvalid)?;
+        let mut header = HeaderValue::from_str(value.as_str())
+            .map_err(|_| ProxyError::AuthorizationHeaderInvalid)?;
         header.set_sensitive(true);
         Ok(header)
     }
@@ -501,6 +511,7 @@ impl fmt::Debug for ForwardProxy {
 /// for `Endpoint::Http` and `Endpoint::Https`; callers receive a validation
 /// error for Unix sockets, named pipes, and SSH rather than silently routing
 /// those transports through an HTTP proxy.
+#[non_exhaustive]
 #[derive(Clone, Default, Eq, PartialEq)]
 pub enum ProxyPolicy {
     /// Connect directly to the selected Docker endpoint.
@@ -718,29 +729,21 @@ fn tls_config(
 ) -> Result<Arc<rustls::ClientConfig>, TlsConfigError> {
     let mut roots = rustls::RootCertStore::empty();
 
-    // Platform roots are added, and a store that only partly loads is tolerated
-    // rather than fatal.
+    // Platform roots are added **only** for the explicit hybrid policy.
     //
-    // `TlsMaterial` makes `ca_path` mandatory, so a caller always supplies the
-    // authority the endpoint is expected to use. The platform store is
-    // additional reach, not an exclusive pin: a certificate from either set is
-    // trusted. Treating a partial platform-store read as fatal meant a host
-    // whose keychain returns one unreadable store could not talk to a server
-    // whose CA it had already supplied, on three platforms, with an error naming
-    // neither the cause nor the step.
-    //
-    // Tolerating a partial load cannot weaken anything: it adds *fewer* platform
-    // roots, so the trusted set shrinks. The supplied CA is still required to be
-    // present and usable, which is the condition that actually matters and is
-    // checked immediately below.
-    // `load_native_certs` returns a result struct rather than a `Result`, so
-    // partial failure arrives as a non-empty `errors` list beside the roots that
-    // did load. Read both and ignore the former, for the reason above.
-    let native = rustls_native_certs::load_native_certs();
-    for certificate in native.certs {
-        // A single unusable platform root is the same case again, and skipping it
-        // keeps the remaining ones.
-        let _ = roots.add(certificate);
+    // `TlsServerTrust::Verify` treats the supplied `ca.pem` as an exclusive pin
+    // rather than one authority among many: merging every OS root into the same
+    // store would let any public or enterprise CA that names the daemon's host
+    // impersonate a private daemon CA. A caller that genuinely wants both trust
+    // anchors selects `TlsServerTrust::VerifyWithSystemRoots`, and that path
+    // tolerates a partial platform-store read because it is adding *more*
+    // reach, not the only reach.
+    if trust == TlsServerTrust::VerifyWithSystemRoots {
+        let native = rustls_native_certs::load_native_certs();
+        for certificate in native.certs {
+            // A single unusable platform root is skipped, keeping the rest.
+            let _ = roots.add(certificate);
+        }
     }
 
     let ca_file = File::open(&material.ca_path).map_err(|error| {
@@ -817,7 +820,9 @@ fn tls_config(
             )
         })?;
     let builder = match trust {
-        TlsServerTrust::Verify => builder.with_root_certificates(roots),
+        TlsServerTrust::Verify | TlsServerTrust::VerifyWithSystemRoots => {
+            builder.with_root_certificates(roots)
+        }
         TlsServerTrust::AllowExpiredOrUntrusted => builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(ExplicitServerTrust)),
@@ -865,7 +870,9 @@ fn pem_read_source(error: rustls_pki_types::pem::Error) -> TlsMaterialSource {
 /// identity only when a handshake needs it.
 ///
 /// `trust` is passed through unchanged. [`TlsServerTrust::Verify`] verifies
-/// server trust, validity times, and hostname; only an explicit
+/// server trust, validity times, and hostname against the supplied `ca.pem`
+/// exclusively; [`TlsServerTrust::VerifyWithSystemRoots`] is the explicit hybrid
+/// that also trusts the platform root store. Only an explicit
 /// [`TlsServerTrust::AllowExpiredOrUntrusted`] bypasses those checks, and even
 /// then certificate parsing and handshake signatures are still verified.
 ///
@@ -1153,7 +1160,9 @@ async fn connect_through_proxy_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    let mut request = Zeroizing::new(format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n"
+    ));
     if let Some(authorization) = authorization {
         let authorization = std::str::from_utf8(authorization.as_bytes())
             .map_err(|_| Error::transport("HTTP proxy authorization header is not valid text"))?;
@@ -1731,6 +1740,58 @@ pub(crate) mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn a_pinned_ca_rejects_a_certificate_from_an_unrelated_ca()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::TlsServerTrust;
+
+        let client_directory = tempfile::tempdir()?;
+        let server_directory = tempfile::tempdir()?;
+        // Two independent CAs, both issuing a `localhost` server certificate.
+        // The client is handed the first CA only; the server presents the
+        // second. Under the exclusive pin the handshake must fail.
+        let (client_material, _) = tls_fixture_material(client_directory.path())?;
+        let (_server_material, server_config) = tls_fixture_material(server_directory.path())?;
+        let (address, _request, server) = start_tls_target(server_config).await?;
+        let client = DockerClient::connect_https_with_trust(
+            &format!("https://localhost:{}", address.port()),
+            &client_material,
+            ProxyPolicy::Direct,
+            TlsServerTrust::Verify,
+        )?;
+        let result = tokio::time::timeout(Duration::from_secs(5), client.ping()).await?;
+        assert!(
+            result.is_err(),
+            "a certificate from an unrelated CA must not be trusted when ca.pem is pinned"
+        );
+        server.abort();
+        let _ = server.await;
+        Ok(())
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn the_hybrid_trust_policy_still_accepts_the_supplied_ca()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::TlsServerTrust;
+
+        let directory = tempfile::tempdir()?;
+        let (material, server_config) = tls_fixture_material(directory.path())?;
+        let (address, request, server) = start_tls_target(server_config).await?;
+        let client = DockerClient::connect_https_with_trust(
+            &format!("https://localhost:{}", address.port()),
+            &material,
+            ProxyPolicy::Direct,
+            TlsServerTrust::VerifyWithSystemRoots,
+        )?;
+        let result = tokio::time::timeout(Duration::from_secs(5), client.ping()).await?;
+        result?;
+        assert!(request.await?.starts_with("GET /v1.55/_ping HTTP/1.1\r\n"));
+        server.await??;
         Ok(())
     }
 

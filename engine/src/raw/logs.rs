@@ -224,6 +224,7 @@ impl ContainerLogOptions {
 }
 
 /// Which stream one frame of container output came from.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LogStream {
     /// Standard input. The Engine multiplexes it on the same wire format but

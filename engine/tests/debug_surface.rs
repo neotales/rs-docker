@@ -358,6 +358,42 @@ fn a_secret_cannot_render_an_unexpected_data_member() {
 /// A registry credential that must never appear in any `Debug` output.
 const SECRET: &str = "canary-registry-secret-8c4e1d05-do-not-log-me";
 
+/// The option types that carry a caller's environment, command, or build
+/// arguments must print counts rather than the values.
+#[test]
+fn engine_options_cannot_render_environment_commands_or_build_arguments() {
+    const ENV: &str = "canary-container-env-0d4b7e21-do-not-log-me";
+    const ARG: &str = "canary-build-argument-6a91c4f0-do-not-log-me";
+
+    let create = neotales_docker::ContainerCreateOptions {
+        image: "alpine".to_owned(),
+        environment: vec![format!("API_TOKEN={ENV}")],
+        command: vec!["sh".to_owned(), format!("--token={ENV}")],
+        labels: std::collections::BTreeMap::from([("token".to_owned(), ENV.to_owned())]),
+        ..neotales_docker::ContainerCreateOptions::default()
+    };
+    let rendered = format!("{create:?}");
+    assert_no_secret(&rendered, ENV);
+    assert!(!rendered.contains(ENV), "{rendered}");
+
+    let exec = neotales_docker::ExecOptions {
+        environment: vec![format!("API_TOKEN={ENV}")],
+        command: vec!["sh".to_owned(), format!("--token={ENV}")],
+        ..neotales_docker::ExecOptions::default()
+    };
+    let rendered = format!("{exec:?}");
+    assert_no_secret(&rendered, ENV);
+    assert!(!rendered.contains(ENV), "{rendered}");
+
+    let build = neotales_docker::ImageBuildOptions {
+        build_args: std::collections::BTreeMap::from([("TOKEN".to_owned(), ARG.to_owned())]),
+        labels: std::collections::BTreeMap::from([("secret".to_owned(), ARG.to_owned())]),
+        ..neotales_docker::ImageBuildOptions::default()
+    };
+    let rendered = format!("{build:?}");
+    assert_no_secret(&rendered, ARG);
+    assert!(!rendered.contains(ARG), "{rendered}");
+}
 /// The worker join token a `SwarmInfo` must never render.
 ///
 /// Module-level rather than local to each test, because two tests need it and a

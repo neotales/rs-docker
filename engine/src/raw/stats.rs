@@ -56,6 +56,12 @@ pub struct StatsOptions {
     /// [`StatsOptions::one_shot`] and [`StatsOptions::following`] are the way to
     /// choose: a `Default` is `false`, which is the shape that ends.
     pub stream: bool,
+    /// Whether to send the deprecated `one-shot=true` parameter.
+    ///
+    /// The Engine accepts it alongside `stream=false`; sending it with
+    /// `stream=true` is refused here rather than put on the wire, where the two
+    /// would disagree about the shape of the answer.
+    pub one_shot: bool,
 }
 
 impl StatsOptions {
@@ -63,14 +69,30 @@ impl StatsOptions {
     /// then closes the body.
     #[must_use]
     pub const fn one_shot() -> Self {
-        Self { stream: false }
+        Self {
+            stream: false,
+            one_shot: true,
+        }
     }
 
     /// Asks for a sample per interval, which the daemon sends as an endless
     /// sequence of newline-delimited JSON objects.
     #[must_use]
     pub const fn following() -> Self {
-        Self { stream: true }
+        Self {
+            stream: true,
+            one_shot: false,
+        }
+    }
+
+    /// Refuses a combination the Engine cannot honour.
+    fn validate(self) -> Result<(), Error> {
+        if self.stream && self.one_shot {
+            return Err(Error::invalid_input(
+                "a stats request cannot be both streaming and one-shot; one-shot requires stream=false",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -99,6 +121,7 @@ pub async fn stats(
             "a streaming stats answer does not end; use stats_stream for it",
         ));
     }
+    options.validate()?;
     let response = engine.send(stats_request(container, options)?).await?;
     let document = engine_result(response).await?;
     super::transport::decode(&document)
@@ -135,6 +158,7 @@ pub async fn stats_stream(
             "a single stats sample is one document; use stats for it",
         ));
     }
+    options.validate()?;
     let response = engine.send(stats_request(container, options)?).await?;
     // The status is checked before the body is handed out, or a 404 whose body
     // happened to parse as a JSON record would surface as a stats stream.
@@ -148,13 +172,15 @@ pub async fn stats_stream(
 
 /// Builds the `GET /containers/{id}/stats` request.
 ///
-/// Only `stream` is spelled. The Engine also accepts the deprecated `one-shot`
-/// flag, which the current facade sends alongside it; the daemon ignores it in
-/// favour of `stream`, so sending it would make a recorded request say two
-/// things where one decides the shape of the answer.
+/// Only `stream` is always spelled. The Engine also accepts the deprecated
+/// `one-shot` flag; it is sent only when the caller set it alongside
+/// `stream=false`, where it is meaningful.
 fn stats_request(container: &str, options: StatsOptions) -> Result<RawRequest, Error> {
     let mut query = Query::default();
     query.flag("stream", options.stream);
+    if options.one_shot {
+        query.flag("one-shot", true);
+    }
     Ok(with_query(
         RawRequest::new(Method::GET, &container_path(container, "/stats")?),
         query.finish(),
@@ -190,30 +216,49 @@ mod tests {
     }
 
     #[test]
-    fn the_stream_flag_is_always_spelled_and_one_shot_is_never_sent() {
+    fn the_stream_flag_is_always_spelled_and_one_shot_is_sent_only_when_set() {
         let one = stats_request("web", StatsOptions::one_shot()).expect("request");
         assert_eq!(
             request_line(&one),
-            crate::raw::at_api_version("GET /v1.API/containers/web/stats?stream=false HTTP/1.1")
+            crate::raw::at_api_version(
+                "GET /v1.API/containers/web/stats?stream=false&one-shot=true HTTP/1.1"
+            )
         );
         let following = stats_request("web", StatsOptions::following()).expect("request");
         assert_eq!(
             request_line(&following),
             crate::raw::at_api_version("GET /v1.API/containers/web/stats?stream=true HTTP/1.1")
         );
-        // `one-shot` is accepted and ignored by the daemon; sending it would
-        // make a recorded request say two things where one decides the answer.
         assert!(!following.query.expect("a query").contains("one-shot"));
     }
 
     #[test]
     fn a_default_is_the_shape_that_ends() {
         // `Default` for a bool is false, and false is the one-shot shape, so the
-        // default is the request that cannot hang.
+        // default is the request that cannot hang. It does not send the
+        // deprecated flag unless the caller asked for it.
         let options = StatsOptions::default();
         assert!(!options.stream);
-        assert_eq!(options, StatsOptions::one_shot());
+        assert!(!options.one_shot);
+        assert_ne!(options, StatsOptions::one_shot());
         assert_ne!(options, StatsOptions::following());
+    }
+
+    #[tokio::test]
+    async fn a_streaming_one_shot_combination_is_refused() {
+        let engine = engine();
+        let invalid = StatsOptions {
+            stream: true,
+            one_shot: true,
+        };
+        let Err(error) = super::stats(&engine, "web", invalid).await else {
+            panic!("a stream cannot also be one-shot");
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let Err(error) = super::stats_stream(&engine, "web", invalid).await else {
+            panic!("a stream cannot also be one-shot");
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
@@ -233,7 +278,7 @@ mod tests {
 
     #[test]
     fn a_reference_cannot_reshape_the_stats_path() {
-        let request = stats_request("a/b", StatsOptions::one_shot()).expect("request");
+        let request = stats_request("a/b", StatsOptions::default()).expect("request");
         assert_eq!(
             request_line(&request),
             crate::raw::at_api_version("GET /v1.API/containers/a%2Fb/stats?stream=false HTTP/1.1")

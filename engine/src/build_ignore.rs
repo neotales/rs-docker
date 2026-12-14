@@ -154,11 +154,9 @@ impl BuildIgnore {
     ) -> Result<Self, ImageTransferError> {
         let specific = format!("{dockerfile}.dockerignore");
         let mut parent = root.to_path_buf();
-        for component in dockerfile
-            .split('/')
-            .take(dockerfile.split('/').count() - 1)
-        {
-            parent.push(component);
+        let parts: Vec<&str> = dockerfile.split(['/', '\\']).collect();
+        for component in parts.iter().take(parts.len().saturating_sub(1)) {
+            parent.push(*component);
             match fs::symlink_metadata(&parent) {
                 Ok(metadata) if super::is_link_or_reparse_point(&metadata) => {
                     return Err(invalid("Dockerfile parent is a symbolic link"));
@@ -191,7 +189,7 @@ impl BuildIgnore {
         }
         let max = MAX_IGNORE_BYTES.min(limits.max_entry_bytes);
         let mut bytes = Vec::new();
-        fs::File::open(path)?
+        crate::link_guard::open_read_no_follow(&path)?
             .take(max + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > max {

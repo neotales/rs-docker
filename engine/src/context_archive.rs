@@ -89,6 +89,7 @@ pub struct ContextArchiveSummary {
 }
 
 /// Errors returned while importing or exporting Docker context archives.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ContextArchiveError {
     /// A configured resource limit is not usable.
@@ -1504,29 +1505,43 @@ fn collect_export_source(
     let mut files = Vec::new();
     let mut available_tls = BTreeSet::new();
     let mut total_bytes = metadata_size;
+    // `meta.json` is one entry. The budget is spent as entries are discovered,
+    // and each directory enumeration is bounded by what is left, so a huge
+    // directory is refused during the walk instead of after it is collected.
+    let mut entry_count = increment_entry_count(0, limits.max_entries)?;
+    validate_archive_path_length("meta.json", limits)?;
     if fs::symlink_metadata(&tls_root_path).is_ok() {
         let tls_root = checked_existing_directory(&tls_root_path, "context TLS directory")?;
+        entry_count = increment_entry_count(entry_count, limits.max_entries)?;
+        validate_archive_path_length("tls", limits)?;
         directories.push(ExportEntry {
             archive_name: "tls".to_owned(),
             payload: ExportPayload::Directory,
             mode: PRIVATE_DIRECTORY_MODE,
         });
-        let mut endpoints = read_directory_sorted(&tls_root)?;
+        let remaining = limits.max_entries.saturating_sub(entry_count);
+        let mut endpoints = read_directory_sorted(&tls_root, remaining)?;
         for endpoint_path in endpoints.drain(..) {
             let endpoint = utf8_file_name(&endpoint_path, "TLS endpoint")?;
             validate_archive_segment(&endpoint, &endpoint, limits)?;
+            entry_count = increment_entry_count(entry_count, limits.max_entries)?;
+            let endpoint_name = format!("tls/{endpoint}");
+            validate_archive_path_length(&endpoint_name, limits)?;
             let endpoint_directory =
                 checked_existing_directory(&endpoint_path, "TLS endpoint directory")?;
             directories.push(ExportEntry {
-                archive_name: format!("tls/{endpoint}"),
+                archive_name: endpoint_name,
                 payload: ExportPayload::Directory,
                 mode: PRIVATE_DIRECTORY_MODE,
             });
-            let mut endpoint_files = read_directory_sorted(&endpoint_directory)?;
+            let remaining = limits.max_entries.saturating_sub(entry_count);
+            let mut endpoint_files = read_directory_sorted(&endpoint_directory, remaining)?;
             for file_path in endpoint_files.drain(..) {
                 let file_name = utf8_file_name(&file_path, "TLS file")?;
                 validate_archive_segment(&file_name, &file_name, limits)?;
                 let archive_name = format!("tls/{endpoint}/{file_name}");
+                validate_archive_path_length(&archive_name, limits)?;
+                entry_count = increment_entry_count(entry_count, limits.max_entries)?;
                 let (_file, size) = checked_source_file(&file_path, &archive_name)?;
                 total_bytes = add_entry_size(total_bytes, size, &archive_name, limits)?;
                 if endpoint == "docker" {
@@ -1550,20 +1565,13 @@ fn collect_export_source(
     validate_required_tls_set(&available_tls, &required_tls)?;
 
     let mut entries = Vec::with_capacity(directories.len() + files.len() + 1);
-    let mut entry_count = increment_entry_count(0, limits.max_entries)?;
     entries.push(ExportEntry {
         archive_name: "meta.json".to_owned(),
         payload: ExportPayload::Bytes(metadata_bytes),
         mode: PUBLIC_FILE_MODE,
     });
-    for directory in directories {
-        entry_count = increment_entry_count(entry_count, limits.max_entries)?;
-        entries.push(directory);
-    }
-    for file in files {
-        entry_count = increment_entry_count(entry_count, limits.max_entries)?;
-        entries.push(file);
-    }
+    entries.extend(directories);
+    entries.extend(files);
     Ok(ExportSource {
         entries,
         summary: ContextArchiveSummary {
@@ -1582,16 +1590,43 @@ fn utf8_file_name(path: &Path, kind: &str) -> Result<String, ContextArchiveError
         })
 }
 
-fn read_directory_sorted(directory: &Path) -> Result<Vec<PathBuf>, ContextArchiveError> {
+fn read_directory_sorted(
+    directory: &Path,
+    limit: usize,
+) -> Result<Vec<PathBuf>, ContextArchiveError> {
     let mut entries = Vec::new();
     for entry in
         fs::read_dir(directory).map_err(|error| ContextArchiveError::Io(error.to_string()))?
     {
         let entry = entry.map_err(|error| ContextArchiveError::Io(error.to_string()))?;
+        // Enforce the entry budget while enumerating rather than after the
+        // whole directory has been collected and sorted: a directory with
+        // millions of entries must not become a vector before it is refused.
+        if entries.len() >= limit {
+            return Err(ContextArchiveError::TooManyEntries {
+                actual: entries.len().saturating_add(1),
+                limit,
+            });
+        }
         entries.push(entry.path());
     }
     entries.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
     Ok(entries)
+}
+
+/// Refuses an assembled archive path that exceeds the configured byte length.
+///
+/// Import applies this to the whole path from the archive; export applies it to
+/// the name it assembles, so a context that exports successfully can be imported
+/// under the same limits.
+fn validate_archive_path_length(
+    name: &str,
+    limits: ContextArchiveLimits,
+) -> Result<(), ContextArchiveError> {
+    if name.is_empty() || name.len() > limits.max_path_bytes {
+        return Err(ContextArchiveError::UnsafeArchivePath(name.to_owned()));
+    }
+    Ok(())
 }
 
 fn checked_source_file(

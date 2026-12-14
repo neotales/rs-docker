@@ -279,7 +279,7 @@ pub struct ContainerEndpointSettings {
 }
 
 /// Repository-owned `POST /containers/create` body and query values.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ContainerCreateOptions {
     /// Image reference.
@@ -332,6 +332,34 @@ pub struct ContainerCreateOptions {
     pub name: Option<String>,
     /// Optional target platform query value.
     pub platform: Option<String>,
+}
+
+impl std::fmt::Debug for ContainerCreateOptions {
+    /// Prints identity and counts, never environment values, labels, or command
+    /// arguments. A container's environment is where its credentials live, and
+    /// options are printed on the way *into* a failing create as well as out of
+    /// one.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ContainerCreateOptions")
+            .field("image", &self.image)
+            .field("command_items", &self.command.len())
+            .field("entrypoint_items", &self.entrypoint.as_ref().map(Vec::len))
+            .field("environment_items", &self.environment.len())
+            .field("label_items", &self.labels.len())
+            .field("exposed_ports", &self.exposed_ports.len())
+            .field("tty", &self.tty)
+            .field("open_stdin", &self.open_stdin)
+            .field("attach_stdin", &self.attach_stdin)
+            .field("attach_stdout", &self.attach_stdout)
+            .field("attach_stderr", &self.attach_stderr)
+            .field("has_healthcheck", &self.healthcheck.is_some())
+            .field("has_host_config", &self.host_config.is_some())
+            .field("has_networking_config", &self.networking_config.is_some())
+            .field("name", &self.name)
+            .field("platform", &self.platform)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Result of `POST /containers/create`.
@@ -611,7 +639,7 @@ pub struct Checkpoint {
 }
 
 /// Options for creating an exec instance.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ExecOptions {
     /// Attach standard input.
@@ -634,6 +662,24 @@ pub struct ExecOptions {
     pub user: Option<String>,
     /// Working directory.
     pub working_dir: Option<String>,
+}
+
+impl std::fmt::Debug for ExecOptions {
+    /// Prints flags and counts, never the command or its environment.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExecOptions")
+            .field("command_items", &self.command.len())
+            .field("environment_items", &self.environment.len())
+            .field("attach_stdin", &self.attach_stdin)
+            .field("attach_stdout", &self.attach_stdout)
+            .field("attach_stderr", &self.attach_stderr)
+            .field("tty", &self.tty)
+            .field("privileged", &self.privileged)
+            .field("user", &self.user)
+            .field("working_dir", &self.working_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 /// State returned by `GET /exec/{id}/json`.

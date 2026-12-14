@@ -106,7 +106,10 @@ use crate::{
 /// is the same bound every other document in this backend goes through. A stream
 /// that never ends therefore cannot be turned into an unbounded buffer by asking
 /// for the document form.
-const MAX_PROGRESS_RECORDS: usize = 8192;
+pub(crate) const MAX_PROGRESS_RECORDS: usize = 8192;
+
+/// Fixed failure text for a credentialed transfer's peer-controlled errors.
+const IMAGE_CREDENTIAL_WITHHELD: &str = "response text withheld for an image transfer because the request carries a registry credential";
 
 /// Lists local images.
 ///
@@ -503,13 +506,32 @@ pub async fn image_pull_document(
     options: &crate::ImagePullOptions,
     auth: RegistryAuth<'_>,
 ) -> Result<Vec<ImageStreamEvent>, Error> {
+    let confidential = auth.is_present();
     let stream = pull_stream(engine, image, options, auth).await?;
     let withheld = stream
         .withholds_error_message()
         .then(|| stream.withheld_error());
-    let records = collect_progress(stream).await?;
+    let records = match collect_progress(stream).await {
+        Ok(records) => records,
+        Err(error) if confidential => {
+            return Err(error.withhold_transport(
+                IMAGE_CREDENTIAL_WITHHELD,
+                "a transport deadline was observed; the credentialed image transfer outcome is unknown; reconcile before retrying",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     if let Some(message) = records.iter().find_map(progress_error) {
-        return Err(withheld.unwrap_or_else(|| Error::engine_api(hyper::StatusCode::OK, message)));
+        if let Some(error) = withheld {
+            return Err(error);
+        }
+        if confidential {
+            return Err(Error::engine_api_withheld(
+                hyper::StatusCode::OK,
+                "pull response text withheld because the request carries a registry credential",
+            ));
+        }
+        return Err(Error::engine_api(hyper::StatusCode::OK, message));
     }
     Ok(records
         .iter()
@@ -547,13 +569,32 @@ pub async fn image_push_document(
     options: &crate::ImagePushOptions,
     auth: RegistryAuth<'_>,
 ) -> Result<Vec<ImageStreamEvent>, Error> {
+    let confidential = auth.is_present();
     let stream = push_stream(engine, image, options, auth).await?;
     let withheld = stream
         .withholds_error_message()
         .then(|| stream.withheld_error());
-    let records = collect_progress(stream).await?;
+    let records = match collect_progress(stream).await {
+        Ok(records) => records,
+        Err(error) if confidential => {
+            return Err(error.withhold_transport(
+                IMAGE_CREDENTIAL_WITHHELD,
+                "a transport deadline was observed; the credentialed image transfer outcome is unknown; reconcile before retrying",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     if let Some(message) = records.iter().find_map(progress_error) {
-        return Err(withheld.unwrap_or_else(|| Error::engine_api(hyper::StatusCode::OK, message)));
+        if let Some(error) = withheld {
+            return Err(error);
+        }
+        if confidential {
+            return Err(Error::engine_api_withheld(
+                hyper::StatusCode::OK,
+                "push response text withheld because the request carries a registry credential",
+            ));
+        }
+        return Err(Error::engine_api(hyper::StatusCode::OK, message));
     }
     Ok(records
         .iter()

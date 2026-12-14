@@ -570,9 +570,12 @@ pub struct RawRequest {
 /// that a query value has no non-secret members worth keeping, and a header value
 /// does.
 const CREDENTIAL_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
     "x-registry-auth",
     "x-registry-config",
-    "proxy-authorization",
 ];
 
 impl std::fmt::Debug for RawRequest {
@@ -595,15 +598,18 @@ impl std::fmt::Debug for RedactedHeaders<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut map = formatter.debug_map();
         for name in self.0.keys() {
-            let is_credential = CREDENTIAL_HEADERS
-                .iter()
-                .any(|known| name.as_str().eq_ignore_ascii_case(known));
+            let value = self.0.get(name);
+            // Honor the value's own sensitivity flag as well as the known
+            // credential names, so a caller that marks a custom header sensitive
+            // is not overruled by this deny-list.
+            let is_credential = value.is_some_and(hyper::header::HeaderValue::is_sensitive)
+                || CREDENTIAL_HEADERS
+                    .iter()
+                    .any(|known| name.as_str().eq_ignore_ascii_case(known));
             let value = if is_credential {
                 "<redacted>".to_owned()
             } else {
-                self.0
-                    .get(name)
-                    .map_or_default(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+                value.map_or_default(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
             };
             map.entry(&name.as_str(), &value);
         }
@@ -646,6 +652,9 @@ impl RawRequest {
     /// a configured `ProxyPolicy::Http` route rejects the request instead of
     /// sending two proxy credentials. See [`RawRequest`]'s "Transport-owned
     /// headers" section.
+    ///
+    /// An invalid header value is silently dropped. Use [`Self::try_with_header`]
+    /// when the caller needs to observe that failure rather than lose a header.
     #[must_use]
     pub fn with_header(mut self, name: hyper::header::HeaderName, value: &str) -> Self {
         if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
@@ -653,14 +662,32 @@ impl RawRequest {
         }
         self
     }
+
+    /// Adds one header, reporting an invalid value instead of dropping it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-input error when `value` is not a legal HTTP header
+    /// value.
+    pub fn try_with_header(
+        mut self,
+        name: hyper::header::HeaderName,
+        value: &str,
+    ) -> Result<Self, Error> {
+        let value = hyper::header::HeaderValue::from_str(value)
+            .map_err(|_| Error::invalid_input("the supplied HTTP header value is not valid"))?;
+        self.headers.insert(name, value);
+        Ok(self)
+    }
 }
 
 /// A repository-owned Engine client for the raw backend.
 ///
-/// The type is private to the crate on purpose: it is the implementation under
-/// the public facade, not a second public client. The migration order in the
-/// decision record promotes it out of the crate only if the differential
-/// fixtures justify replacing the former generated client path outright.
+/// This is the supported raw transport: it owns the versioned URI, the
+/// connection, the request body, the response status, and the error mapping for
+/// callers that need an endpoint the facade does not wrap. It is not a second
+/// public client in the sense of a generated API surface — no generated model is
+/// involved — but it is exported and is covered by this crate's semver.
 #[derive(Clone, Debug)]
 pub struct RawEngine {
     target: RawTarget,
@@ -790,6 +817,28 @@ impl RawEngine {
                 "Engine request path must start with '/', got '{}'",
                 request.path
             )));
+        }
+        // A path is caller-supplied on the raw API. Whitespace, a control
+        // character, `?`, or `#` would either break the request line or move
+        // part of the path into the query/fragment, so each is refused here
+        // rather than left for hyper to reinterpret.
+        if request.path.chars().any(|character| {
+            character.is_ascii_control()
+                || character.is_ascii_whitespace()
+                || matches!(character, '?' | '#')
+        }) {
+            return Err(Error::invalid_input(
+                "Engine request path contains a control character, whitespace, '?', or '#'",
+            ));
+        }
+        if let Some(query) = &request.query
+            && query.chars().any(|character| {
+                character.is_ascii_control() || character == '#' || character == ' '
+            })
+        {
+            return Err(Error::invalid_input(
+                "Engine request query contains a control character, space, or '#'",
+            ));
         }
         let mut uri = format!("/v{}.{}", self.version.major, self.version.minor);
         uri.push_str(&request.path);
@@ -1241,6 +1290,7 @@ impl RawEngine {
     /// Returns a transport error when the connection, handshake, or request
     /// cannot be completed, or when the response head does not arrive before
     /// `response_head_deadline`.
+    #[allow(clippy::too_many_lines)]
     async fn exchange_inner(
         &self,
         stream: Box<dyn Duplex>,
@@ -1307,7 +1357,14 @@ impl RawEngine {
             Some(_) => builder.uri(format!("http://{}{uri}", self.target.authority())),
             None => builder.uri(uri),
         };
-        builder = builder.header(HOST, self.target.authority());
+        // `Host` is transport-owned on the configured proxy route. On a direct
+        // or caller-supplied target the caller's own `Host` is kept when one is
+        // present, so the transport sets the default only when the caller did
+        // not; setting both would emit two `Host` headers.
+        let caller_host = request.headers.contains_key(HOST);
+        if self.http_proxy.is_some() || !caller_host {
+            builder = builder.header(HOST, self.target.authority());
+        }
         if let Some(length) = length {
             builder = builder.header(CONTENT_LENGTH, length);
         } else {
@@ -1685,7 +1742,21 @@ pub(crate) fn serde_error_summary(error: &serde_json::Error) -> String {
 pub async fn collect_json_frames(response: RawResponse) -> Result<Vec<serde_json::Value>, Error> {
     let mut frames = response.into_frames();
     let mut values = Vec::new();
+    let mut bytes = 0_usize;
     while let Some(value) = frames.next_json().await? {
+        bytes = bytes.saturating_add(value.to_string().len());
+        if values.len() >= super::images::MAX_PROGRESS_RECORDS {
+            return Err(Error::invalid_input(format!(
+                "the Engine response record stream exceeds the {}-record limit",
+                super::images::MAX_PROGRESS_RECORDS
+            )));
+        }
+        if bytes > super::MAX_DOCUMENT_BYTES {
+            return Err(Error::invalid_input(format!(
+                "the Engine response record stream exceeds the {} byte limit",
+                super::MAX_DOCUMENT_BYTES
+            )));
+        }
         values.push(value);
     }
     Ok(values)

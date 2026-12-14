@@ -1,7 +1,7 @@
 //! Local Docker context listing and mutation.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -129,7 +129,7 @@ impl ContextStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(ContextError::Io(format!("{}: {error}", root.display()))),
         };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        if super::is_link_or_reparse_point(&metadata) || !metadata.is_dir() {
             return Err(ContextError::UnsafeConfigurationPath(
                 root.display().to_string(),
             ));
@@ -141,10 +141,10 @@ impl ContextStore {
             let entry =
                 entry.map_err(|error| ContextError::Io(format!("{}: {error}", root.display())))?;
             let path = entry.path();
-            let file_type = entry
-                .file_type()
+            let metadata = entry
+                .metadata()
                 .map_err(|error| ContextError::Io(format!("{}: {error}", path.display())))?;
-            if file_type.is_symlink() || !file_type.is_dir() {
+            if super::is_link_or_reparse_point(&metadata) || !metadata.is_dir() {
                 return Err(ContextError::UnsafeConfigurationPath(
                     path.display().to_string(),
                 ));
@@ -577,7 +577,7 @@ fn validate_tls_sources(tls: Option<&ContextTlsFiles>) -> Result<(), ContextErro
     {
         let metadata = fs::symlink_metadata(source)
             .map_err(|error| ContextError::Io(format!("{}: {error}", source.display())))?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+        if super::is_link_or_reparse_point(&metadata) || !metadata.is_file() {
             return Err(ContextError::UnsafeConfigurationPath(
                 source.display().to_string(),
             ));
@@ -604,7 +604,7 @@ fn write_provided_tls(tls_root: &Path, tls: Option<&ContextTlsFiles>) -> Result<
         (tls.key.as_deref(), "key.pem", 0o600_u32),
     ] {
         if let Some(source) = source {
-            copy_bounded(source, &directory.join(name), MAX_TLS_FILE_BYTES)?;
+            copy_bounded(source, &directory.join(name), MAX_TLS_FILE_BYTES, mode)?;
             set_unix_mode(&directory.join(name), mode)?;
         }
     }
@@ -633,16 +633,21 @@ fn copy_context_tls(
         ));
     }
     for entry in files {
-        let file_type = entry
-            .file_type()
+        let metadata = entry
+            .metadata()
             .map_err(|error| ContextError::Io(error.to_string()))?;
-        if file_type.is_symlink() || !file_type.is_file() {
+        if super::is_link_or_reparse_point(&metadata) || !metadata.is_file() {
             return Err(ContextError::UnsafeConfigurationPath(
                 entry.path().display().to_string(),
             ));
         }
         let target = destination.join("docker").join(entry.file_name());
-        copy_bounded(&entry.path(), &target, MAX_TLS_FILE_BYTES)?;
+        let mode = if entry.file_name() == "key.pem" {
+            0o600
+        } else {
+            0o644
+        };
+        copy_bounded(&entry.path(), &target, MAX_TLS_FILE_BYTES, mode)?;
         if entry.file_name() == "key.pem" {
             set_unix_mode(&target, 0o600)?;
         }
@@ -650,16 +655,29 @@ fn copy_context_tls(
     Ok(())
 }
 
-fn copy_bounded(source: &Path, destination: &Path, limit: u64) -> Result<(), ContextError> {
+fn copy_bounded(
+    source: &Path,
+    destination: &Path,
+    limit: u64,
+    mode: u32,
+) -> Result<(), ContextError> {
     if let Some(parent) = destination.parent() {
         create_private_directory(parent)?;
     }
-    let mut input = File::open(source)
+    let mut input = crate::link_guard::open_read_no_follow(source)
         .map_err(|error| ContextError::Io(format!("{}: {error}", source.display())))?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    // Create the destination at the requested mode, atomically. Doing this with
+    // a later `chmod` leaves the private key readable under the process umask
+    // for the window between the two calls. The mode is only advisory on
+    // non-Unix hosts, which have no POSIX permission bits.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    let mut output = options
         .open(destination)
         .map_err(|error| ContextError::Io(format!("{}: {error}", destination.display())))?;
     let mut buffer = vec![0_u8; 64 * 1024];
@@ -690,7 +708,7 @@ fn copy_bounded(source: &Path, destination: &Path, limit: u64) -> Result<(), Con
 fn read_json_bounded(path: &Path) -> Result<Map<String, Value>, ContextError> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| ContextError::Io(format!("{}: {error}", path.display())))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if super::is_link_or_reparse_point(&metadata) || !metadata.is_file() {
         return Err(ContextError::UnsafeConfigurationPath(
             path.display().to_string(),
         ));
@@ -701,8 +719,16 @@ fn read_json_bounded(path: &Path) -> Result<Map<String, Value>, ContextError> {
             path.display()
         )));
     }
-    let bytes =
-        fs::read(path).map_err(|error| ContextError::Io(format!("{}: {error}", path.display())))?;
+    let mut bytes = Vec::new();
+    crate::link_guard::open_read_no_follow(path)
+        .and_then(|file| file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| ContextError::Io(format!("{}: {error}", path.display())))?;
+    if bytes.len() as u64 > MAX_METADATA_BYTES {
+        return Err(ContextError::InvalidMetadata(format!(
+            "{} exceeds {MAX_METADATA_BYTES} bytes",
+            path.display()
+        )));
+    }
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|error| ContextError::InvalidJson(error.to_string()))?;
     value
@@ -749,7 +775,7 @@ fn write_json_bounded(
 
 fn ensure_safe_directory(path: &Path) -> Result<(), ContextError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => Err(
+        Ok(metadata) if super::is_link_or_reparse_point(&metadata) || !metadata.is_dir() => Err(
             ContextError::UnsafeConfigurationPath(path.display().to_string()),
         ),
         Ok(_) => Ok(()),
@@ -770,7 +796,7 @@ fn create_private_directory(path: &Path) -> Result<(), ContextError> {
 fn reject_symlink(path: &Path) -> Result<(), ContextError> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| ContextError::Io(format!("{}: {error}", path.display())))?;
-    if metadata.file_type().is_symlink() {
+    if super::is_link_or_reparse_point(&metadata) {
         Err(ContextError::UnsafeConfigurationPath(
             path.display().to_string(),
         ))

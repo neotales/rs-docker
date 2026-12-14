@@ -3,16 +3,25 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::link_guard::path_is_link_or_reparse_point;
 use crate::{
     ApiVersion, Endpoint, EndpointError, EngineCapability, EngineKind, EngineProfile, TlsMaterial,
     UnsupportedCapability,
 };
+
+/// Largest configuration or context metadata document read into memory.
+///
+/// `meta.json` and `config.json` are small documents. A cap keeps a peer that
+/// can write the configuration directory from choosing this process's
+/// allocation, and it is applied while reading rather than after.
+const MAX_CONTEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Rootful Podman service socket, per Podman's documented location.
 pub const PODMAN_ROOTFUL_SOCKET: &str = "/run/podman/podman.sock";
@@ -75,6 +84,7 @@ pub struct ResolvedEndpoint {
 }
 
 /// Errors returned while resolving Docker configuration.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ContextError {
     /// The Docker configuration directory could not be determined.
@@ -663,7 +673,7 @@ impl ContextResolver {
                 .get(key)
                 .and_then(Value::as_str)
                 .ok_or_else(|| ContextError::MissingTlsMaterial(name.to_owned()))?;
-            paths[index] = Some(resolve_material_path(&tls_directory, value));
+            paths[index] = Some(resolve_material_path(&tls_directory, value)?);
         }
 
         Ok(Some(TlsMaterial {
@@ -862,7 +872,23 @@ fn parse_api_version(value: &str) -> Result<ApiVersion, ContextError> {
 }
 
 fn read_json(path: &Path) -> Result<Value, ContextError> {
-    let bytes = fs::read(path).map_err(|error| ContextError::Io(error.to_string()))?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| ContextError::Io(error.to_string()))?;
+    if path_is_link_or_reparse_point(path) || !metadata.is_file() {
+        return Err(ContextError::UnsafeConfigurationPath(
+            "configuration file is a link or is not a regular file".to_owned(),
+        ));
+    }
+    let file = fs::File::open(path).map_err(|error| ContextError::Io(error.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONTEXT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ContextError::Io(error.to_string()))?;
+    if bytes.len() as u64 > MAX_CONTEXT_FILE_BYTES {
+        return Err(ContextError::InvalidMetadata(format!(
+            "configuration file exceeds the {MAX_CONTEXT_FILE_BYTES} byte limit"
+        )));
+    }
     serde_json::from_slice(&bytes).map_err(|error| ContextError::InvalidJson(error.to_string()))
 }
 
@@ -874,13 +900,42 @@ pub(crate) fn context_hash(name: &str) -> String {
     hex
 }
 
-fn resolve_material_path(directory: &Path, value: &str) -> PathBuf {
+fn resolve_material_path(directory: &Path, value: &str) -> Result<PathBuf, ContextError> {
+    // The value comes from `meta.json`, so it is peer-writable input. Only one
+    // ordinary filename component is accepted: an absolute path, a `..`
+    // component, or any `/` or `\` separator would let the metadata point the
+    // resolver at a file outside the context's TLS directory.
     let path = Path::new(value);
-    if path.is_absolute() {
-        path.to_owned()
-    } else {
-        directory.join(path)
+    if value.is_empty()
+        || path.is_absolute()
+        || value.contains('/')
+        || value.contains('\\')
+        || value
+            .chars()
+            .any(|character| character.is_control() || character == '\0')
+    {
+        return Err(ContextError::UnsafeConfigurationPath(
+            "TLS material path is not a single filename".to_owned(),
+        ));
     }
+    let mut components = path.components();
+    let Some(std::path::Component::Normal(name)) = components.next() else {
+        return Err(ContextError::UnsafeConfigurationPath(
+            "TLS material path is not a single filename".to_owned(),
+        ));
+    };
+    if components.next().is_some() || name.is_empty() || name == "." || name == ".." {
+        return Err(ContextError::UnsafeConfigurationPath(
+            "TLS material path is not a single filename".to_owned(),
+        ));
+    }
+    let resolved = directory.join(name);
+    if path_is_link_or_reparse_point(&resolved) {
+        return Err(ContextError::UnsafeConfigurationPath(
+            "TLS material path is a link or reparse point".to_owned(),
+        ));
+    }
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -1710,5 +1765,93 @@ mod tests {
             );
             assert_eq!(selection.source, EndpointSource::PlatformDefault);
         }
+    }
+
+    fn write_tls_metadata(directory: &Path, ca: &str, cert: &str, key: &str) -> String {
+        let context_name = "traversal";
+        let hash = super::context_hash(context_name);
+        let metadata = directory.join("contexts/meta").join(&hash);
+        fs::create_dir_all(&metadata).expect("metadata directory");
+        fs::write(
+            metadata.join("meta.json"),
+            format!(
+                r#"{{
+                    "Endpoints": {{ "docker": {{ "Host": "tcp://docker.example:2376" }} }},
+                    "TLSMaterial": {{
+                        "docker": [{{
+                            "CA": {ca:?}, "Cert": {cert:?}, "Key": {key:?}
+                        }}]
+                    }}
+                }}"#
+            ),
+        )
+        .expect("metadata");
+        context_name.to_owned()
+    }
+
+    #[test]
+    fn rejects_traversing_tls_material_paths() {
+        for (ca, cert, key) in [
+            ("../outside.pem", "cert.pem", "key.pem"),
+            ("ca.pem", "/etc/outside.pem", "key.pem"),
+            ("ca.pem", "cert.pem", "sub/key.pem"),
+            ("ca.pem", "cert.pem", r"..\key.pem"),
+        ] {
+            let directory = tempdir().expect("temporary directory");
+            let context_name = write_tls_metadata(directory.path(), ca, cert, key);
+            let mut environment = BTreeMap::new();
+            environment.insert("DOCKER_CONTEXT".to_owned(), context_name);
+            let resolver = ContextResolver::new(directory.path(), environment);
+            assert!(
+                matches!(
+                    resolver.resolve(),
+                    Err(ContextError::UnsafeConfigurationPath(_))
+                ),
+                "{ca:?}/{cert:?}/{key:?} was accepted"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_linked_tls_material_file() {
+        let directory = tempdir().expect("temporary directory");
+        let context_name = write_tls_metadata(directory.path(), "ca.pem", "cert.pem", "key.pem");
+        let hash = super::context_hash(&context_name);
+        let tls = directory
+            .path()
+            .join("contexts/tls")
+            .join(&hash)
+            .join("docker");
+        fs::create_dir_all(&tls).expect("TLS directory");
+        let outside = directory.path().join("outside.pem");
+        fs::write(&outside, b"not a certificate").expect("outside file");
+        std::os::unix::fs::symlink(&outside, tls.join("ca.pem")).expect("symlink");
+
+        let mut environment = BTreeMap::new();
+        environment.insert("DOCKER_CONTEXT".to_owned(), context_name);
+        let resolver = ContextResolver::new(directory.path(), environment);
+        assert!(matches!(
+            resolver.resolve(),
+            Err(ContextError::UnsafeConfigurationPath(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_an_oversized_context_document() {
+        let directory = tempdir().expect("temporary directory");
+        let context_name = "oversized";
+        let hash = super::context_hash(context_name);
+        let metadata = directory.path().join("contexts/meta").join(&hash);
+        fs::create_dir_all(&metadata).expect("metadata directory");
+        let oversized = vec![b' '; usize::try_from(super::MAX_CONTEXT_FILE_BYTES + 1).unwrap()];
+        fs::write(metadata.join("meta.json"), oversized).expect("metadata");
+        let mut environment = BTreeMap::new();
+        environment.insert("DOCKER_CONTEXT".to_owned(), context_name.to_owned());
+        let resolver = ContextResolver::new(directory.path(), environment);
+        assert!(matches!(
+            resolver.resolve(),
+            Err(ContextError::InvalidMetadata(_))
+        ));
     }
 }

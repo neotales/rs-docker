@@ -178,6 +178,17 @@ pub struct ApiVersion {
     pub minor: usize,
 }
 
+/// The oldest Engine API version this crate's client can negotiate to.
+///
+/// Negotiation only lowers the configured version toward the daemon's maximum.
+/// A daemon whose `MinAPIVersion` is above the resulting intersection cannot be
+/// spoken to at all, and this constant is the floor below which the crate will
+/// not silently claim compatibility.
+pub const MIN_API_VERSION: ApiVersion = ApiVersion {
+    major: 1,
+    minor: 24,
+};
+
 /// The Engine API version targeted by the repository-owned client.
 pub const API_VERSION: ApiVersion = ApiVersion {
     major: 1,
@@ -276,36 +287,31 @@ pub(crate) fn api_version_ceiling() -> String {
 /// endpoint resolution does. An address that cannot be split returns `None`
 /// rather than a guess, so a caller never dials a port it invented.
 fn raw_target_for_address(address: &str) -> Option<raw::RawTarget> {
-    let authority = address.rsplit_once("://").map_or(address, |(_, rest)| rest);
-    let authority = authority.split('/').next().unwrap_or(authority);
-    if authority.is_empty() {
+    // Split on the first separator rather than the last: `rsplit_once` would
+    // keep everything before the final `://`, which is how a `user:secret@host`
+    // user-information prefix would be retained inside the target. Parsing the
+    // URL is the stronger check and is what the endpoint parser uses too.
+    let url = match url::Url::parse(address) {
+        Ok(url) => url,
+        // A bare `host:port` is accepted by this helper; the endpoint parser
+        // always supplies a scheme, but the helper is also reachable from
+        // callers that pass an authority.
+        Err(_) => url::Url::parse(&format!("tcp://{address}")).ok()?,
+    };
+    if !url.username().is_empty() || url.password().is_some() {
         return None;
     }
-    // A bracketed IPv6 literal keeps its brackets in the authority, and the port
-    // separator is the one after the closing bracket.
-    let parse_port = |text: &str| text.parse::<u16>().ok();
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let (host, remainder) = rest.split_once(']')?;
-        let port = remainder
-            .strip_prefix(':')
-            .map_or(Some(DEFAULT_ENGINE_PORT), parse_port)?;
-        (host.to_owned(), port)
-    } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) => (host.to_owned(), parse_port(port)?),
-            None => (authority.to_owned(), DEFAULT_ENGINE_PORT),
-        }
+    let host = match url.host()? {
+        // `host_str` keeps the brackets around an IPv6 literal, which a socket
+        // address must not carry.
+        url::Host::Ipv6(address) => address.to_string(),
+        _ => url.host_str()?.to_owned(),
     };
     if host.is_empty() {
         return None;
     }
-    Some(raw::RawTarget::Tcp {
-        host: host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_owned(),
-        port,
-    })
+    let port = url.port().unwrap_or(DEFAULT_ENGINE_PORT);
+    Some(raw::RawTarget::Tcp { host, port })
 }
 
 /// The port a Docker endpoint uses when the address does not name one.
@@ -314,6 +320,35 @@ const DEFAULT_ENGINE_PORT: u16 = 2375;
 fn validate_client_version(version: ApiVersion) -> Result<ApiVersion, Error> {
     if version.major != 1 || version.minor > API_VERSION.minor {
         return Err(Error::invalid_api_version());
+    }
+    Ok(version)
+}
+
+/// Reads a dotted `major.minor` string out of a negotiation document member.
+fn parse_version_field(document: &serde_json::Value, member: &str) -> Result<ApiVersion, Error> {
+    let text = document
+        .get(member)
+        .and_then(|value| value.as_str())
+        .ok_or_else(Error::invalid_version)?;
+    parse_version_text(text)
+}
+
+/// Parses a dotted `major.minor` version from the daemon's document.
+fn parse_version_text(text: &str) -> Result<ApiVersion, Error> {
+    let mut parts = text.split('.');
+    let parse = |part: Option<&str>| -> Result<usize, Error> {
+        let part = part.ok_or_else(Error::invalid_version)?;
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Error::invalid_version());
+        }
+        part.parse().map_err(|_| Error::invalid_version())
+    };
+    let version = ApiVersion {
+        major: parse(parts.next())?,
+        minor: parse(parts.next())?,
+    };
+    if parts.next().is_some() {
+        return Err(Error::invalid_version());
     }
     Ok(version)
 }
@@ -359,6 +394,7 @@ impl fmt::Display for DockerApiError {
 impl std::error::Error for DockerApiError {}
 
 /// Error category for the facade.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorKind {
     /// The underlying Docker client rejected the request or configuration.
@@ -1715,28 +1751,38 @@ impl DockerClient {
     /// Returns an error when the daemon version cannot be read or parsed.
     pub async fn negotiate_version(mut self) -> Result<Self, Error> {
         let document = raw::negotiation_version(&self.raw_engine()?).await?;
-        let text = document
-            .get("ApiVersion")
+        let advertised = parse_version_field(&document, "ApiVersion")?;
+        let minimum = document
+            .get("MinAPIVersion")
             .and_then(|value| value.as_str())
-            .ok_or_else(Error::invalid_version)?;
-        let mut parts = text.split('.');
-        let parse = |part: Option<&str>| -> Result<usize, Error> {
-            let part = part.ok_or_else(Error::invalid_version)?;
-            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(Error::invalid_version());
-            }
-            part.parse().map_err(|_| Error::invalid_version())
-        };
-        let advertised = ApiVersion {
-            major: parse(parts.next())?,
-            minor: parse(parts.next())?,
-        };
-        if parts.next().is_some() {
+            .map(parse_version_text)
+            .transpose()?;
+        if advertised.major != 1 {
             return Err(Error::invalid_version());
         }
-        if (advertised.major, advertised.minor) < (self.raw_version.major, self.raw_version.minor) {
-            self.raw_version = advertised;
+        // The daemon's own range must be sane, and the client's configured
+        // version must lie inside the intersection it can actually speak.
+        if let Some(minimum) = minimum
+            && (minimum.major, minimum.minor) > (advertised.major, advertised.minor)
+        {
+            return Err(Error::invalid_version());
         }
+        let configured = self.raw_version;
+        let negotiated =
+            if (advertised.major, advertised.minor) < (configured.major, configured.minor) {
+                advertised
+            } else {
+                configured
+            };
+        if (negotiated.major, negotiated.minor) < (MIN_API_VERSION.major, MIN_API_VERSION.minor) {
+            return Err(Error::invalid_version());
+        }
+        if let Some(minimum) = minimum
+            && (negotiated.major, negotiated.minor) < (minimum.major, minimum.minor)
+        {
+            return Err(Error::invalid_version());
+        }
+        self.raw_version = negotiated;
         Ok(self)
     }
 

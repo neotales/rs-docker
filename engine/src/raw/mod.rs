@@ -355,6 +355,7 @@ pub use image_transfer::{
     MAX_UPLOAD_BYTES, RegistryAuth, build, import, import_from_url, load, progress_error,
     pull_stream, push_stream, save,
 };
+pub(crate) use images::MAX_PROGRESS_RECORDS;
 pub use images::{
     image_history, image_history_documents, image_inspect, image_inspect_document, image_list,
     image_list_documents, image_prune, image_prune_document, image_pull_document,

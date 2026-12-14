@@ -92,7 +92,7 @@ async fn logs_use_inspected_tty_and_non_tty() {
             b"\x01\0\0\0\0\0\0\x05hello".to_vec()
         };
         let (client, task) = fixture(vec![inspect(tty), response("200 OK", &body)]).await;
-        let mut logs = client.logs("demo", Some(ContainerLogsOptions::default()));
+        let mut logs = client.logs("demo", None);
         let frame = tokio::time::timeout(TIMEOUT, logs.next())
             .await
             .unwrap()
@@ -110,8 +110,37 @@ async fn logs_use_inspected_tty_and_non_tty() {
         let requests = done(task).await;
         assert!(requests[0].starts_with("GET /v1.55/containers/demo/json "));
         assert!(requests[1].starts_with("GET /v1.55/containers/demo/logs?"));
+        assert!(
+            requests[1].contains("stdout=true&stderr=true"),
+            "logs(None) did not select both streams: {}",
+            requests[1]
+        );
     }
 }
+#[tokio::test]
+async fn an_explicitly_empty_log_selection_is_refused_without_dispatch() {
+    let (client, task) = fixture(Vec::new()).await;
+    let mut logs = client.logs(
+        "demo",
+        Some(ContainerLogsOptions {
+            stdout: false,
+            stderr: false,
+            ..ContainerLogsOptions::default()
+        }),
+    );
+    let error = logs
+        .next()
+        .await
+        .expect("the refusal is one item")
+        .expect_err("an empty selection is refused");
+    assert_eq!(error.kind(), neotales_docker::ErrorKind::InvalidInput);
+    assert!(logs.next().await.is_none());
+    assert!(
+        done(task).await.is_empty(),
+        "the refusal dispatched a request"
+    );
+}
+
 #[tokio::test]
 async fn missing_tty_and_non_upgrade_are_refused() {
     let (client, task) = fixture(vec![response("200 OK", b"{}")]).await;

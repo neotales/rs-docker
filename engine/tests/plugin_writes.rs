@@ -62,6 +62,16 @@ const WITHHELD_IN_BAND: &str = "response text withheld for a credentialed plugin
 /// The fixed status a credentialed install puts on every successful record.
 const PROGRESS_STATUS: &str = "plugin install progress (text withheld)";
 
+/// The fixed successful progress event a credentialed install emits.
+///
+/// `ImageStreamEvent` is `#[non_exhaustive]`, so it is built through `Default`
+/// and field assignment rather than a struct literal.
+fn fixed_progress_event() -> ImageStreamEvent {
+    let mut event = ImageStreamEvent::default();
+    event.status = Some(PROGRESS_STATUS.to_owned());
+    event
+}
+
 /// A value that must never appear in a rendered error.
 const SETTING_CANARY: &str = "setting-canary-1f7c-do-not-log-me";
 
@@ -1371,16 +1381,7 @@ async fn install_plugin_with_credentials_streams_progress_and_the_header() {
     }
     assert_eq!(
         events,
-        [
-            ImageStreamEvent {
-                status: Some(PROGRESS_STATUS.to_owned()),
-                ..ImageStreamEvent::default()
-            },
-            ImageStreamEvent {
-                status: Some(PROGRESS_STATUS.to_owned()),
-                ..ImageStreamEvent::default()
-            },
-        ],
+        [fixed_progress_event(), fixed_progress_event(),],
         "a credentialed install exposed peer progress text"
     );
 
@@ -1490,10 +1491,7 @@ async fn a_credentialed_install_exposes_no_peer_string_in_any_item() {
                 assert!(expect_ok, "record {index} was not treated as a failure");
                 assert_eq!(
                     event,
-                    ImageStreamEvent {
-                        status: Some(PROGRESS_STATUS.to_owned()),
-                        ..ImageStreamEvent::default()
-                    },
+                    fixed_progress_event(),
                     "record {index} was not the fixed progress event"
                 );
                 for rendering in [
@@ -1627,6 +1625,136 @@ async fn anonymous_install_surfaces_the_daemon_in_band_message() {
     );
 
     fixture.finish();
+}
+
+#[tokio::test]
+async fn push_plugin_surfaces_an_in_band_failure_after_a_200() {
+    let fixture = Fixture::start(vec![ok_stream(&[
+        r#"{"status":"pushing"}"#,
+        r#"{"errorDetail":{"message":"registry denied the push"}}"#,
+    ])]);
+    let error = fixture
+        .client()
+        .push_plugin("example/plugin")
+        .await
+        .expect_err("an in-band 200 failure is not a success");
+    assert_eq!(error.kind(), ErrorKind::Docker);
+    assert!(
+        renderings(&error)
+            .iter()
+            .any(|rendering| rendering.contains("registry denied the push")),
+        "the anonymous path lost the daemon's message: {error:?}"
+    );
+    fixture.finish();
+}
+
+#[tokio::test]
+async fn upgrade_plugin_surfaces_an_in_band_failure_after_a_200() {
+    let fixture = Fixture::start(vec![ok_stream(&[
+        r#"{"status":"upgrading"}"#,
+        r#"{"error":"registry denied the upgrade"}"#,
+    ])]);
+    let error = fixture
+        .client()
+        .upgrade_plugin(
+            "vieux/sshfs",
+            PluginUpgradeOptions::new("registry.example/vieux/sshfs:latest"),
+        )
+        .await
+        .expect_err("an in-band 200 failure is not a success");
+    assert_eq!(error.kind(), ErrorKind::Docker);
+    assert!(
+        renderings(&error)
+            .iter()
+            .any(|rendering| rendering.contains("registry denied the upgrade")),
+        "the anonymous path lost the daemon's message: {error:?}"
+    );
+    fixture.finish();
+}
+
+#[tokio::test]
+async fn a_credentialed_push_withholds_an_in_band_failure_after_a_200() {
+    const PEER: &str = "peer-canary-in-band-push-4a71-do-not-log-me";
+    let body = ok_stream(&[
+        r#"{"status":"pushing"}"#,
+        &format!(r#"{{"errorDetail":{{"message":"{PEER}"}}}}"#),
+    ]);
+    let fixture = Fixture::start(vec![body]);
+    let error = fixture
+        .client()
+        .push_plugin_with_credentials("registry.example/vieux/sshfs:latest", credentials())
+        .await
+        .expect_err("an in-band 200 failure is not a success");
+    assert_eq!(error.kind(), ErrorKind::Docker);
+    for rendering in [error.to_string(), format!("{error:?}")] {
+        assert!(!rendering.contains(PEER), "{rendering}");
+    }
+    fixture.finish();
+}
+
+#[tokio::test]
+async fn dropping_a_plugin_install_cancels_the_in_flight_request() {
+    let (endpoint, started, closed) = install_cancellation_fixture();
+    let client = DockerClient::connect_http(&endpoint).expect("a loopback endpoint");
+    let stream = client
+        .install_plugin(PluginInstallOptions::new("example/plugin"))
+        .expect("an install stream");
+    // The producer owns the request, so it may open the connection after this
+    // call returns. Await the server's signal rather than blocking the runtime
+    // the producer runs on.
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .expect("the install opened a connection")
+        .expect("the fixture signalled");
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(5), closed)
+        .await
+        .expect("dropping the stream did not close the in-flight connection")
+        .expect("the fixture observed the close");
+}
+
+/// A server that answers `200` and then waits for the client to close.
+fn install_cancellation_fixture() -> (
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the fixture");
+    let address = listener.local_addr().expect("the fixture address");
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept one connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let mut buffer = [0_u8; 4096];
+        let _ = stream.read(&mut buffer);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        let _ = stream.flush();
+        let _ = started_tx.send(());
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => {
+                    let _ = closed_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://{address}"), started_rx, closed_rx)
 }
 
 #[tokio::test]

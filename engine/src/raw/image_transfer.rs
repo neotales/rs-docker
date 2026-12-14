@@ -123,6 +123,7 @@ use futures_util::StreamExt;
 use hyper::Method;
 use hyper::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use super::containers::{Query, escape_path_segment, with_query};
 use super::started;
@@ -146,8 +147,7 @@ static X_REGISTRY_AUTH: HeaderName = HeaderName::from_static("x-registry-auth");
 /// The `X-Registry-Config` header the Engine reads a build credential from.
 static X_REGISTRY_CONFIG: HeaderName = HeaderName::from_static("x-registry-config");
 
-/// The largest upload body this slice will stream to the daemon.
-///
+/// The largest upload body this slice will stream to the daemon.///
 /// `load`, `import`, and `build` all send a caller-owned archive as a
 /// [`RawBody::Stream`], and none of them is bounded by a `Content-Length` this
 /// client can check afterwards. The bound is therefore enforced *while* the
@@ -260,6 +260,11 @@ impl<'a> RegistryAuth<'a> {
                 "an identity-token registry credential must not be empty",
             ));
         }
+        if token.len() > crate::credentials::MAX_CREDENTIAL_FIELD_BYTES {
+            return Err(Error::invalid_input(
+                "an identity-token registry credential exceeds the maximum field size",
+            ));
+        }
         Ok(Self {
             username: Some(TOKEN_USERNAME),
             secret: Some(token),
@@ -295,7 +300,7 @@ const TOKEN_USERNAME: &str = "<token>";
 /// `password`, `auth`, `email`, `serveraddress`, `identitytoken`, and
 /// `registrytoken`, and this is a `#[derive(Serialize)]` projection rather than
 /// the dependency's own struct.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct EngineAuthConfig<'a> {
     /// The account name, or the `<token>` placeholder for a bearer credential.
     username: &'a str,
@@ -310,6 +315,18 @@ struct EngineAuthConfig<'a> {
     /// Set only for a bearer credential, alongside `password`.
     #[serde(skip_serializing_if = "Option::is_none")]
     identitytoken: Option<&'a str>,
+}
+
+impl std::fmt::Debug for EngineAuthConfig<'_> {
+    /// Reports the registry and whether a token is present, never a secret.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EngineAuthConfig")
+            .field("serveraddress", &self.serveraddress)
+            .field("has_password", &!self.password.is_empty())
+            .field("identity_token", &self.identitytoken.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> EngineAuthConfig<'a> {
@@ -340,17 +357,21 @@ pub(super) fn encoded_auth_header<T>(value: &T) -> Result<HeaderValue, Error>
 where
     T: Serialize + ?Sized,
 {
-    let encoded = serde_json::to_vec(value).map_err(|error| {
+    let encoded = Zeroizing::new(serde_json::to_vec(value).map_err(|error| {
         Error::invalid_input(format!(
             "failed to encode the Engine registry auth configuration: {error}"
         ))
-    })?;
-    let text = URL_SAFE.encode(encoded);
-    HeaderValue::from_str(&text).map_err(|error| {
+    })?);
+    let text = Zeroizing::new(URL_SAFE.encode(encoded.as_slice()));
+    let mut header = HeaderValue::from_str(&text).map_err(|error| {
         Error::invalid_input(format!(
             "failed to encode the Engine registry auth header: {error}"
         ))
-    })
+    })?;
+    // The value is a credential. Marking it sensitive keeps hyper's own
+    // diagnostics (and anything that honors the flag) from printing it.
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 /// Sets `X-Registry-Auth` on a request, or leaves the header off.
@@ -448,6 +469,49 @@ pub fn progress_error(frame: &serde_json::Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// The fixed text reported when an image transfer that carried a registry
+/// credential fails with peer-controlled text.
+const IMAGE_CREDENTIAL_WITHHELD: &str = "response text withheld for an image transfer because the request carries a registry credential";
+
+/// Opens a progress stream, withholding peer text when the request carried a
+/// credential.
+///
+/// A registry credential makes the daemon's, registry's, or proxy's failure
+/// text untrusted: it can echo the credential or the endpoint. The HTTP status
+/// is preserved so a caller can still tell a rejection from a transport failure;
+/// the text becomes fixed.
+async fn open_progress(
+    engine: &RawEngine,
+    request: RawRequest,
+    confidential: bool,
+) -> Result<FrameStream, Error> {
+    let response = match engine.send(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            return if confidential {
+                Err(error.withhold_transport(
+                    IMAGE_CREDENTIAL_WITHHELD,
+                    "a transport deadline was observed; the credentialed image transfer outcome is unknown; reconcile before retrying",
+                ))
+            } else {
+                Err(error)
+            };
+        }
+    };
+    if confidential {
+        if !response.is_success() {
+            let status = response.status;
+            drop(response);
+            return Err(Error::engine_api_withheld(
+                status,
+                IMAGE_CREDENTIAL_WITHHELD,
+            ));
+        }
+        return Ok(response.into_frames());
+    }
+    started(response).await
+}
+
 /// Opens an image pull and returns the daemon's progress stream.
 ///
 /// `POST /images/create` with `fromImage` is the pull, and the same path with
@@ -477,8 +541,8 @@ pub async fn pull_stream(
     options: &ImagePullOptions,
     auth: RegistryAuth<'_>,
 ) -> Result<FrameStream, Error> {
-    let response = engine.send(pull_request(image, options, auth)?).await?;
-    started(response).await
+    let confidential = auth.is_present();
+    open_progress(engine, pull_request(image, options, auth)?, confidential).await
 }
 
 /// Builds the `POST /images/create` request for a pull.
@@ -536,8 +600,18 @@ pub async fn push_stream(
     options: &ImagePushOptions,
     auth: RegistryAuth<'_>,
 ) -> Result<FrameStream, Error> {
-    let response = engine.send(push_request(image, options, auth)?).await?;
-    started(response).await
+    if options.platform.is_some() && !image_platform_supported(engine.version()) {
+        return Err(Error::invalid_input(format!(
+            "the Engine accepts a push platform from API {}.{}; this transport speaks {}.{}, \
+             where the parameter is ignored and the push targets the host platform",
+            IMAGE_PLATFORM_API_VERSION.major,
+            IMAGE_PLATFORM_API_VERSION.minor,
+            engine.version().major,
+            engine.version().minor
+        )));
+    }
+    let confidential = auth.is_present();
+    open_progress(engine, push_request(image, options, auth)?, confidential).await
 }
 
 /// Builds the `POST /images/{name}/push` request.
@@ -556,7 +630,9 @@ pub(super) fn push_request(
         query.value("tag", tag);
     }
     if let Some(platform) = options.platform.as_deref() {
-        query.value("platform", platform);
+        let platform = image_platform_json(platform)
+            .map_err(|error| Error::invalid_input(error.to_string()))?;
+        query.value("platform", &platform);
     }
     let request = with_query(
         RawRequest::new(
@@ -631,8 +707,8 @@ where
             engine.version().minor
         )));
     }
-    let response = engine.send(load_request(source, options, auth)?).await?;
-    started(response).await
+    let confidential = auth.is_present();
+    open_progress(engine, load_request(source, options, auth)?, confidential).await
 }
 
 /// Builds the `POST /images/load` request.
@@ -814,8 +890,8 @@ where
     S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
 {
     ensure_import_platform_supported(engine, options)?;
-    let response = engine.send(import_request(source, options, auth)?).await?;
-    started(response).await
+    let confidential = auth.is_present();
+    open_progress(engine, import_request(source, options, auth)?, confidential).await
 }
 
 /// Imports an image from a URL the daemon fetches itself.
@@ -870,8 +946,8 @@ pub async fn import_from_url(
     auth: RegistryAuth<'_>,
 ) -> Result<FrameStream, Error> {
     ensure_import_platform_supported(engine, options)?;
-    let response = engine.send(import_url_request(options, auth)?).await?;
-    started(response).await
+    let confidential = auth.is_present();
+    open_progress(engine, import_url_request(options, auth)?, confidential).await
 }
 
 /// Refuses a platform import the transport's version cannot put on the wire.
@@ -1016,8 +1092,8 @@ pub async fn build<S>(
 where
     S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
 {
-    let response = engine.send(build_request(source, options)?).await?;
-    started(response).await
+    let confidential = !options.registry_credentials.is_empty();
+    open_progress(engine, build_request(source, options)?, confidential).await
 }
 
 /// Builds the `POST /build` request.
@@ -1197,8 +1273,9 @@ mod tests {
     use hyper::Method;
 
     use super::{
-        MAX_UPLOAD_BYTES, RegistryAuth, build_request, import_request, load_request,
-        progress_error, pull_request, push_request, save, save_request,
+        EngineAuthConfig, MAX_UPLOAD_BYTES, RegistryAuth, build_request, encoded_auth_header,
+        import_request, load_request, progress_error, pull_request, push_request, save,
+        save_request,
     };
     use crate::raw::{MAX_DOCUMENT_BYTES, RawBody, RawEngine, RawRequest, RawTarget};
     use crate::{
@@ -1393,6 +1470,49 @@ mod tests {
                 "POST /v1.API/images/create?fromImage=ghcr.io%2Fowner%2Fapp&tag=1.2.3&platform=linux%2Farm64 HTTP/1.1"
             )
         );
+    }
+
+    #[test]
+    fn a_push_platform_is_the_json_oci_object_the_engine_decodes() {
+        let request = push_request(
+            "alpine:3.20",
+            &ImagePushOptions {
+                tag: None,
+                platform: Some("linux/arm64".to_owned()),
+            },
+            RegistryAuth::none(),
+        )
+        .expect("request");
+        assert_eq!(
+            request_line(&request),
+            crate::raw::at_api_version(
+                "POST /v1.API/images/alpine%3A3.20/push?platform=%7B%22architecture%22%3A%22arm64%22%2C%22os%22%3A%22linux%22%7D HTTP/1.1"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_push_platform_below_the_api_that_reads_it_is_refused_before_connecting() {
+        let engine = RawEngine::new(
+            RawTarget::Unix(std::path::PathBuf::from("/tmp/does-not-matter.sock")),
+            ApiVersion {
+                major: 1,
+                minor: 47,
+            },
+        );
+        let error = super::push_stream(
+            &engine,
+            "alpine:3.20",
+            &ImagePushOptions {
+                tag: None,
+                platform: Some("linux/arm64".to_owned()),
+            },
+            RegistryAuth::none(),
+        )
+        .await
+        .expect_err("v1.47 ignores the push platform");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("1.48"), "{error}");
     }
 
     #[test]
@@ -1980,5 +2100,32 @@ mod tests {
         // the document form.
         const { assert!(MAX_DOCUMENT_BYTES > 0) };
         assert_eq!(MAX_DOCUMENT_BYTES, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn engine_auth_config_debug_withholds_credentials() {
+        let config = EngineAuthConfig {
+            username: "user-canary",
+            password: "password-canary",
+            serveraddress: "registry.example".to_owned(),
+            identitytoken: Some("identity-canary"),
+        };
+        let rendered = format!("{config:?}");
+        for secret in ["user-canary", "password-canary", "identity-canary"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+        assert!(rendered.contains("registry.example"), "{rendered}");
+    }
+
+    #[test]
+    fn an_encoded_registry_auth_header_is_marked_sensitive() {
+        let header = encoded_auth_header(&EngineAuthConfig {
+            username: "user",
+            password: "password-canary",
+            serveraddress: "registry.example".to_owned(),
+            identitytoken: None,
+        })
+        .expect("header");
+        assert!(header.is_sensitive());
     }
 }

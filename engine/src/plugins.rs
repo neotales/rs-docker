@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use tokio::sync::mpsc;
 
 use crate::{
     DockerClient, DockerStream, Error, ImageStreamEvent, RegistryCredentialProvider,
@@ -218,66 +217,74 @@ fn owned_progress_stream(
     credentials: Option<(String, RegistryCredentials)>,
 ) -> Result<DockerStream<ImageStreamEvent>, Error> {
     let confidential = credentials.is_some();
-    let runtime = tokio::runtime::Handle::try_current().map_err(|error| Error {
-        kind: crate::ErrorKind::Runtime,
-        source: Some(Box::new(error)),
-        api: None,
-    })?;
-    let (sender, receiver) = mpsc::channel(16);
-    runtime.spawn(async move {
-        let auth = match credentials.as_ref() {
-            Some((registry, credentials)) => {
-                match raw::RegistryAuth::credentials(registry, credentials) {
-                    Ok(auth) => auth,
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err(Error {
+            kind: crate::ErrorKind::Runtime,
+            source: Some(Box::new(std::io::Error::other(
+                "plugin install requires an active Tokio runtime",
+            ))),
+            api: None,
+        });
+    }
+    // The producer is a `DockerStream` task, so dropping the returned handle
+    // sentinels this task and aborts it. The previous detached `tokio::spawn`
+    // left a stalled request and its response body running after the caller
+    // dropped the stream.
+    Ok(DockerStream::spawn(
+        move |mut cancellation, sender| async move {
+            let auth = match credentials.as_ref() {
+                Some((registry, credentials)) => {
+                    match raw::RegistryAuth::credentials(registry, credentials) {
+                        Ok(auth) => auth,
+                        Err(error) => {
+                            let _ = sender.send(Err(error)).await;
+                            return;
+                        }
+                    }
+                }
+                None => raw::RegistryAuth::none(),
+            };
+            let mut frames =
+                match raw::plugin_pull_with_registry_auth(&engine, &options, auth).await {
+                    Ok(frames) => frames,
                     Err(error) => {
                         let _ = sender.send(Err(error)).await;
                         return;
                     }
-                }
-            }
-            None => raw::RegistryAuth::none(),
-        };
-        let mut frames = match raw::plugin_pull_with_registry_auth(&engine, &options, auth).await {
-            Ok(frames) => frames,
-            Err(error) => {
-                let _ = sender.send(Err(error)).await;
-                return;
-            }
-        };
-        loop {
-            let item = match frames.next_json().await {
-                Ok(Some(value)) if confidential => {
-                    if reports_failure(&value) {
-                        Err(Error::withheld(
-                            crate::ErrorKind::Docker,
-                            PLUGIN_IN_BAND_WITHHELD,
-                        ))
-                    } else {
-                        Ok(sanitized_progress_event())
+                };
+            loop {
+                let next = tokio::select! {
+                    _ = &mut cancellation => return,
+                    next = frames.next_json() => next,
+                };
+                let item = match next {
+                    Ok(Some(value)) if confidential => {
+                        if reports_failure(&value) {
+                            Err(Error::withheld(
+                                crate::ErrorKind::Docker,
+                                PLUGIN_IN_BAND_WITHHELD,
+                            ))
+                        } else {
+                            Ok(sanitized_progress_event())
+                        }
                     }
+                    Ok(Some(value)) => match in_band_failure(&value) {
+                        Some(message) => Err(Error {
+                            kind: crate::ErrorKind::Docker,
+                            source: Some(Box::new(std::io::Error::other(message))),
+                            api: None,
+                        }),
+                        None => Ok(streams::map_image_event(&value)),
+                    },
+                    Ok(None) => return,
+                    Err(error) if confidential => Err(withheld_stream_error(&error)),
+                    Err(error) => Err(error),
+                };
+                if sender.send(item).await.is_err() {
+                    return;
                 }
-                Ok(Some(value)) => match in_band_failure(&value) {
-                    Some(message) => Err(Error {
-                        kind: crate::ErrorKind::Docker,
-                        source: Some(Box::new(std::io::Error::other(message))),
-                        api: None,
-                    }),
-                    None => Ok(streams::map_image_event(&value)),
-                },
-                Ok(None) => break,
-                Err(error) if confidential => Err(withheld_stream_error(&error)),
-                Err(error) => Err(error),
-            };
-            if sender.send(item).await.is_err() {
-                break;
             }
-        }
-    });
-    Ok(streams::map_owned_stream(
-        futures_util::stream::unfold(receiver, |mut receiver| async move {
-            receiver.recv().await.map(|item| (item, receiver))
-        }),
-        Ok,
+        },
     ))
 }
 
@@ -335,6 +342,50 @@ fn in_band_failure(record: &serde_json::Value) -> Option<String> {
         .and_then(|detail| detail.get("message"))
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned)
+        .or_else(|| {
+            record
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .filter(|message| !message.is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+/// Consumes a plugin upgrade/push progress stream through EOF.
+///
+/// A plugin upgrade and push answer `200` before the daemon has finished, and a
+/// failure after the first record arrives as one more progress object. Returning
+/// `Ok(())` on the status alone turned that into a false success, so every
+/// record is read and an in-band failure is surfaced. A request that carried a
+/// registry credential withholds the peer's text.
+async fn consume_plugin_progress(
+    mut frames: raw::FrameStream,
+    confidential: bool,
+) -> Result<(), Error> {
+    loop {
+        match frames.next_json().await {
+            Ok(Some(record)) if confidential => {
+                if reports_failure(&record) {
+                    return Err(Error::withheld(
+                        crate::ErrorKind::Docker,
+                        PLUGIN_IN_BAND_WITHHELD,
+                    ));
+                }
+            }
+            Ok(Some(record)) => {
+                if let Some(message) = in_band_failure(&record) {
+                    return Err(Error {
+                        kind: crate::ErrorKind::Docker,
+                        source: Some(Box::new(std::io::Error::other(message))),
+                        api: None,
+                    });
+                }
+            }
+            Ok(None) => return Ok(()),
+            Err(error) if confidential => return Err(withheld_stream_error(&error)),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 impl DockerClient {
@@ -630,25 +681,26 @@ impl DockerClient {
         if let Some((registry, credentials)) = credentials {
             let auth = raw::RegistryAuth::credentials(&registry, &credentials)?;
             let engine = self.plugin_private_engine(PLUGIN_CREDENTIAL_UNREACHABLE)?;
-            let _progress =
+            let progress =
                 raw::plugin_upgrade_with_registry_auth(&engine, name, &options, auth).await?;
+            consume_plugin_progress(progress, true).await?;
             return Ok(());
         }
-        let _progress = raw::plugin_upgrade(&self.raw_engine()?, name, &options).await?;
+        let progress = raw::plugin_upgrade(&self.raw_engine()?, name, &options).await?;
+        consume_plugin_progress(progress, false).await?;
         Ok(())
     }
 
     /// Pushes a plugin without registry credentials.
     ///
     /// The owned transport checks the status before handing out the progress
-    /// stream, and this signature is `Result<(), Error>`, so the stream is
-    /// dropped and the connection closes. The generated client's
-    /// `process_into_unit` does the same, which is why neither path can see an
-    /// in-band `errorDetail` record.
+    /// stream, and then the records are read through EOF so an in-band
+    /// `error`/`errorDetail` record is reported as a failure rather than a
+    /// false success.
     ///
     /// # Errors
     ///
-    /// Returns a repository error for transport or daemon failures.
+    /// Returns a repository error for transport, daemon, or in-band failure.
     pub async fn push_plugin(&self, name: &str) -> Result<(), Error> {
         self.push_plugin_with_optional_credentials(name, None).await
     }
@@ -703,10 +755,12 @@ impl DockerClient {
         if let Some((registry, credentials)) = credentials {
             let auth = raw::RegistryAuth::credentials(&registry, &credentials)?;
             let engine = self.plugin_private_engine(PLUGIN_CREDENTIAL_UNREACHABLE)?;
-            let _progress = raw::plugin_push_with_registry_auth(&engine, name, auth).await?;
+            let progress = raw::plugin_push_with_registry_auth(&engine, name, auth).await?;
+            consume_plugin_progress(progress, true).await?;
             return Ok(());
         }
-        let _progress = raw::plugin_push(&self.raw_engine()?, name).await?;
+        let progress = raw::plugin_push(&self.raw_engine()?, name).await?;
+        consume_plugin_progress(progress, false).await?;
         Ok(())
     }
 }
