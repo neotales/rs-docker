@@ -137,6 +137,34 @@ fn resource_declarations_apply_the_callers_interpolation_policy() {
 }
 
 #[test]
+fn resource_external_fields_apply_the_callers_interpolation_policy() {
+    // `external` is caller text in every spelling: a template resolves to the
+    // boolean it spells, and the legacy mapping form interpolates the Engine
+    // name it declares. Reading the raw value handed `${EXTERNAL}` to the
+    // boolean parser, so a caller-supplied `true` was refused, and a mapping
+    // name kept its template.
+    let values = InterpolationValues::from_pairs([
+        ("EXTERNAL", "true"),
+        ("NETWORK", "shared-net"),
+        ("VOLUME", "team_data"),
+    ]);
+    let project = ComposeProject::parse_yaml(
+        "networks:\n  outside:\n    external: ${EXTERNAL}\n  shared:\n    external:\n      name: ${NETWORK}\nvolumes:\n  data:\n    external:\n      name: ${VOLUME}\nconfigs:\n  cfg:\n    external: ${EXTERNAL}\nsecrets:\n  token:\n    external: ${EXTERNAL}\n",
+        "/p/compose.yaml",
+        &values,
+        ComposeProjectOptions::default(),
+    )
+    .expect("external interpolates");
+    assert!(project.networks["outside"].external);
+    assert!(project.networks["shared"].external);
+    assert_eq!(project.networks["shared"].name, "shared-net");
+    assert!(project.volumes["data"].external);
+    assert_eq!(project.volumes["data"].name, "team_data");
+    assert!(project.configs["cfg"].external);
+    assert!(project.secrets["token"].external);
+}
+
+#[test]
 fn an_oversized_auxiliary_file_is_refused_before_it_is_copied() {
     // Every auxiliary read goes through the same size check, so `label_file`
     // cannot be copied unbounded while `env_file` is bounded.
@@ -261,6 +289,27 @@ fn interpolation_charges_multibyte_literals_by_their_utf8_bytes() {
         InterpolationPolicy::default(),
     )
     .expect_err("utf-8 bytes exceed the budget");
+    assert_eq!(error.code(), "compose_interpolation_limit");
+}
+
+#[test]
+fn a_resolve_pass_charges_pass_through_environment_values_too() {
+    // `KEY:` with no value copies the injected variable straight into the
+    // resolved document. Each copy is one megabyte, and seventeen of them are
+    // seventeen megabytes; charging only `$` expansions let every pass-through
+    // variable materialize for free while the cumulative budget never moved.
+    let mut source = String::from("services:\n");
+    for index in 0..17 {
+        let _ = writeln!(
+            source,
+            "  s{index}:\n    image: alpine\n    environment:\n      VALUE:"
+        );
+    }
+    let document = ComposeDocument::parse_yaml(&source, "compose.yaml").expect("document");
+    let megabyte = "x".repeat(1024 * 1024);
+    let values = InterpolationValues::from_pairs([("VALUE", megabyte.as_str())]);
+    let error = ComposeResolver::resolve(&[document], &values, ComposePolicy::default())
+        .expect_err("pass-through budget");
     assert_eq!(error.code(), "compose_interpolation_limit");
 }
 

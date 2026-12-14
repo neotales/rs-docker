@@ -174,8 +174,8 @@ this local slice:
   namespace sharing, health/readiness polling, and lifecycle hooks).
 
 The model supports `develop.watch` actions including `sync+exec`.
-`ndocker compose watch` and `ndocker compose publish` are implemented by the
-CLI; they are not daemon-free library lifecycle operations.
+Watch and publish orchestration is implemented by a caller's Compose CLI; neither
+is a daemon-free library lifecycle operation.
 
 The small supported subset still has deterministic policy gates for host
 paths, devices, privileged services, published ports, pulls, builds, and Docker

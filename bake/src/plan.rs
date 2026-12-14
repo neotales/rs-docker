@@ -687,6 +687,22 @@ fn resolve_target(
             }
             *resolved_bytes = next;
             if let Some(parent) = frames.last_mut() {
+                // A freshly resolved base is merged into the inheriting frame
+                // with the same copy `merge_definition` performs for a cached
+                // base. The prospective merged size therefore has to be checked
+                // against the bytes already charged before that copy happens;
+                // otherwise a long chain of large targets would transiently
+                // materialize one more copy than the budget allows.
+                let prospective = merged_definition_bytes(&parent.merged, &merged);
+                if resolved_bytes
+                    .checked_add(prospective)
+                    .is_none_or(|next| next > MAX_EXPANDED_BYTES)
+                {
+                    return Err(BakeError::ResourceLimitExceeded {
+                        resource: "resolved target document",
+                        limit: MAX_EXPANDED_BYTES,
+                    });
+                }
                 merge_definition(&mut parent.merged, &merged);
             }
             resolved.insert(name.clone(), merged);
@@ -1671,6 +1687,41 @@ mod tests {
             let _ = write!(source, r#","child{index}":{{"inherits":["base"]}}"#);
         }
         source.push_str(r#","override":{"inherits":["base"],"description":"tiny"}}}"#);
+        assert!(source.len() < MAX_DOCUMENT_BYTES);
+        let document = parse_json(&source).expect("valid JSON shape");
+        assert_eq!(
+            document.normalize(),
+            Err(BakeError::ResourceLimitExceeded {
+                resource: "resolved target document",
+                limit: MAX_EXPANDED_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn a_freshly_resolved_base_is_charged_before_it_is_merged() {
+        // The chain is declared child-first, so the walk that resolves `child`
+        // reaches every level before any of them is cached and each level takes
+        // the fresh-resolution path rather than the cached-base path. Six
+        // 640 KiB targets are charged one after another and still fit the
+        // budget; merging the last of them into the child's frame would
+        // transiently materialize a seventh copy. The child's own override
+        // keeps its merged definition tiny and the materialized document stays
+        // under the expanded budget, so only the prospective charge before that
+        // merge can refuse this document.
+        let description = "x".repeat(640 * 1024);
+        let source = format!(
+            concat!(
+                r#"{{"target":{{"child":{{"inherits":["level5"],"description":"tiny"}},"#,
+                r#""level5":{{"inherits":["level4"]}},"#,
+                r#""level4":{{"inherits":["level3"]}},"#,
+                r#""level3":{{"inherits":["level2"]}},"#,
+                r#""level2":{{"inherits":["level1"]}},"#,
+                r#""level1":{{"inherits":["base"]}},"#,
+                r#""base":{{"description":"{0}"}}}}}}"#
+            ),
+            description
+        );
         assert!(source.len() < MAX_DOCUMENT_BYTES);
         let document = parse_json(&source).expect("valid JSON shape");
         assert_eq!(

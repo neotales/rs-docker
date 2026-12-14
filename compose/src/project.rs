@@ -3169,6 +3169,10 @@ fn parse_source_with_processing(
                                 "$.include.env_file",
                             )
                         })?;
+                    // The contents are bounded before the snapshot copy: an
+                    // oversized `include.env_file` must not be duplicated into
+                    // the snapshot map and then refused.
+                    check_auxiliary_size(file.contents.len(), path, "$.include.env_file")?;
                     traversal.remember(&file.path, &file.contents, path, "$.include.env_file")?;
                     for (key, value) in parse_env_file(
                         &file.contents,
@@ -3551,14 +3555,23 @@ impl<'a> ExtendsTraversal<'a> {
                         .parent()
                         .unwrap_or(std::path::Path::new("."));
                     let key = resolve_against(directory, &entry.value);
+                    let field_path = format!("$.services.{name}.{field}");
                     let supplied = self
                         .options
                         .env_files
                         .iter()
                         .map(|(key, contents)| (normalize_lookup_key(key), contents.as_str()))
                         .collect::<BTreeMap<String, &str>>();
-                    let (contents, identity) = if let Some(contents) = supplied.get(key.as_str()) {
-                        ((*contents).to_owned(), key.clone())
+                    let supplied_contents = supplied.get(key.as_str()).copied();
+                    // The caller-supplied text is about to be duplicated, so its
+                    // size is checked while it is still a borrowed `&str`. The
+                    // same check runs again below for a resolver read, whose
+                    // contents are already owned when they arrive.
+                    if let Some(contents) = supplied_contents {
+                        check_auxiliary_size(contents.len(), source, &field_path)?;
+                    }
+                    let (contents, identity) = if let Some(contents) = supplied_contents {
+                        (contents.to_owned(), key.clone())
                     } else {
                         let file = self
                             .resolver
@@ -3568,7 +3581,7 @@ impl<'a> ExtendsTraversal<'a> {
                                     "compose_env_file_missing",
                                     "referenced env or label file could not be read",
                                     Some(source),
-                                    &format!("$.services.{name}.{field}"),
+                                    &field_path,
                                 )
                                 .with_cause(error)
                             })?;
@@ -3578,25 +3591,19 @@ impl<'a> ExtendsTraversal<'a> {
                     // bounded and snapshotted exactly like an included file: an
                     // `env_file` that grew between two reads is as ambiguous as
                     // an include that did.
+                    //
+                    // The size is checked before the snapshot copy, so a file
+                    // past the dotenv limit is never duplicated into the
+                    // snapshot map first.
+                    check_auxiliary_size(contents.len(), source, &field_path)?;
                     self.precheck_include_copy(Some(contents.len()), source)?;
                     self.remember(&identity, &contents, source, field)?;
                     self.charge_include_copy(contents.len(), source)?;
-                    if contents.len() > crate::MAX_DOTENV_BYTES {
-                        return Err(compose_error(
-                            "compose_dotenv_too_large",
-                            format!(
-                                "dotenv source exceeds the {}-byte limit",
-                                crate::MAX_DOTENV_BYTES
-                            ),
-                            Some(source),
-                            &format!("$.services.{name}.{field}"),
-                        ));
-                    }
                     loaded.extend(
                         parse_env_file(
                             &contents,
                             &key,
-                            &format!("$.services.{name}.{field}"),
+                            &field_path,
                             &self.values,
                             self.options.interpolation,
                         )
@@ -5134,7 +5141,17 @@ fn parse_resources(
                     )?;
                 }
                 "external" => {
-                    parsed.external = parse_bool(value, path, &resource_path, "external")?;
+                    // Caller text in every spelling: a boolean, a string
+                    // template, or the legacy mapping that also names the Engine
+                    // resource. The policy is applied before the value is read.
+                    parsed.external = parse_resource_external(
+                        value,
+                        path,
+                        &format!("{resource_path}.external"),
+                        &mut parsed.name,
+                        values,
+                        policy,
+                    )?;
                 }
                 "driver" => {
                     parsed.driver = Some(resolved_scalar(
@@ -5242,7 +5259,16 @@ fn parse_swarm_resource(
                     policy,
                 )?;
             }
-            "external" => external = parse_bool(value, path, resource_path, "external")?,
+            "external" => {
+                external = parse_resource_external(
+                    value,
+                    path,
+                    &format!("{resource_path}.external"),
+                    &mut engine_name,
+                    values,
+                    policy,
+                )?;
+            }
             "file" => {
                 file = Some(resolved_scalar(
                     value,
@@ -9070,23 +9096,94 @@ fn parse_bool(
     field_path: &str,
     _name: &str,
 ) -> Result<bool, ComposeError> {
-    value
-        .as_bool()
-        .or_else(|| {
-            value.as_str().and_then(|value| match value {
-                "true" | "True" | "TRUE" | "yes" | "on" => Some(true),
-                "false" | "False" | "FALSE" | "no" | "off" => Some(false),
-                _ => None,
-            })
-        })
-        .ok_or_else(|| {
+    if let Some(boolean) = value.as_bool() {
+        return Ok(boolean);
+    }
+    match value.as_str() {
+        Some(text) => parse_bool_text(text, path, field_path),
+        None => Err(compose_error(
+            "compose_invalid_boolean",
+            "expected a boolean value",
+            Some(path),
+            field_path,
+        )),
+    }
+}
+
+/// Parses a boolean from already interpolated text.
+fn parse_bool_text(text: &str, path: &str, field_path: &str) -> Result<bool, ComposeError> {
+    match text {
+        "true" | "True" | "TRUE" | "yes" | "on" => Ok(true),
+        "false" | "False" | "FALSE" | "no" | "off" => Ok(false),
+        _ => Err(compose_error(
+            "compose_invalid_boolean",
+            "expected a boolean value",
+            Some(path),
+            field_path,
+        )),
+    }
+}
+
+/// Reads a resource `external` member under the caller's interpolation policy.
+///
+/// Compose expands the whole document before reading it, so the member carries
+/// caller text in every spelling: `external: ${EXT}` is a template, and the
+/// legacy `external: {name: ${NAME}}` form interpolates the Engine name it
+/// declares. Reading the raw value handed an unexpanded template to the boolean
+/// parser, which refused a `true` the caller supplied instead of honoring it.
+///
+/// A mapping form also names the Engine resource, so the resolved `name`
+/// replaces the declaring key exactly as a top-level `name:` does.
+fn parse_resource_external(
+    value: &Value,
+    path: &str,
+    field_path: &str,
+    name: &mut String,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
+) -> Result<bool, ComposeError> {
+    if let Some(mapping) = value.as_mapping() {
+        reject_duplicate(mapping, path, field_path)?;
+        let mut resolved_name = None;
+        for (key, value) in mapping {
+            let key = scalar_key(key, path, field_path)?;
+            if key != "name" {
+                return Err(compose_error(
+                    "compose_unsupported_resource_field",
+                    format!("external field '{key}' is outside the supported Compose model"),
+                    Some(path),
+                    &format!("{field_path}.{key}"),
+                ));
+            }
+            resolved_name = Some(resolved_scalar(
+                value,
+                path,
+                &format!("{field_path}.name"),
+                values,
+                policy,
+            )?);
+        }
+        let resolved_name = resolved_name.ok_or_else(|| {
             compose_error(
-                "compose_invalid_boolean",
-                "expected a boolean value",
+                "compose_missing_field",
+                "'name' is required",
                 Some(path),
                 field_path,
             )
-        })
+        })?;
+        if resolved_name.trim().is_empty() {
+            return Err(compose_error(
+                "compose_invalid_resource_name",
+                "resource name must not be empty",
+                Some(path),
+                &format!("{field_path}.name"),
+            ));
+        }
+        *name = resolved_name;
+        return Ok(true);
+    }
+    let resolved = resolved_scalar(value, path, field_path, values, policy)?;
+    parse_bool_text(&resolved, path, field_path)
 }
 
 fn parse_protocol(
@@ -9621,6 +9718,26 @@ fn normalize_lookup_key(text: &str) -> String {
     key_spelling(&normalized)
 }
 
+/// Refuses auxiliary file contents past the dotenv byte limit.
+///
+/// Called while the contents are still borrowed — before a caller-supplied
+/// string is cloned and before a resolver-read string is snapshotted — so an
+/// oversized `env_file` or `label_file` never exists twice in memory.
+fn check_auxiliary_size(len: usize, source: &str, field_path: &str) -> Result<(), ComposeError> {
+    if len <= crate::MAX_DOTENV_BYTES {
+        return Ok(());
+    }
+    Err(compose_error(
+        "compose_dotenv_too_large",
+        format!(
+            "dotenv source exceeds the {}-byte limit",
+            crate::MAX_DOTENV_BYTES
+        ),
+        Some(source),
+        field_path,
+    ))
+}
+
 /// Parses a dotenv file into key/value pairs for a service environment.
 ///
 /// Reuses the dotenv reader so `env_file` and `--env-file` accept exactly the
@@ -9636,17 +9753,7 @@ fn parse_env_file(
     // here, before the contents are copied into a `DotenvSource`. `env_file`
     // checked and `label_file` did not, which let a label file be copied into
     // memory without a bound.
-    if contents.len() > crate::MAX_DOTENV_BYTES {
-        return Err(compose_error(
-            "compose_dotenv_too_large",
-            format!(
-                "dotenv source exceeds the {}-byte limit",
-                crate::MAX_DOTENV_BYTES
-            ),
-            Some(key),
-            field_path,
-        ));
-    }
+    check_auxiliary_size(contents.len(), key, field_path)?;
     let label = key.to_owned();
     let source = crate::dotenv::DotenvSource::new(label.clone(), contents.to_owned());
     // The file's own assignments win over the caller's injected values, because
@@ -12220,6 +12327,49 @@ mod tests {
                 assert!(result.is_ok(), "64 frames must be allowed");
             } else {
                 assert_eq!(result.unwrap_err().code(), "compose_load_limit");
+            }
+        }
+    }
+
+    #[test]
+    fn auxiliary_contents_are_bounded_before_any_copy() {
+        // The dotenv limit is checked while the contents are still borrowed, so
+        // an oversized `env_file` or `label_file` is refused for its own size
+        // before a caller-supplied string is cloned or a resolver read is
+        // snapshotted. A zero include-copy budget makes the ordering visible: if
+        // either copy happened first the refusal would be `compose_load_limit`.
+        let oversized = "x".repeat(crate::MAX_DOTENV_BYTES + 1);
+        for caller_supplied in [false, true] {
+            for field in ["env_file", "label_file"] {
+                let values = InterpolationValues::new();
+                let mut options = ComposeProjectOptions::default()
+                    .with_env_file_policy(crate::EnvFilePolicy::CallerSupplied);
+                if caller_supplied {
+                    options = options.with_env_files([("/p/app.data", oversized.as_str())]);
+                }
+                let files = TestAuxiliaryFiles(TestFiles(
+                    [("/p/app.data".to_owned(), oversized.clone())].into(),
+                ));
+                let mut traversal = super::ExtendsTraversal::new(&files, &values, &options);
+                traversal.include_copy_limit = 0;
+                let source =
+                    format!("services:\n  app:\n    image: alpine\n    {field}: app.data\n");
+                let mut parsed = super::parse_source_with_resolver(
+                    &source,
+                    "/p/main.yaml",
+                    &values,
+                    &options,
+                    Some(&mut traversal),
+                )
+                .expect("service parses");
+                let error = traversal
+                    .resolve_env_files(&mut parsed, "/p/main.yaml")
+                    .expect_err("oversized auxiliary file");
+                assert_eq!(
+                    error.code(),
+                    "compose_dotenv_too_large",
+                    "{field} caller_supplied={caller_supplied}"
+                );
             }
         }
     }

@@ -1003,7 +1003,7 @@ pub struct ServiceStatus {
 /// published ports, task counts, and a count of unmodelled members, and
 /// [`ServiceSpec`]'s own `Debug` summarizes its JSON members.
 ///
-/// `Serialize` is unchanged. `ndocker service inspect --json`, and a caller that
+/// `Serialize` is unchanged. `service inspect --json` output, and a caller that
 /// serializes deliberately, still see the whole document; the redaction is only
 /// what `{:?}` puts into a panic or a log.
 #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -1093,7 +1093,7 @@ pub struct ServiceUpdateOptions {
 /// used for placement constraints and can name hosts, zones, teams, or other
 /// metadata a log line should not carry. The type therefore reports sizes,
 /// counts, and the numeric members rather than the text, and `Serialize` is
-/// unchanged so `ndocker node inspect --json` still carries the document.
+/// unchanged so `node inspect --json` output still carries the document.
 ///
 /// # Reserved `additional` keys
 ///
@@ -1207,8 +1207,8 @@ impl fmt::Debug for NodeManagerStatus {
 /// `Debug` would print all of it, which is the wrong thing to hand a panic
 /// message or a log line about a node. This impl reports identity sizes,
 /// version, the specification summary, the manager-status summary, and a count
-/// of unmodelled members instead. `Serialize` is unchanged, so
-/// `ndocker node inspect --json` still sees the whole document.
+/// of unmodelled members instead. `Serialize` is unchanged, so a
+/// `node inspect --json` rendering still sees the whole document.
 #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SwarmNode {
     /// Node ID.
@@ -1402,7 +1402,7 @@ impl Drop for SwarmSecretData {
 /// substituted response, or a proxy — it is not a member this type names, so it
 /// is retained in [`SwarmSecretSpec::additional`] like any other unmodelled
 /// object-level member. The value can therefore carry secret bytes: `Serialize`
-/// (and therefore `ndocker secret inspect`, in either output format) emits what
+/// (and therefore `secret inspect`, in either output format) emits what
 /// the peer sent.
 ///
 /// # What retention does and does not mean
@@ -3130,7 +3130,7 @@ impl DockerClient {
     /// because a peer can encode or truncate it in a way an exact match would
     /// miss.
     ///
-    /// The migration cost is real: `ndocker --raw-error` used to print the
+    /// The migration cost is real: `--raw-error` used to print the
     /// daemon's words for this operation. It now prints the fixed text, and a
     /// caller that needs to distinguish a conflict branches on the preserved
     /// status.
@@ -3204,7 +3204,7 @@ impl DockerClient {
     /// and every other non-API failure uses the fixed withholding text. The
     /// withholding is unconditional rather than a search for the metadata.
     ///
-    /// The migration cost is real: `ndocker --raw-error` used to print the
+    /// The migration cost is real: `--raw-error` used to print the
     /// daemon's words for this operation. It now prints the fixed text, and a
     /// caller must branch on the preserved status.
     ///
@@ -3441,7 +3441,7 @@ impl DockerClient {
     /// object-level retention, not an unqualified lossless claim: a member inside
     /// the typed `Version` is dropped, a duplicate known key is a decode error,
     /// and a duplicate unmodelled key collapses to one value. [`Debug`] never
-    /// prints the value. Explicit serialization — and therefore `ndocker secret
+    /// prints the value. Explicit serialization — and therefore `secret
     /// inspect` and `--format json secret ls`, in either output format — emits
     /// what the peer sent, so treat that output as secret material.
     ///

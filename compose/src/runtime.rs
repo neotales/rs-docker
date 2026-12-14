@@ -666,12 +666,9 @@ impl ComposeRuntime {
             // per-replica estimate includes the fields the binding *generates* —
             // the container name, its operation identifier, and the ownership
             // labels — which are not part of the service definition.
-            let per_replica = estimate_spec_bytes(service).saturating_add(generated_replica_bytes(
-                project,
-                plan,
-                service_name,
-                service,
-            ));
+            let per_replica = estimate_spec_bytes(project, service_name, service).saturating_add(
+                generated_replica_bytes(project, plan, service_name, service),
+            );
             if self.containers.len() + usize::try_from(service.replicas).unwrap_or(usize::MAX)
                 > MAX_RUNTIME_CONTAINERS
             {
@@ -1123,12 +1120,19 @@ fn generated_replica_bytes(
 /// whose aggregate specs would be enormous before the first one is built. Every
 /// variable-length member of the service is counted, because omitting one lets a
 /// document with a huge value in that field bypass the budget while the fields
-/// that were counted stay small.
+/// that were counted stay small. Members the binding *resolves* — a network
+/// attachment's Engine name and a volume mount's Engine name — are counted at
+/// their resolved length, so a declared `name:` longer than the declaring key
+/// cannot slip past the budget.
 #[allow(
     clippy::too_many_lines,
     reason = "one flat enumeration of every service field is the clearest way to prove none is omitted"
 )]
-fn estimate_spec_bytes(service: &ComposeProjectService) -> usize {
+fn estimate_spec_bytes(
+    project: &ComposeProject,
+    service_name: &str,
+    service: &ComposeProjectService,
+) -> usize {
     fn text(total: &mut usize, value: &str) {
         *total = total.saturating_add(value.len());
     }
@@ -1207,7 +1211,22 @@ fn estimate_spec_bytes(service: &ComposeProjectService) -> usize {
     }
     for mount in &service.volumes {
         text(&mut total, &mount.target);
-        optional(&mut total, &mount.source);
+        // A `volumes:` source is a host path for a bind mount and for tmpfs,
+        // but for a volume mount it is the project key resolved through
+        // `resource_name`. Charging the key would undercount both a declared
+        // `name:` longer than the key and the `<project>_<key>` spelling, so the
+        // resolved bound is counted here instead.
+        match mount.kind {
+            ComposeMountKind::Volume => {
+                if let Some(source) = mount.source.as_deref() {
+                    total =
+                        total.saturating_add(estimate_resource_name_bytes(project, source, false));
+                }
+            }
+            ComposeMountKind::Bind | ComposeMountKind::Tmpfs => {
+                optional(&mut total, &mount.source);
+            }
+        }
         total = total.saturating_add(32);
         if let Some(subtree) = &mount.subtree {
             match subtree {
@@ -1226,9 +1245,35 @@ fn estimate_spec_bytes(service: &ComposeProjectService) -> usize {
         text(&mut total, &dependency.service);
         text(&mut total, &dependency.condition);
     }
+    if service.networks.is_empty() {
+        // A service that declares no network still receives one attachment: the
+        // implicit project default, with the service name as its alias. Neither
+        // has a service field for the enumeration below to charge.
+        total = total
+            .saturating_add(estimate_resource_name_bytes(
+                project,
+                crate::COMPOSE_DEFAULT_NETWORK_KEY,
+                true,
+            ))
+            .saturating_add(service_name.len())
+            .saturating_add(2);
+    }
     for network in &service.networks {
-        text(&mut total, &network.name);
+        // The attachment carries the resolved Engine name, not the key the
+        // service declared: `resource_name` returns a declared `name:` or
+        // `<project>_<key>`, either of which can be longer than the key.
+        total = total
+            .saturating_add(estimate_resource_name_bytes(project, &network.name, true))
+            .saturating_add(2);
         list(&mut total, &network.aliases);
+        // The binding inserts the service name as an alias of every declared
+        // network unless a `container_name` replaced it or the document already
+        // listed the name.
+        if service.container_name.is_none()
+            && !network.aliases.iter().any(|alias| alias == service_name)
+        {
+            text(&mut total, service_name);
+        }
     }
     for config in &service.configs {
         text(&mut total, &config.source);
@@ -2102,6 +2147,44 @@ mod tests {
             "the generated name and the label map are both charged"
         );
         let error = bind(&source).expect_err("generated replica material");
+        assert_eq!(error.code(), "compose_runtime_limit");
+    }
+
+    #[test]
+    fn resolved_network_attachment_names_are_charged_before_replicas_materialize() {
+        // The service definition is tiny: one image and two short network keys.
+        // Each replica's attachment, however, carries the Engine name its
+        // declared `name:` resolves to. Charging the map key instead of that
+        // resolved name would let every replica clone a multi-megabyte string
+        // before the budget noticed.
+        let resolved = "n".repeat(1536 * 1024);
+        // The service's network list is sorted by key, and the primary-network
+        // label always carries the first entry's name, so the oversized name is
+        // declared under a key that sorts last: the label stays small and only
+        // the attachment's own resolved name can push the replica over.
+        let source = format!(
+            "name: demo\n\
+             networks:\n  front: {{}}\n  zback:\n    name: {resolved}\n\
+             services:\n  app:\n    image: alpine\n    scale: 12\n    networks: [front, zback]\n"
+        );
+        assert!(source.len() < crate::MAX_COMPOSE_SOURCE_BYTES);
+        let error = bind(&source).expect_err("resolved attachment names");
+        assert_eq!(error.code(), "compose_runtime_limit");
+    }
+
+    #[test]
+    fn resolved_volume_names_are_charged_before_replicas_materialize() {
+        // The same shape for a volume mount: the mount's bind string names the
+        // resolved Engine volume, not the key the service declared, and each
+        // replica copies that string into its spec.
+        let resolved = "v".repeat(1536 * 1024);
+        let source = format!(
+            "name: demo\n\
+             volumes:\n  data:\n    name: {resolved}\n\
+             services:\n  app:\n    image: alpine\n    scale: 12\n    volumes:\n      - \"data:/data\"\n"
+        );
+        assert!(source.len() < crate::MAX_COMPOSE_SOURCE_BYTES);
+        let error = bind(&source).expect_err("resolved volume names");
         assert_eq!(error.code(), "compose_runtime_limit");
     }
 

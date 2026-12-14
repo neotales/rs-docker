@@ -547,7 +547,12 @@ fn interpolate_document(
                     ));
                 }
                 None => match values.get(&resolved_key) {
-                    Some(value) => value.to_owned(),
+                    // The pass-through copies the injected value into the
+                    // resolved document, so it is charged against the same
+                    // cumulative budget an interpolation would be. Copying it
+                    // for free let a document of many pass-through variables
+                    // materialize the limit once per variable.
+                    Some(value) => take_interpolated(value, budget, &path)?,
                     None if policy.interpolation.missing == MissingVariablePolicy::Error => {
                         return Err(ComposeError::new(
                             "compose_missing_interpolation",

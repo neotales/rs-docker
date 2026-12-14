@@ -852,7 +852,7 @@ key/value pair, and a placement constraint or a restart action is a free-form
 string an operator writes. All four now report identity and shape — the size of
 each JSON-valued member, the count of labels, constraints, and preferences, the
 numbers of a restart policy, and a count of unmodelled members — and none of them
-renders the values. `Serialize` is untouched: `ndocker service inspect --json`,
+renders the values. `Serialize` is untouched: `service inspect --json` output,
 and any caller that serializes deliberately, sees the selected route's retained
 document, including `PreviousSpec` on the owned route. The
 redaction is only what `{:?}` puts into a panic message or a log line.
@@ -876,8 +876,8 @@ unversioned.
 
 **`status=true` is part of the contract, and it is facade-only.** Without it the
 daemon answers with `ServiceStatus: null` for every service, so `REPLICAS` in
-`ndocker service ls` has nothing to print and the `0/1` of a service whose image
-cannot be pulled is not derivable from its specification. The facade has always
+the `service ls` rendering has nothing to print and the `0/1` of a service whose
+image cannot be pulled is not derivable from its specification. The facade has always
 sent it; this change keeps it on the owned request rather than losing it with the
 generated path. `raw::service_list` deliberately does **not** send it: its
 contract is the filters-only request it has always sent, and a caller that wants
@@ -906,14 +906,14 @@ facade rejects.
 | A projection input of the wrong JSON type | rejected by the 1.53 models | rejected on the owned route |
 | A document carrying a protocol string outside the enumeration | rejected by the 1.53 models | rejected by the facade on the owned route; `raw::service_list` still accepts it |
 | `{:?}` on a returned `SwarmService` | rendered the generated route's subset | identity, counts, and sizes; retained values are withheld |
-| `ndocker service ls --json` | the generated route's subset | the owned document, including `Endpoint` and `PreviousSpec` |
+| `service ls --json` output | the generated route's subset | the owned document, including `Endpoint` and `PreviousSpec` |
 
 Release treatment: **not simply additive.** The public surface is unchanged —
 `list_services`, its option and result types, and its error projection keep their
 signatures — but behavior on a reachable endpoint differs: the request is
 versioned, unmodelled members and `PreviousSpec` are retained, `Spec.TaskTemplate`
 is the daemon's own JSON, a malformed answer is `ErrorKind::InvalidInput`, and
-`ndocker service ls --format json` carries the extra members. `ndocker stack ls`,
+`service ls --format json` carries the extra members. `stack ls`,
 `stack services`, and `stack ps` now read the same versioned route. The
 `status=true` query and the filter encoding callers could already observe are
 unchanged, and the former generated fallback was unchanged. The alpha release notes
@@ -1031,7 +1031,7 @@ body of unbounded size. The owned path rejects every status outside `200..=299`,
 including `101` and `304`, preserving the observed status and dropping the body
 unread.
 
-`update_node` is the write half of `ndocker node update`, `promote`, and
+`update_node` is the write half of `node update`, `promote`, and
 `demote`. Its body is the repository `NodeSpec` member for member: `Name`,
 `Labels`, `Role`, `Availability`, and every entry of `NodeSpec::additional`.
 When that specification came from the owned `inspect_node` route — the only
@@ -1086,7 +1086,7 @@ or `list_nodes` before deciding what to do.
 Node documents carry operator- and daemon-controlled metadata: node labels,
 `Description.Hostname`, engine labels and plugins, `Description.TLSInfo`, and the
 manager address. The returned value carries them, so `Serialize` output and
-`ndocker node inspect --json` are that metadata. `SwarmNode`, `NodeSpec`, and
+`node inspect --json` output are that metadata. `SwarmNode`, `NodeSpec`, and
 `NodeManagerStatus` gained hand-written `Debug` impls that report identity
 sizes, label counts, and unmodelled-member counts, and print no values;
 `NodeUpdateOptions` inherits the `NodeSpec` redaction through its derived
@@ -1126,8 +1126,8 @@ reconciliation before retry.
 - Any node-write status outside `200..=299`, including `101` and `304`, is a
   failure. The observed status is preserved, the message and every source are
   replaced with fixed withholding text, and the response body is not read.
-  `--raw-error` prints that fixed text rather than daemon words. The ndocker
-  node-write conflict diagnostic is classified from the status and uses generic
+  `--raw-error` prints that fixed text rather than daemon words. The node-write
+  conflict diagnostic is classified from the status and uses generic
   "resource conflict" wording; other Swarm operations keep their existing
   version-conflict meaning.
 - Both writes keep their unknown-outcome-on-cancellation contract.

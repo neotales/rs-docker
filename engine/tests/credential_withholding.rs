@@ -24,6 +24,23 @@ use neotales_docker::{
 const CANARY: &str = "canary-credential-withheld-9f2c1a4d-do-not-log-me";
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The fixed text a credentialed image stream substitutes for an in-band daemon
+/// error (`engine/src/streams.rs`, `CREDENTIALED_TRANSFER_WITHHELD`).
+const IN_BAND_WITHHELD: &str =
+    "registry transfer error text withheld because the request carries a registry credential";
+
+/// The fixed transport diagnostic for a credentialed pull stream
+/// (`engine/src/raw/mod.rs`, `WITHHELD_IN_BAND_MESSAGE`), as `Error`'s
+/// `Transport` arm renders it.
+const PULL_TRANSPORT_WITHHELD: &str =
+    "Docker transport error: in-band response text withheld for an authenticated forward proxy";
+
+/// The fixed transport diagnostic for registry authentication
+/// (`engine/src/raw/registry.rs`, `WITHHELD`), as `Error`'s `Transport` arm
+/// renders it.
+const REGISTRY_AUTH_WITHHELD: &str =
+    "Docker transport error: registry authentication response withheld";
+
 /// Reads a request head, which is all a pull or auth request sends before its
 /// answer.
 fn read_head(stream: &mut TcpStream) -> String {
@@ -110,9 +127,9 @@ async fn a_credentialed_pull_withholds_an_in_band_200_error_echo() {
         "the credentialed pull echoed the peer's in-band error: {error}"
     );
     assert!(!format!("{event:?}").contains(CANARY));
-    assert!(
-        error.contains("withheld"),
-        "the error must be replaced with the fixed withholding text: {error}"
+    assert_eq!(
+        error, IN_BAND_WITHHELD,
+        "the error must be the fixed withholding text"
     );
 
     server.join().expect("the fixture thread");
@@ -150,9 +167,10 @@ async fn a_credentialed_pull_withholds_a_transport_failure() {
         .expect("the transport failure is an item")
         .expect_err("an incomplete body is a transport error");
     assert_eq!(error.kind(), ErrorKind::Transport);
-    assert!(
-        error.to_string().contains("withheld"),
-        "the transport failure must be replaced with fixed withholding text: {error}"
+    assert_eq!(
+        error.to_string(),
+        PULL_TRANSPORT_WITHHELD,
+        "the transport failure must be the fixed withholding text"
     );
     assert!(!error.to_string().contains(CANARY), "{error}");
     assert!(!format!("{error:?}").contains(CANARY), "{error:?}");
@@ -225,9 +243,10 @@ async fn authenticate_registry_withholds_a_transport_failure() {
     .expect_err("a malformed chunked body is a transport error");
 
     assert_eq!(error.kind(), ErrorKind::Transport);
-    assert!(
-        error.to_string().contains("withheld"),
-        "the transport failure must be replaced with fixed withholding text: {error}"
+    assert_eq!(
+        error.to_string(),
+        REGISTRY_AUTH_WITHHELD,
+        "the transport failure must be the fixed withholding text"
     );
     assert!(!error.to_string().contains(CANARY), "{error}");
     assert!(!format!("{error:?}").contains(CANARY), "{error:?}");
