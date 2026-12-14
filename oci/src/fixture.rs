@@ -32,6 +32,7 @@ pub const FIXTURE_BLOB: &[u8] = b"neotales-oci-distribution deterministic fixtur
 
 /// Authentication policy enforced by a local fixture.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum FixtureAuth {
     /// Requests are accepted without credentials.
     Anonymous,
@@ -54,16 +55,25 @@ impl FixtureAuth {
     }
 
     /// Creates a basic-auth policy.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the credential is invalid: empty, oversized, containing a
+    /// control character, or carrying `:` in the Basic username.
     #[must_use]
     pub fn basic(username: impl Into<String>, password: impl Into<String>) -> Self {
-        Self::Basic(RegistryCredential::basic(username, password))
+        Self::Basic(
+            RegistryCredential::basic(username, password)
+                .expect("fixture basic credential must be valid"),
+        )
     }
 
     /// Creates a bearer-auth policy with a deterministic challenge.
     ///
     /// # Panics
     ///
-    /// Panics only if the crate's fixed challenge fixture is malformed.
+    /// Panics only if the supplied token is an invalid bearer credential or the
+    /// crate's fixed challenge fixture is malformed.
     #[must_use]
     pub fn bearer(token: impl Into<String>) -> Self {
         let challenge = parse_auth_challenge(
@@ -71,7 +81,8 @@ impl FixtureAuth {
         )
         .expect("constant fixture challenge must parse");
         Self::Bearer {
-            credential: RegistryCredential::bearer(token),
+            credential: RegistryCredential::bearer(token)
+                .expect("fixture bearer credential must be valid"),
             challenge,
         }
     }
@@ -119,6 +130,11 @@ impl fmt::Debug for FixtureAuth {
 }
 
 /// A bounded, deterministic registry fixture.
+///
+/// The fixture stores its state behind [`RefCell`], so one value is intentionally
+/// single-threaded and does **not** implement [`Sync`]: it is meant for
+/// deterministic tests, not to be shared across threads. [`Clone`] produces an
+/// independent copy with its own storage rather than a handle to shared state.
 #[derive(Clone)]
 pub struct LocalRegistryFixture {
     blobs: RefCell<BTreeMap<String, Vec<u8>>>,
@@ -219,12 +235,6 @@ impl LocalRegistryFixture {
             )
             .expect("fixture index seed");
         fixture
-    }
-
-    /// Alias for [`LocalRegistryFixture::deterministic`].
-    #[must_use]
-    pub fn fixture() -> Self {
-        Self::deterministic()
     }
 
     /// Returns the bearer challenge advertised by a protected fixture.
@@ -405,14 +415,14 @@ impl LocalRegistryFixture {
                 NegotiationError::UnsupportedMediaType(media_type.clone()),
             ));
         }
-        let digest = Digest::sha256(content);
+        let digest = digest_for_expected(reference.digest(), content);
         if let Some(expected) = reference.digest()
             && expected != &digest
         {
             return Err(FixtureError::DigestMismatch);
         }
         self.manifests.borrow_mut().insert(
-            manifest_key(&repository, &reference.reference().as_str()),
+            manifest_key(&repository, reference.reference().as_str()),
             StoredManifest {
                 content: content.to_vec(),
                 media_type: media_type.clone(),
@@ -470,7 +480,7 @@ impl FixtureSession<'_> {
         policy
             .check_size(content.len())
             .map_err(FixtureError::Transfer)?;
-        let actual = Digest::sha256(content);
+        let actual = digest_for_expected(expected_digest, content);
         if expected_digest.is_some_and(|expected| expected != &actual) {
             return Err(FixtureError::DigestMismatch);
         }
@@ -502,16 +512,17 @@ impl FixtureSession<'_> {
         policy
             .check_size(content.len())
             .map_err(FixtureError::Transfer)?;
-        let blob_policy = ContentPolicy::blob(policy.max_bytes())
-            .map_err(FixtureError::Negotiation)?
-            .without_digest_header();
-        let verified = blob_policy
-            .verify(Some("application/octet-stream"), None, content)
-            .map_err(FixtureError::from)?;
-        if verified.digest() != digest {
-            return Err(FixtureError::DigestMismatch);
-        }
-        Ok(verified)
+        // Verify with the digest's own algorithm, so a SHA-512-addressed blob
+        // is not rejected by a hard-coded SHA-256 comparison.
+        let blob_policy =
+            ContentPolicy::blob(policy.max_bytes()).map_err(FixtureError::Negotiation)?;
+        blob_policy
+            .verify(
+                Some("application/octet-stream"),
+                Some(digest.as_str()),
+                content,
+            )
+            .map_err(FixtureError::from)
     }
 
     /// Publishes a manifest or index under a tag or digest.
@@ -539,7 +550,7 @@ impl FixtureSession<'_> {
                 NegotiationError::UnsupportedMediaType(media_type.clone()),
             ));
         }
-        let digest = Digest::sha256(content);
+        let digest = digest_for_expected(reference.digest(), content);
         if reference
             .digest()
             .is_some_and(|expected| expected != &digest)
@@ -547,7 +558,7 @@ impl FixtureSession<'_> {
             return Err(FixtureError::DigestMismatch);
         }
         self.fixture.manifests.borrow_mut().insert(
-            manifest_key(&repository, &reference.reference().as_str()),
+            manifest_key(&repository, reference.reference().as_str()),
             StoredManifest {
                 content: content.to_vec(),
                 media_type: media_type.clone(),
@@ -574,7 +585,7 @@ impl FixtureSession<'_> {
         let repository = normalize_fixture_repository(repository)?;
         let reference = normalize_manifest_reference(&repository, reference)?;
         let manifests = self.fixture.manifests.borrow();
-        let key = manifest_key(&repository, &reference.reference().as_str());
+        let key = manifest_key(&repository, reference.reference().as_str());
         let stored = manifests
             .get(&key)
             .or_else(|| {
@@ -611,6 +622,7 @@ impl FixtureSession<'_> {
 
 /// Errors returned by the deterministic registry fixture.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum FixtureError {
     /// A repository or reference was invalid.
     Reference(ReferenceError),
@@ -671,7 +683,17 @@ impl fmt::Display for FixtureError {
     }
 }
 
-impl std::error::Error for FixtureError {}
+impl std::error::Error for FixtureError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Reference(error) => Some(error),
+            Self::Transfer(error) => Some(error),
+            Self::Negotiation(error) => Some(error),
+            Self::Credential(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<ReferenceError> for FixtureError {
     fn from(error: ReferenceError) -> Self {
@@ -717,17 +739,24 @@ fn manifest_key(repository: &str, reference: &str) -> String {
     format!("{repository}\u{0000}{reference}")
 }
 
-/// Alias emphasizing that the fixture is a local registry rather than an
-/// Engine daemon.
-pub type RegistryFixture = LocalRegistryFixture;
-/// Alias for the bounded fixture session.
-pub type LocalRegistrySession<'a> = FixtureSession<'a>;
+/// Hashes `content` with the expected digest's algorithm, defaulting to
+/// SHA-256 for an unordered upload.
+fn digest_for_expected(expected: Option<&Digest>, content: &[u8]) -> Digest {
+    expected.map_or_else(
+        || Digest::sha256(content),
+        |expected| Digest::compute(expected.algorithm(), content),
+    )
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{FIXTURE_BLOB, FIXTURE_REPOSITORY, FIXTURE_TAG, FixtureAuth, LocalRegistryFixture};
+    use super::{
+        FIXTURE_BLOB, FIXTURE_REPOSITORY, FIXTURE_TAG, FixtureAuth, FixtureError,
+        LocalRegistryFixture,
+    };
     use crate::{
         auth::RegistryCredential,
+        digest::{Digest, DigestAlgorithm},
         negotiation::{MediaType, OCI_IMAGE_MANIFEST},
         transfer::TransferPolicy,
     };
@@ -767,9 +796,66 @@ mod tests {
                 .is_err()
         );
         fixture
-            .session(Some(RegistryCredential::basic("alice", "fixture-password")))
+            .session(Some(
+                RegistryCredential::basic("alice", "fixture-password").expect("credential"),
+            ))
             .put_blob(FIXTURE_REPOSITORY, b"payload", None, policy)
             .expect("authorized upload");
+    }
+
+    #[test]
+    fn sha512_digests_round_trip_through_the_fixture() {
+        let fixture = LocalRegistryFixture::new();
+        let body = b"sha512 payload";
+        let digest = Digest::compute(DigestAlgorithm::Sha512, body);
+        let receipt = fixture
+            .put_blob(
+                FIXTURE_REPOSITORY,
+                body,
+                Some(&digest),
+                TransferPolicy::bounded(),
+            )
+            .expect("sha512 upload");
+        assert_eq!(receipt.digest(), &digest);
+        assert_eq!(receipt.digest().algorithm(), DigestAlgorithm::Sha512);
+
+        let loaded = fixture
+            .get_blob(FIXTURE_REPOSITORY, &digest, TransferPolicy::bounded())
+            .expect("sha512 download");
+        assert_eq!(loaded.content(), body);
+        assert_eq!(loaded.digest(), &digest);
+
+        let media_type = MediaType::constant(OCI_IMAGE_MANIFEST);
+        let manifest = fixture
+            .put_manifest(
+                FIXTURE_REPOSITORY,
+                digest.as_str(),
+                body,
+                &media_type,
+                TransferPolicy::bounded(),
+            )
+            .expect("sha512 manifest upload");
+        assert_eq!(manifest.digest(), &digest);
+        let loaded = fixture
+            .get_manifest(
+                FIXTURE_REPOSITORY,
+                digest.as_str(),
+                &[media_type],
+                TransferPolicy::bounded(),
+            )
+            .expect("sha512 manifest download");
+        assert_eq!(loaded.digest(), &digest);
+
+        let wrong = Digest::compute(DigestAlgorithm::Sha512, b"other");
+        assert_eq!(
+            fixture.put_blob(
+                FIXTURE_REPOSITORY,
+                body,
+                Some(&wrong),
+                TransferPolicy::bounded()
+            ),
+            Err(FixtureError::DigestMismatch)
+        );
     }
 
     #[test]

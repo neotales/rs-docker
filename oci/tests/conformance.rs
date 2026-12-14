@@ -11,9 +11,10 @@
 #![allow(missing_docs)]
 
 use neotales_oci_distribution::{
-    AuthChallenge, ContentPolicy, Digest, FixtureAuth, LocalRegistryFixture, MediaType,
-    OCI_IMAGE_INDEX, OCI_IMAGE_MANIFEST, ReferenceError, RegistryCredential, RegistryEndpoint,
-    RegistryReference, TransferPolicy, deterministic_fixture, redact_sensitive_text,
+    AuthChallenge, ContentPolicy, Digest, DigestAlgorithm, FixtureAuth, LocalRegistryFixture,
+    MediaType, OCI_IMAGE_INDEX, OCI_IMAGE_MANIFEST, ReferenceError, RegistryCredential,
+    RegistryEndpoint, RegistryReference, RegistryScheme, TransferPolicy, deterministic_fixture,
+    redact_sensitive_text,
 };
 
 #[test]
@@ -121,9 +122,108 @@ fn fixture_keeps_auth_secrets_out_of_diagnostics() {
 
     let basic = LocalRegistryFixture::with_auth(FixtureAuth::basic("alice", "fixture-password"));
     basic
-        .session(Some(RegistryCredential::basic("alice", "fixture-password")))
+        .session(Some(
+            RegistryCredential::basic("alice", "fixture-password").expect("credential"),
+        ))
         .put_blob("team/app", b"payload", None, TransferPolicy::bounded())
         .expect("authorized upload");
+}
+
+#[test]
+fn relaxed_digest_policy_still_rejects_supplied_bad_headers() {
+    let body = b"{}";
+    let policy = ContentPolicy::default().without_digest_header();
+    let digest = Digest::sha256(body);
+
+    assert!(policy.verify(Some(OCI_IMAGE_MANIFEST), None, body).is_ok());
+    assert!(
+        policy
+            .verify(Some(OCI_IMAGE_MANIFEST), Some(digest.as_str()), body)
+            .is_ok()
+    );
+    assert!(
+        policy
+            .verify(Some(OCI_IMAGE_MANIFEST), Some("sha256:bad"), body)
+            .is_err()
+    );
+    let wrong = Digest::sha256(b"other");
+    assert!(
+        policy
+            .verify(Some(OCI_IMAGE_MANIFEST), Some(wrong.as_str()), body)
+            .is_err()
+    );
+}
+
+#[test]
+fn typed_digest_verification_rejects_the_wrong_expected_digest() {
+    let body = b"{}";
+    let policy = ContentPolicy::default();
+    let digest = Digest::sha256(body);
+    assert!(
+        policy
+            .verify_with_digest(
+                Some(OCI_IMAGE_MANIFEST),
+                &digest,
+                Some(digest.as_str()),
+                body
+            )
+            .is_ok()
+    );
+    let wrong = Digest::sha256(b"other");
+    assert!(
+        policy
+            .verify_with_digest(
+                Some(OCI_IMAGE_MANIFEST),
+                &wrong,
+                Some(digest.as_str()),
+                body
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn sha512_fixture_round_trip_uses_the_expected_algorithm() {
+    let fixture = LocalRegistryFixture::new();
+    let body = b"sha512 conformance payload";
+    let digest = Digest::compute(DigestAlgorithm::Sha512, body);
+    let receipt = fixture
+        .put_blob("team/app", body, Some(&digest), TransferPolicy::bounded())
+        .expect("sha512 upload");
+    assert_eq!(receipt.digest().algorithm(), DigestAlgorithm::Sha512);
+    let loaded = fixture
+        .get_blob("team/app", &digest, TransferPolicy::bounded())
+        .expect("sha512 download");
+    assert_eq!(loaded.content(), body);
+    assert_eq!(loaded.digest(), &digest);
+}
+
+#[test]
+fn hostile_endpoints_and_at_suffixes_are_rejected() {
+    assert!(RegistryEndpoint::parse("https://registry.example/a/../b").is_err());
+    assert!(RegistryEndpoint::parse("https://registry.example/%2e%2e/b").is_err());
+    assert!(RegistryEndpoint::from_parts(RegistryScheme::Https, "evil?x", None, "").is_err());
+    assert!(RegistryEndpoint::from_parts(RegistryScheme::Https, "evil:5000", None, "").is_err());
+    assert!(RegistryReference::parse("registry.example/team/app@latest").is_err());
+    assert!(RegistryReference::parse("registry.example/team/app@sha256:bad").is_err());
+}
+
+#[test]
+fn verified_content_and_redaction_keep_canaries_out_of_diagnostics() {
+    let body = b"manifest-secret-canary";
+    let digest = Digest::sha256(body);
+    let verified = ContentPolicy::default()
+        .verify(Some(OCI_IMAGE_MANIFEST), Some(digest.as_str()), body)
+        .expect("verified");
+    let debug = format!("{verified:?}");
+    assert!(!debug.contains("manifest-secret-canary"));
+    assert!(debug.contains("body_len"));
+
+    for input in [r#"token: "quoted secret""#, r#"{"token": unquoted-secret}"#] {
+        let redacted = redact_sensitive_text(input);
+        assert!(!redacted.contains("quoted secret"));
+        assert!(!redacted.contains("unquoted-secret"));
+    }
 }
 
 #[test]

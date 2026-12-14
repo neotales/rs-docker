@@ -15,6 +15,15 @@ pub const DOCKER_MANIFEST_LIST: &str = "application/vnd.docker.distribution.mani
 /// OCI artifact manifest media type used by artifact-oriented clients.
 pub const OCI_ARTIFACT_MANIFEST: &str = "application/vnd.oci.artifact.manifest.v1+json";
 
+/// Maximum accepted length of a media type, including parameters.
+const MAX_MEDIA_TYPE_LEN: usize = 256;
+/// Maximum accepted number of parameters on one media type.
+const MAX_MEDIA_TYPE_PARAMETERS: usize = 8;
+/// Maximum accepted length of an `Accept` header.
+const MAX_ACCEPT_HEADER_LEN: usize = 8 * 1024;
+/// Maximum accepted number of `Accept` ranges.
+const MAX_ACCEPT_ENTRIES: usize = 128;
+
 /// A validated media type or media-range token.
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct MediaType(String);
@@ -24,10 +33,14 @@ impl MediaType {
     ///
     /// # Errors
     ///
-    /// Returns [`NegotiationError::InvalidMediaType`] for malformed input.
+    /// Returns [`NegotiationError::InvalidMediaType`] for malformed input or
+    /// input that exceeds the crate's fixed length and parameter bounds.
     pub fn parse(value: &str) -> Result<Self, NegotiationError> {
         let value = value.trim();
-        if value.is_empty() || value.bytes().any(|byte| byte.is_ascii_control()) {
+        if value.is_empty()
+            || value.len() > MAX_MEDIA_TYPE_LEN
+            || value.bytes().any(|byte| byte.is_ascii_control())
+        {
             return Err(NegotiationError::InvalidMediaType);
         }
         let mut parts = value.split(';');
@@ -43,7 +56,12 @@ impl MediaType {
             type_name.to_ascii_lowercase(),
             subtype.to_ascii_lowercase()
         );
+        let mut parameter_count = 0;
         for parameter in parts {
+            parameter_count += 1;
+            if parameter_count > MAX_MEDIA_TYPE_PARAMETERS {
+                return Err(NegotiationError::InputTooLarge);
+            }
             let parameter = parameter.trim();
             if parameter.is_empty() {
                 return Err(NegotiationError::InvalidMediaType);
@@ -55,6 +73,7 @@ impl MediaType {
             let value = value.trim().trim_matches('"');
             if !valid_token(key)
                 || value.is_empty()
+                || value.len() > MAX_MEDIA_TYPE_LEN
                 || value.bytes().any(|byte| byte.is_ascii_control())
             {
                 return Err(NegotiationError::InvalidMediaType);
@@ -93,6 +112,21 @@ impl MediaType {
     #[must_use]
     pub fn is_exact(&self) -> bool {
         self.essence() != "*/*" && !self.essence().ends_with("/*")
+    }
+
+    /// Returns the RFC 7231 media-range specificity.
+    ///
+    /// `2` is an exact `type/subtype`, `1` is `type/*`, and `0` is `*/*`.
+    #[must_use]
+    pub fn specificity(&self) -> u8 {
+        let (type_name, subtype) = self.essence().split_once('/').unwrap_or_default();
+        if type_name == "*" {
+            0
+        } else if subtype == "*" {
+            1
+        } else {
+            2
+        }
     }
 
     /// Returns whether this media range matches `candidate`.
@@ -187,10 +221,13 @@ pub struct AcceptHeader {
 impl AcceptHeader {
     /// Parses an `Accept` header, retaining caller order for deterministic ties.
     ///
+    /// Only the `q` parameter is understood here; any other parameter is
+    /// rejected explicitly rather than silently discarded.
+    ///
     /// # Errors
     ///
-    /// Returns an error for an empty header, malformed media range, or invalid
-    /// quality value.
+    /// Returns an error for an empty header, malformed media range, invalid
+    /// quality value, unsupported parameter, or input over the fixed bounds.
     pub fn parse(value: &str) -> Result<Self, NegotiationError> {
         if value.trim().is_empty()
             || value
@@ -199,26 +236,37 @@ impl AcceptHeader {
         {
             return Err(NegotiationError::EmptyAcceptHeader);
         }
+        if value.len() > MAX_ACCEPT_HEADER_LEN {
+            return Err(NegotiationError::InputTooLarge);
+        }
         let mut entries = Vec::new();
         for raw_entry in split_header_parts(value) {
             let raw_entry = raw_entry.trim();
             if raw_entry.is_empty() {
                 continue;
             }
+            if entries.len() == MAX_ACCEPT_ENTRIES {
+                return Err(NegotiationError::InputTooLarge);
+            }
             let mut pieces = raw_entry.split(';');
             let media_type = MediaType::parse(pieces.next().unwrap_or_default())?;
-            let mut quality = 1_000;
+            let mut quality = None;
             for parameter in pieces {
                 let (key, value) = parameter
                     .split_once('=')
                     .ok_or(NegotiationError::InvalidQuality)?;
                 if key.trim().eq_ignore_ascii_case("q") {
-                    quality = parse_quality(value.trim())?;
+                    if quality.is_some() {
+                        return Err(NegotiationError::InvalidQuality);
+                    }
+                    quality = Some(parse_quality(value.trim())?);
+                } else {
+                    return Err(NegotiationError::UnsupportedParameter);
                 }
             }
             entries.push(AcceptEntry {
                 media_type,
-                quality,
+                quality: quality.unwrap_or(1_000),
             });
         }
         if entries.is_empty() {
@@ -256,19 +304,28 @@ impl AcceptHeader {
     }
 
     /// Selects the best matching entry for a response media type.
+    ///
+    /// Selection follows RFC 7231 precedence: the most specific matching
+    /// media range decides first (`type/subtype` > `type/*` > `*/*`), and only
+    /// then does the highest quality win. An explicit `q=0` exact match
+    /// therefore excludes a response even when a broader wildcard has `q=1`.
+    /// Returns `None` when the effective quality is zero.
     #[must_use]
     pub fn negotiate(&self, response: &MediaType) -> Option<&AcceptEntry> {
-        let mut selected = None;
+        let mut selected: Option<&AcceptEntry> = None;
         for entry in self
             .entries
             .iter()
-            .filter(|entry| entry.quality > 0 && entry.media_type.matches(response))
+            .filter(|entry| entry.media_type.matches(response))
         {
-            if selected.is_none_or(|current: &AcceptEntry| entry.quality > current.quality) {
+            let rank = (entry.media_type.specificity(), entry.quality);
+            if selected
+                .is_none_or(|current| rank > (current.media_type.specificity(), current.quality))
+            {
                 selected = Some(entry);
             }
         }
-        selected
+        selected.filter(|entry| entry.quality > 0)
     }
 }
 
@@ -368,7 +425,12 @@ impl ContentPolicy {
         Ok(self)
     }
 
-    /// Allows a computed digest when a registry omits `Docker-Content-Digest`.
+    /// Allows a computed digest only when a registry omits
+    /// `Docker-Content-Digest`.
+    ///
+    /// This relaxes presence, not verification: if the header is supplied it is
+    /// always parsed and checked against the body, so a malformed or mismatched
+    /// header still fails closed.
     #[must_use]
     pub const fn without_digest_header(mut self) -> Self {
         self.require_digest_header = false;
@@ -405,6 +467,70 @@ impl ContentPolicy {
         docker_content_digest: Option<&str>,
         content: &[u8],
     ) -> Result<VerifiedContent, NegotiationError> {
+        let response_type = self.check_response(content_type, content)?;
+        let digest = if let Some(header) = docker_content_digest {
+            let advertised = Digest::parse(header).map_err(NegotiationError::InvalidDigest)?;
+            if !advertised.matches(content) {
+                return Err(NegotiationError::DigestMismatch);
+            }
+            advertised
+        } else {
+            if self.require_digest_header {
+                return Err(NegotiationError::MissingDigestHeader);
+            }
+            Digest::sha256(content)
+        };
+        Ok(VerifiedContent {
+            content: content.to_vec(),
+            media_type: response_type,
+            digest,
+        })
+    }
+
+    /// Verifies a response against an expected typed digest.
+    ///
+    /// The header, when present, must parse and equal `expected`; the body must
+    /// hash to `expected` regardless. An absent header is accepted only when
+    /// this policy was relaxed with [`ContentPolicy::without_digest_header`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same policy errors as [`ContentPolicy::verify`].
+    pub fn verify_with_digest(
+        &self,
+        content_type: Option<&str>,
+        expected: &Digest,
+        docker_content_digest: Option<&str>,
+        content: &[u8],
+    ) -> Result<VerifiedContent, NegotiationError> {
+        let response_type = self.check_response(content_type, content)?;
+        match docker_content_digest {
+            Some(header) => {
+                let advertised = Digest::parse(header).map_err(NegotiationError::InvalidDigest)?;
+                if advertised != *expected {
+                    return Err(NegotiationError::DigestMismatch);
+                }
+            }
+            None if self.require_digest_header => {
+                return Err(NegotiationError::MissingDigestHeader);
+            }
+            None => {}
+        }
+        expected
+            .verify(content)
+            .map_err(|_| NegotiationError::DigestMismatch)?;
+        Ok(VerifiedContent {
+            content: content.to_vec(),
+            media_type: response_type,
+            digest: expected.clone(),
+        })
+    }
+
+    fn check_response(
+        &self,
+        content_type: Option<&str>,
+        content: &[u8],
+    ) -> Result<MediaType, NegotiationError> {
         if content.len() > self.max_bytes {
             return Err(NegotiationError::ResponseTooLarge {
                 actual: content.len(),
@@ -420,44 +546,31 @@ impl ContentPolicy {
         {
             return Err(NegotiationError::UnsupportedMediaType(response_type));
         }
-        let digest = if self.require_digest_header {
-            let header = docker_content_digest.ok_or(NegotiationError::MissingDigestHeader)?;
-            let advertised = Digest::parse(header).map_err(NegotiationError::InvalidDigest)?;
-            if !advertised.matches(content) {
-                return Err(NegotiationError::DigestMismatch);
-            }
-            advertised
-        } else {
-            Digest::sha256(content)
-        };
-        Ok(VerifiedContent {
-            content: content.to_vec(),
-            media_type: response_type,
-            digest,
-        })
-    }
-
-    /// Verifies a response using an already parsed digest header.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same policy errors as [`ContentPolicy::verify`].
-    pub fn verify_with_digest(
-        &self,
-        content_type: Option<&str>,
-        docker_content_digest: Option<&str>,
-        content: &[u8],
-    ) -> Result<VerifiedContent, NegotiationError> {
-        self.verify(content_type, docker_content_digest, content)
+        Ok(response_type)
     }
 }
 
 /// Content that passed media-type, size, and digest checks.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `Debug` deliberately reports only the media type, digest, and body length:
+/// the verified bytes may themselves be secret-bearing, so they are never
+/// written into a diagnostic.
+#[derive(Clone, Eq, PartialEq)]
 pub struct VerifiedContent {
     content: Vec<u8>,
     media_type: MediaType,
     digest: Digest,
+}
+
+impl fmt::Debug for VerifiedContent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerifiedContent")
+            .field("media_type", &self.media_type)
+            .field("digest", &self.digest)
+            .field("body_len", &self.content.len())
+            .finish()
+    }
 }
 
 impl VerifiedContent {
@@ -500,13 +613,18 @@ impl VerifiedContent {
 
 /// Errors returned by media-type and content policy checks.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum NegotiationError {
     /// A media type was empty, malformed, or contained a control character.
     InvalidMediaType,
     /// An `Accept` header had no usable entries.
     EmptyAcceptHeader,
-    /// A quality value was outside `0.0..=1.0` or malformed.
+    /// A quality value was outside `0.000..=1.000` or malformed.
     InvalidQuality,
+    /// An `Accept` entry carried a parameter other than `q`.
+    UnsupportedParameter,
+    /// An `Accept` header, media type, or parameter list exceeded its bound.
+    InputTooLarge,
     /// The same media type was listed more than once.
     DuplicateMediaType,
     /// A configured transfer limit was zero.
@@ -538,6 +656,12 @@ impl fmt::Display for NegotiationError {
                 formatter.write_str("content negotiation has no accepted media types")
             }
             Self::InvalidQuality => formatter.write_str("content negotiation quality is invalid"),
+            Self::UnsupportedParameter => {
+                formatter.write_str("content negotiation parameter is not supported")
+            }
+            Self::InputTooLarge => {
+                formatter.write_str("content negotiation input exceeds its bound")
+            }
             Self::DuplicateMediaType => {
                 formatter.write_str("content negotiation contains duplicate media types")
             }
@@ -566,13 +690,14 @@ impl fmt::Display for NegotiationError {
     }
 }
 
-impl std::error::Error for NegotiationError {}
-
-/// Backwards-compatible descriptive alias for callers that prefer the longer
-/// registry terminology.
-pub type ContentNegotiation = ContentPolicy;
-/// Alias for the manifest-specific policy name.
-pub type ManifestContentPolicy = ContentPolicy;
+impl std::error::Error for NegotiationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidDigest(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 fn default_manifest_media_types() -> Vec<MediaType> {
     [
@@ -615,38 +740,38 @@ fn valid_subtype(value: &str) -> bool {
     valid_token(value)
 }
 
+/// Parses an RFC 7231 `qvalue` into thousandths.
+///
+/// Grammar: `("0" ["." 0*3DIGIT]) / ("1" ["." 0*3("0")])`. A leading plus or
+/// minus, a leading zero (`01`), more than three fractional digits, and any
+/// value above `1.000` are all rejected.
 fn parse_quality(value: &str) -> Result<u16, NegotiationError> {
-    if value.is_empty()
-        || value
-            .bytes()
-            .any(|byte| !byte.is_ascii_digit() && byte != b'.')
-    {
+    let (whole, fraction) = match value.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (value, None),
+    };
+    if whole != "0" && whole != "1" {
         return Err(NegotiationError::InvalidQuality);
     }
-    let mut parts = value.split('.');
-    let whole = parts.next().ok_or(NegotiationError::InvalidQuality)?;
-    let fraction = parts.next().unwrap_or("0");
-    if parts.next().is_some() || whole.is_empty() || fraction.len() > 3 {
-        return Err(NegotiationError::InvalidQuality);
-    }
-    let whole_value: u16 = whole
-        .parse()
-        .map_err(|_| NegotiationError::InvalidQuality)?;
-    if whole_value > 1 {
-        return Err(NegotiationError::InvalidQuality);
-    }
-    let mut fraction_value = 0_u16;
-    for (index, byte) in fraction.bytes().enumerate() {
-        let digit = u16::from(byte - b'0');
-        fraction_value = fraction_value * 10 + digit;
-        if index >= 3 {
+    let mut thousandths = 0_u16;
+    if let Some(fraction) = fraction {
+        if fraction.len() > 3 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(NegotiationError::InvalidQuality);
         }
+        for byte in fraction.bytes() {
+            thousandths = thousandths * 10 + u16::from(byte - b'0');
+        }
+        for _ in fraction.len()..3 {
+            thousandths *= 10;
+        }
     }
-    for _ in fraction.len()..3 {
-        fraction_value *= 10;
+    if whole == "1" {
+        if thousandths != 0 {
+            return Err(NegotiationError::InvalidQuality);
+        }
+        return Ok(1_000);
     }
-    Ok(whole_value * 1_000 + fraction_value)
+    Ok(thousandths)
 }
 
 fn split_header_parts(value: &str) -> Vec<&str> {
@@ -672,7 +797,10 @@ fn split_header_parts(value: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContentPolicy, MediaType, OCI_IMAGE_INDEX, OCI_IMAGE_MANIFEST};
+    use super::{
+        AcceptHeader, ContentPolicy, Digest, MAX_ACCEPT_ENTRIES, MAX_ACCEPT_HEADER_LEN, MediaType,
+        NegotiationError, OCI_IMAGE_INDEX, OCI_IMAGE_MANIFEST,
+    };
 
     #[test]
     fn renders_explicit_accept_header() {
@@ -700,6 +828,171 @@ mod tests {
             .expect("verified content");
         assert_eq!(content.content(), body);
         assert_eq!(content.digest(), &digest);
+    }
+
+    #[test]
+    fn relaxed_digest_header_still_verifies_when_present() {
+        let policy = ContentPolicy::default().without_digest_header();
+        let body = b"{}";
+        let digest = super::Digest::sha256(body);
+
+        let computed = policy
+            .verify(Some(OCI_IMAGE_MANIFEST), None, body)
+            .expect("absent header");
+        assert_eq!(computed.digest(), &digest);
+
+        assert!(matches!(
+            policy.verify(Some(OCI_IMAGE_MANIFEST), Some("sha256:bad"), body),
+            Err(NegotiationError::InvalidDigest(_))
+        ));
+        let wrong = super::Digest::sha256(b"other");
+        assert_eq!(
+            policy.verify(Some(OCI_IMAGE_MANIFEST), Some(wrong.as_str()), body),
+            Err(NegotiationError::DigestMismatch)
+        );
+        assert!(
+            policy
+                .verify(Some(OCI_IMAGE_MANIFEST), Some(digest.as_str()), body)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn verify_with_digest_enforces_the_typed_digest() {
+        let policy = ContentPolicy::default();
+        let body = b"{}";
+        let digest = Digest::sha256(body);
+        assert!(
+            policy
+                .verify_with_digest(
+                    Some(OCI_IMAGE_MANIFEST),
+                    &digest,
+                    Some(digest.as_str()),
+                    body
+                )
+                .is_ok()
+        );
+
+        let wrong = Digest::sha256(b"other");
+        assert_eq!(
+            policy.verify_with_digest(
+                Some(OCI_IMAGE_MANIFEST),
+                &wrong,
+                Some(digest.as_str()),
+                body
+            ),
+            Err(NegotiationError::DigestMismatch)
+        );
+        assert!(matches!(
+            policy.verify_with_digest(Some(OCI_IMAGE_MANIFEST), &digest, None, body),
+            Err(NegotiationError::MissingDigestHeader)
+        ));
+        let relaxed = policy.clone().without_digest_header();
+        assert!(
+            relaxed
+                .verify_with_digest(Some(OCI_IMAGE_MANIFEST), &digest, None, body)
+                .is_ok()
+        );
+        assert!(matches!(
+            relaxed.verify_with_digest(Some(OCI_IMAGE_MANIFEST), &digest, Some("sha256:bad"), body),
+            Err(NegotiationError::InvalidDigest(_))
+        ));
+    }
+
+    #[test]
+    fn quality_grammar_is_strict() {
+        for valid in ["0", "0.", "0.5", "0.500", "0.005", "1", "1.", "1.000"] {
+            assert!(
+                AcceptHeader::parse(&format!("{OCI_IMAGE_MANIFEST};q={valid}")).is_ok(),
+                "expected {valid} to parse"
+            );
+        }
+        for invalid in [
+            "1.001", "2", "01", ".5", "-0.1", "+0.5", "0.1234", "1.1", "",
+        ] {
+            assert!(
+                AcceptHeader::parse(&format!("{OCI_IMAGE_MANIFEST};q={invalid}")).is_err(),
+                "expected {invalid} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn specificity_precedes_quality_and_honors_q_zero() {
+        let manifest = MediaType::constant(OCI_IMAGE_MANIFEST);
+
+        let excluded =
+            AcceptHeader::parse(&format!("{OCI_IMAGE_MANIFEST};q=0, */*;q=1")).expect("header");
+        assert!(excluded.negotiate(&manifest).is_none());
+
+        let exact_wins =
+            AcceptHeader::parse(&format!("{OCI_IMAGE_MANIFEST};q=0.5, */*;q=1")).expect("header");
+        assert_eq!(
+            exact_wins
+                .negotiate(&manifest)
+                .map(super::AcceptEntry::quality),
+            Some(500)
+        );
+
+        let type_wildcard = AcceptHeader::parse("application/*;q=0.7, */*;q=1").expect("header");
+        assert_eq!(
+            type_wildcard
+                .negotiate(&manifest)
+                .map(super::AcceptEntry::quality),
+            Some(700)
+        );
+
+        let wildcard_only = AcceptHeader::parse("*/*;q=0").expect("header");
+        assert!(wildcard_only.negotiate(&manifest).is_none());
+    }
+
+    #[test]
+    fn rejects_unsupported_parameters_and_oversized_input() {
+        assert_eq!(
+            AcceptHeader::parse(&format!("{OCI_IMAGE_MANIFEST};level=1")),
+            Err(NegotiationError::UnsupportedParameter)
+        );
+
+        let mut too_many = String::new();
+        for _ in 0..=MAX_ACCEPT_ENTRIES {
+            too_many.push_str(OCI_IMAGE_MANIFEST);
+            too_many.push(',');
+        }
+        assert_eq!(
+            AcceptHeader::parse(&too_many),
+            Err(NegotiationError::InputTooLarge)
+        );
+
+        let oversized = format!("{OCI_IMAGE_MANIFEST}{}", "a".repeat(MAX_ACCEPT_HEADER_LEN));
+        assert_eq!(
+            AcceptHeader::parse(&oversized),
+            Err(NegotiationError::InputTooLarge)
+        );
+
+        let mut many_parameters = String::from("application/octet-stream");
+        for _ in 0..=super::MAX_MEDIA_TYPE_PARAMETERS {
+            many_parameters.push_str(";a=b");
+        }
+        assert_eq!(
+            MediaType::parse(&many_parameters),
+            Err(NegotiationError::InputTooLarge)
+        );
+    }
+
+    #[test]
+    fn debug_never_dumps_verified_body_bytes() {
+        let policy = ContentPolicy::default()
+            .with_max_bytes(1024)
+            .expect("limit");
+        let body = b"super-secret-body-bytes";
+        let digest = Digest::sha256(body);
+        let verified = policy
+            .verify(Some(OCI_IMAGE_MANIFEST), Some(digest.as_str()), body)
+            .expect("verified");
+        let debug = format!("{verified:?}");
+        assert!(!debug.contains("super-secret-body-bytes"));
+        assert!(debug.contains("body_len"));
+        assert!(debug.contains(&digest.to_string()));
     }
 
     #[test]

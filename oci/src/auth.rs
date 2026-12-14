@@ -8,15 +8,27 @@
 use std::{collections::BTreeMap, fmt};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use url::Url;
+use sha2::{Digest as ShaDigest, Sha256};
+use url::{Host, Url};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::reference::{ReferenceError, normalize_registry};
 
 const REDACTED: &str = "[REDACTED]";
+/// Maximum accepted length of one credential component.
+const MAX_CREDENTIAL_BYTES: usize = 8 * 1024;
+/// Maximum accepted length of a `WWW-Authenticate` header value.
+const MAX_CHALLENGE_HEADER_BYTES: usize = 8 * 1024;
+/// Maximum accepted number of challenges in one header value.
+const MAX_CHALLENGES: usize = 16;
+/// Maximum accepted number of parameters on one challenge.
+const MAX_CHALLENGE_PARAMETERS: usize = 16;
+/// Maximum accepted length of one challenge parameter value.
+const MAX_CHALLENGE_PARAMETER_BYTES: usize = 2 * 1024;
 
 /// The HTTP authentication scheme used by a registry credential.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
 pub enum CredentialScheme {
     /// RFC 7617-style username/password authentication.
     Basic,
@@ -84,33 +96,14 @@ pub struct RegistryCredential {
 }
 
 impl RegistryCredential {
-    /// Creates username/password credentials.
-    #[must_use]
-    pub fn basic(username: impl Into<String>, password: impl Into<String>) -> Self {
-        Self {
-            scheme: CredentialScheme::Basic,
-            username: Some(username.into()),
-            secret: SecretValue::new(password.into()),
-        }
-    }
-
-    /// Creates bearer-token credentials.
-    #[must_use]
-    pub fn bearer(token: impl Into<String>) -> Self {
-        Self {
-            scheme: CredentialScheme::Bearer,
-            username: None,
-            secret: SecretValue::new(token.into()),
-        }
-    }
-
     /// Validates and creates username/password credentials.
     ///
     /// # Errors
     ///
-    /// Returns [`CredentialError::InvalidCredential`] for empty or control-
-    /// character-bearing values.
-    pub fn try_basic(
+    /// Returns [`CredentialError::InvalidCredential`] when the username or
+    /// password is empty, exceeds the fixed bound, contains a control character
+    /// (including `\r`, `\n`, and `\0`), or when the username contains `:`.
+    pub fn basic(
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Result<Self, CredentialError> {
@@ -118,58 +111,103 @@ impl RegistryCredential {
         let password = password.into();
         if username.is_empty()
             || password.is_empty()
+            || username.len() > MAX_CREDENTIAL_BYTES
+            || password.len() > MAX_CREDENTIAL_BYTES
+            || username.contains(':')
             || contains_control(&username)
             || contains_control(&password)
         {
             return Err(CredentialError::InvalidCredential);
         }
-        Ok(Self::basic(username, password))
+        Ok(Self {
+            scheme: CredentialScheme::Basic,
+            username: Some(username),
+            secret: SecretValue::new(password),
+        })
     }
 
     /// Validates and creates bearer-token credentials.
     ///
     /// # Errors
     ///
-    /// Returns [`CredentialError::InvalidCredential`] for an empty token or
-    /// one containing whitespace/control characters.
-    pub fn try_bearer(token: impl Into<String>) -> Result<Self, CredentialError> {
+    /// Returns [`CredentialError::InvalidCredential`] when the token is empty,
+    /// exceeds the fixed bound, or contains whitespace or a control character
+    /// (which would allow header injection).
+    pub fn bearer(token: impl Into<String>) -> Result<Self, CredentialError> {
         let token = token.into();
         if token.is_empty()
+            || token.len() > MAX_CREDENTIAL_BYTES
             || token
                 .bytes()
                 .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
         {
             return Err(CredentialError::InvalidCredential);
         }
-        Ok(Self::bearer(token))
+        Ok(Self {
+            scheme: CredentialScheme::Bearer,
+            username: None,
+            secret: SecretValue::new(token),
+        })
+    }
+
+    /// Alias for [`RegistryCredential::basic`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`RegistryCredential::basic`].
+    pub fn try_basic(
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Result<Self, CredentialError> {
+        Self::basic(username, password)
+    }
+
+    /// Alias for [`RegistryCredential::bearer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`RegistryCredential::bearer`].
+    pub fn try_bearer(token: impl Into<String>) -> Result<Self, CredentialError> {
+        Self::bearer(token)
     }
 
     /// Parses one `Authorization` header value.
     ///
+    /// The decoded Basic credentials are zeroized after the validated
+    /// constructor copies them into the credential.
+    ///
     /// # Errors
     ///
-    /// Returns an error for malformed, unsupported, or empty authorization
-    /// values.
+    /// Returns an error for malformed, unsupported, oversized, or empty
+    /// authorization values.
     pub fn from_authorization(value: &str) -> Result<Self, CredentialError> {
+        if value.is_empty()
+            || value.len() > MAX_CREDENTIAL_BYTES + 128
+            || value.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(CredentialError::InvalidAuthorization);
+        }
         let (scheme, parameter) = value
             .split_once(char::is_whitespace)
             .ok_or(CredentialError::InvalidAuthorization)?;
         let parameter = parameter.trim();
-        if parameter.is_empty() || parameter.bytes().any(|byte| byte.is_ascii_control()) {
+        if parameter.is_empty() {
             return Err(CredentialError::InvalidAuthorization);
         }
         if scheme.eq_ignore_ascii_case("basic") {
-            let decoded = STANDARD
-                .decode(parameter)
-                .map_err(|_| CredentialError::InvalidAuthorization)?;
+            let decoded = Zeroizing::new(
+                STANDARD
+                    .decode(parameter)
+                    .map_err(|_| CredentialError::InvalidAuthorization)?,
+            );
             let decoded =
-                String::from_utf8(decoded).map_err(|_| CredentialError::InvalidAuthorization)?;
+                std::str::from_utf8(&decoded).map_err(|_| CredentialError::InvalidAuthorization)?;
             let (username, password) = decoded
                 .split_once(':')
                 .ok_or(CredentialError::InvalidAuthorization)?;
-            Self::try_basic(username, password)
+            Self::basic(username, password)
         } else if scheme.eq_ignore_ascii_case("bearer") {
-            Self::try_bearer(parameter)
+            Self::bearer(parameter)
         } else {
             Err(CredentialError::UnsupportedScheme)
         }
@@ -199,15 +237,15 @@ impl RegistryCredential {
     /// when it is dropped.  Callers should still avoid logging it.
     #[must_use]
     pub fn authorization_value(&self) -> Zeroizing<String> {
-        let value = match self.scheme {
+        match self.scheme {
             CredentialScheme::Basic => {
                 let username = self.username.as_deref().unwrap_or_default();
-                let encoded = STANDARD.encode(format!("{username}:{}", self.secret.expose()));
-                format!("Basic {encoded}")
+                let credentials = Zeroizing::new(format!("{username}:{}", self.secret.expose()));
+                let encoded = Zeroizing::new(STANDARD.encode(credentials.as_bytes()));
+                Zeroizing::new(format!("Basic {}", encoded.as_str()))
             }
-            CredentialScheme::Bearer => format!("Bearer {}", self.secret.expose()),
-        };
-        Zeroizing::new(value)
+            CredentialScheme::Bearer => Zeroizing::new(format!("Bearer {}", self.secret.expose())),
+        }
     }
 
     /// Returns a safe diagnostic representation of the authorization scheme.
@@ -222,17 +260,42 @@ impl RegistryCredential {
         Self::from_authorization(value).is_ok_and(|candidate| self.constant_time_eq(&candidate))
     }
 
+    /// Compares two credentials without leaking the secret length through the
+    /// number of loop iterations.
+    ///
+    /// Each credential is folded into a fixed-size SHA-256 fingerprint first,
+    /// so the comparison always runs over exactly 32 bytes regardless of how
+    /// long either secret is.
     fn constant_time_eq(&self, other: &Self) -> bool {
-        if self.scheme != other.scheme || self.username != other.username {
-            return false;
-        }
-        let left = self.secret.expose().as_bytes();
-        let right = other.secret.expose().as_bytes();
-        let mut difference = left.len() ^ right.len();
-        for (left_byte, right_byte) in left.iter().zip(right) {
-            difference |= usize::from(left_byte ^ right_byte);
+        let left = self.fingerprint();
+        let right = other.fingerprint();
+        let mut difference = 0_u8;
+        for (left_byte, right_byte) in left.iter().zip(right.iter()) {
+            difference |= left_byte ^ right_byte;
         }
         difference == 0
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update([match self.scheme {
+            CredentialScheme::Basic => 1,
+            CredentialScheme::Bearer => 2,
+        }]);
+        match &self.username {
+            Some(username) => {
+                hasher.update([1_u8]);
+                hasher.update(username.as_bytes());
+            }
+            None => hasher.update([0_u8]),
+        }
+        // A non-ASCII separator cannot appear inside a validated Basic
+        // username, so the hash input is unambiguous.
+        hasher.update([0xFF]);
+        hasher.update(self.secret.expose().as_bytes());
+        let mut fingerprint = [0_u8; 32];
+        fingerprint.copy_from_slice(&hasher.finalize());
+        fingerprint
     }
 }
 
@@ -273,6 +336,7 @@ impl fmt::Display for RegistryCredential {
 
 /// A challenge advertised by a registry or token service.
 #[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum AuthChallenge {
     /// A basic-auth challenge, optionally naming a realm.
     Basic {
@@ -292,21 +356,23 @@ pub enum AuthChallenge {
 
 impl fmt::Debug for AuthChallenge {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Diagnostics are built from this strict allowlist only. Parsing keeps
+        // exactly these fields, so an unknown auth-param can never reach a log
+        // line through this type.
         match self {
             Self::Basic { realm } => formatter
-                .debug_struct("Basic")
-                .field(
-                    "realm",
-                    &realm.as_ref().map(|value| redact_sensitive_text(value)),
-                )
+                .debug_struct("AuthChallenge")
+                .field("scheme", &CredentialScheme::Basic)
+                .field("realm", realm)
                 .finish(),
             Self::Bearer {
                 realm,
                 service,
                 scope,
             } => formatter
-                .debug_struct("Bearer")
-                .field("realm", &redact_sensitive_text(realm))
+                .debug_struct("AuthChallenge")
+                .field("scheme", &CredentialScheme::Bearer)
+                .field("realm", realm)
                 .field("service", service)
                 .field("scope", scope)
                 .finish(),
@@ -365,6 +431,7 @@ impl AuthChallenge {
 
 /// Errors returned by the independent registry credential boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CredentialError {
     /// No credential was configured for the normalized registry.
     Unavailable(String),
@@ -522,13 +589,42 @@ impl RegistryCredentialProvider for StaticRegistryCredentialProvider {
     }
 }
 
+/// Policy applied to a bearer challenge `realm` URL.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum RealmPolicy {
+    /// Require an `https://` realm. This is the default.
+    RequireHttps,
+    /// Allow cleartext `http://` only when the realm host is loopback
+    /// (`localhost`, `127.0.0.0/8`, or `::1`), for local disposable registries.
+    AllowInsecureLoopback,
+}
+
 /// Parses one or more `WWW-Authenticate` challenge values.
+///
+/// Bearer realms must use `https://`. Use
+/// [`parse_auth_challenges_with_policy`] for an explicit local-only downgrade.
 ///
 /// # Errors
 ///
-/// Returns an error for malformed challenges or an invalid bearer realm.
+/// Returns an error for malformed or oversized challenges, too many challenges
+/// or parameters, or an invalid bearer realm.
 pub fn parse_auth_challenges(value: &str) -> Result<Vec<AuthChallenge>, CredentialError> {
+    parse_auth_challenges_with_policy(value, RealmPolicy::RequireHttps)
+}
+
+/// Parses challenges under an explicit realm policy.
+///
+/// # Errors
+///
+/// Returns an error for malformed or oversized challenges, too many challenges
+/// or parameters, or a realm the policy rejects.
+pub fn parse_auth_challenges_with_policy(
+    value: &str,
+    policy: RealmPolicy,
+) -> Result<Vec<AuthChallenge>, CredentialError> {
     if value.trim().is_empty()
+        || value.len() > MAX_CHALLENGE_HEADER_BYTES
         || value
             .bytes()
             .any(|byte| byte.is_ascii_control() && byte != b'\t')
@@ -541,6 +637,9 @@ pub fn parse_auth_challenges(value: &str) -> Result<Vec<AuthChallenge>, Credenti
         if part.is_empty() {
             continue;
         }
+        if challenges.len() == MAX_CHALLENGES {
+            return Err(CredentialError::InvalidChallenge);
+        }
         let (scheme, parameters) = part
             .split_once(char::is_whitespace)
             .map_or((part, ""), |(scheme, parameters)| (scheme, parameters));
@@ -552,17 +651,9 @@ pub fn parse_auth_challenges(value: &str) -> Result<Vec<AuthChallenge>, Credenti
             let realm = parameters
                 .get("realm")
                 .ok_or(CredentialError::InvalidChallenge)?;
-            let parsed = Url::parse(realm).map_err(|_| CredentialError::InvalidRealm)?;
-            if !matches!(parsed.scheme(), "http" | "https")
-                || parsed.host().is_none()
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-                || parsed.fragment().is_some()
-            {
-                return Err(CredentialError::InvalidRealm);
-            }
+            let parsed = validate_bearer_realm(realm, policy)?;
             challenges.push(AuthChallenge::Bearer {
-                realm: parsed.to_string(),
+                realm: parsed,
                 service: parameters.get("service").cloned(),
                 scope: parameters.get("scope").cloned(),
             });
@@ -584,11 +675,60 @@ pub fn parse_auth_challenges(value: &str) -> Result<Vec<AuthChallenge>, Credenti
 /// Returns an error when the value is malformed or contains multiple
 /// challenges.
 pub fn parse_auth_challenge(value: &str) -> Result<AuthChallenge, CredentialError> {
-    let mut challenges = parse_auth_challenges(value)?;
+    parse_auth_challenge_with_policy(value, RealmPolicy::RequireHttps)
+}
+
+/// Parses a single challenge under an explicit realm policy.
+///
+/// # Errors
+///
+/// Returns an error when the value is malformed, contains multiple challenges,
+/// or the realm is rejected by the policy.
+pub fn parse_auth_challenge_with_policy(
+    value: &str,
+    policy: RealmPolicy,
+) -> Result<AuthChallenge, CredentialError> {
+    let mut challenges = parse_auth_challenges_with_policy(value, policy)?;
     if challenges.len() != 1 {
         return Err(CredentialError::InvalidChallenge);
     }
     challenges.pop().ok_or(CredentialError::InvalidChallenge)
+}
+
+fn validate_bearer_realm(realm: &str, policy: RealmPolicy) -> Result<String, CredentialError> {
+    if realm.len() > MAX_CHALLENGE_PARAMETER_BYTES {
+        return Err(CredentialError::InvalidRealm);
+    }
+    let parsed = Url::parse(realm).map_err(|_| CredentialError::InvalidRealm)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(CredentialError::InvalidRealm);
+    }
+    let allowed = match (policy, parsed.scheme()) {
+        (RealmPolicy::RequireHttps, "https") => true,
+        (RealmPolicy::AllowInsecureLoopback, "http") => is_loopback_host(&parsed),
+        _ => false,
+    };
+    if !allowed {
+        return Err(CredentialError::InvalidRealm);
+    }
+    Ok(parsed.to_string())
+}
+
+fn is_loopback_host(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.');
+            domain.eq_ignore_ascii_case("localhost")
+        }
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
 }
 
 /// Redacts common bearer, basic, token, password, and secret assignments.
@@ -652,17 +792,10 @@ fn sensitive_assignment(value: &str, start: usize, keys: &[&str]) -> Option<(usi
         }
         let key_end = start + key.len();
         let mut cursor = key_end;
-        let quote = match value.as_bytes().get(cursor) {
-            Some(b'"') => {
-                cursor += 1;
-                Some(b'"')
-            }
-            Some(b'\'') => {
-                cursor += 1;
-                Some(b'\'')
-            }
-            _ => None,
-        };
+        // Tolerate a closing quote after a quoted key: {"token": secret}.
+        if matches!(value.as_bytes().get(cursor), Some(b'"' | b'\'')) {
+            cursor += 1;
+        }
         while cursor < value.len() && value.as_bytes()[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
@@ -673,26 +806,35 @@ fn sensitive_assignment(value: &str, start: usize, keys: &[&str]) -> Option<(usi
         while cursor < value.len() && value.as_bytes()[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
-        if let Some(quote) = quote {
-            if cursor < value.len() && value.as_bytes()[cursor] == quote {
-                cursor += 1;
-                while cursor < value.len() {
-                    if value.as_bytes()[cursor] == b'\\' {
-                        cursor = (cursor + 2).min(value.len());
-                    } else if value.as_bytes()[cursor] == quote {
-                        cursor += 1;
-                        break;
-                    } else {
-                        cursor += 1;
-                    }
-                }
-            }
+        // The value may be quoted even after an unquoted key, so detect the
+        // quote here rather than only at the key boundary. A quoted value can
+        // contain spaces; an unquoted one ends at a structural delimiter.
+        let value_end = if cursor < value.len() && matches!(value.as_bytes()[cursor], b'"' | b'\'')
+        {
+            consume_quoted(value, cursor)
         } else {
-            cursor = consume_unquoted(value, cursor);
-        }
-        return Some((key_end, cursor));
+            consume_unquoted(value, cursor)
+        };
+        return Some((key_end, value_end));
     }
     None
+}
+
+/// Consumes a quoted value starting at `cursor` and returns the index after
+/// the closing quote (or the end of input for an unterminated quote).
+fn consume_quoted(value: &str, cursor: usize) -> usize {
+    let quote = value.as_bytes()[cursor];
+    let mut cursor = cursor + 1;
+    while cursor < value.len() {
+        if value.as_bytes()[cursor] == b'\\' {
+            cursor = (cursor + 2).min(value.len());
+        } else if value.as_bytes()[cursor] == quote {
+            return cursor + 1;
+        } else {
+            cursor += 1;
+        }
+    }
+    cursor
 }
 
 fn consume_unquoted(value: &str, mut cursor: usize) -> usize {
@@ -850,26 +992,35 @@ fn parse_parameters(value: &str) -> Result<BTreeMap<String, String>, CredentialE
         if parameter.is_empty() {
             continue;
         }
+        if parameters.len() == MAX_CHALLENGE_PARAMETERS {
+            return Err(CredentialError::InvalidChallenge);
+        }
         let (key, raw_value) = parameter
             .split_once('=')
             .ok_or(CredentialError::InvalidChallenge)?;
-        if key.trim().is_empty() || raw_value.is_empty() {
+        let key = key.trim().to_ascii_lowercase();
+        if key.is_empty()
+            || key.len() > 64
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
             return Err(CredentialError::InvalidChallenge);
         }
         let raw_value = raw_value.trim();
+        if raw_value.is_empty() || raw_value.len() > MAX_CHALLENGE_PARAMETER_BYTES {
+            return Err(CredentialError::InvalidChallenge);
+        }
         let unquoted =
             if raw_value.len() >= 2 && raw_value.starts_with('"') && raw_value.ends_with('"') {
                 &raw_value[1..raw_value.len() - 1]
             } else {
                 raw_value
             };
-        if unquoted.bytes().any(|byte| byte.is_ascii_control()) {
+        if unquoted.bytes().any(|byte| byte.is_ascii_control()) || parameters.contains_key(&key) {
             return Err(CredentialError::InvalidChallenge);
         }
-        parameters.insert(
-            key.trim().to_ascii_lowercase(),
-            unquoted.replace("\\\"", "\""),
-        );
+        parameters.insert(key, unquoted.replace("\\\"", "\""));
     }
     Ok(parameters)
 }
@@ -896,13 +1047,15 @@ fn contains_control(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthChallenge, CredentialError, InMemoryRegistryCredentialProvider, RegistryCredential,
-        RegistryCredentialProvider, parse_auth_challenge, redact_sensitive_text,
+        AuthChallenge, CredentialError, InMemoryRegistryCredentialProvider,
+        MAX_CHALLENGE_HEADER_BYTES, MAX_CHALLENGES, RealmPolicy, RegistryCredential,
+        RegistryCredentialProvider, parse_auth_challenge, parse_auth_challenges,
+        parse_auth_challenges_with_policy, redact_sensitive_text,
     };
 
     #[test]
     fn credentials_are_redacted_and_zeroized_by_type() {
-        let credential = RegistryCredential::basic("alice", "super-secret");
+        let credential = RegistryCredential::basic("alice", "super-secret").expect("credential");
         let debug = format!("{credential:?}");
         let display = credential.to_string();
         assert!(debug.contains("[REDACTED]"));
@@ -917,7 +1070,7 @@ mod tests {
         provider
             .insert(
                 "https://REGISTRY.example:443",
-                RegistryCredential::bearer("token-secret"),
+                RegistryCredential::bearer("token-secret").expect("credential"),
             )
             .expect("insert");
         let credential = provider
@@ -945,6 +1098,148 @@ mod tests {
                 scope: Some("repository:team/app:pull".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn credential_constructors_share_validation() {
+        for rejected in [
+            RegistryCredential::basic("", "password"),
+            RegistryCredential::basic("user", ""),
+            RegistryCredential::basic("user:name", "password"),
+            RegistryCredential::basic("user", "pass\nword"),
+            RegistryCredential::basic("user", "pass\0word"),
+            RegistryCredential::try_basic("user", "pass\rword"),
+            RegistryCredential::bearer(""),
+            RegistryCredential::bearer("token value"),
+            RegistryCredential::bearer("token\tvalue"),
+            RegistryCredential::try_bearer("token\nvalue"),
+        ] {
+            assert!(
+                matches!(rejected, Err(CredentialError::InvalidCredential)),
+                "unsafe credential was accepted"
+            );
+        }
+        assert!(RegistryCredential::basic("user", "pass:word").is_ok());
+        assert!(RegistryCredential::bearer("token-value_1").is_ok());
+    }
+
+    #[test]
+    fn constant_time_comparison_covers_differing_lengths() {
+        let short = RegistryCredential::basic("alice", "a").expect("credential");
+        let same = RegistryCredential::basic("alice", "a").expect("credential");
+        let long = RegistryCredential::basic("alice", "a".repeat(4096)).expect("credential");
+        assert_eq!(short, same);
+        assert_ne!(short, long);
+        assert!(!short.matches_authorization("Basic b3RoZXI6c2VjcmV0"));
+        assert!(long.matches_authorization(&long.authorization_value()));
+    }
+
+    #[test]
+    fn authorization_values_round_trip_through_the_parser() {
+        let basic = RegistryCredential::basic("alice", "p:a:ss").expect("credential");
+        let parsed =
+            RegistryCredential::from_authorization(&basic.authorization_value()).expect("parsed");
+        assert_eq!(parsed.scheme(), super::CredentialScheme::Basic);
+        assert_eq!(parsed.username(), Some("alice"));
+        assert_eq!(parsed, basic);
+
+        let bearer = RegistryCredential::bearer("token-value").expect("credential");
+        let parsed =
+            RegistryCredential::from_authorization(&bearer.authorization_value()).expect("parsed");
+        assert_eq!(parsed, bearer);
+        assert!(RegistryCredential::from_authorization("Digest abc").is_err());
+    }
+
+    #[test]
+    fn bearer_realms_require_https_by_default() {
+        assert!(matches!(
+            parse_auth_challenges(r#"Bearer realm="http://auth.example/token""#),
+            Err(CredentialError::InvalidRealm)
+        ));
+        assert!(parse_auth_challenges(r#"Bearer realm="https://auth.example/token""#).is_ok());
+        assert!(matches!(
+            parse_auth_challenges(r#"Bearer realm="http://localhost:5000/token""#),
+            Err(CredentialError::InvalidRealm)
+        ));
+        assert!(matches!(
+            parse_auth_challenges(r#"Bearer realm="https://user:pass@auth.example/token""#),
+            Err(CredentialError::InvalidRealm)
+        ));
+        assert!(
+            parse_auth_challenges_with_policy(
+                r#"Bearer realm="http://localhost:5000/token""#,
+                RealmPolicy::AllowInsecureLoopback
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_auth_challenges_with_policy(
+                r#"Bearer realm="http://127.0.0.1/token""#,
+                RealmPolicy::AllowInsecureLoopback
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            parse_auth_challenges_with_policy(
+                r#"Bearer realm="http://auth.example/token""#,
+                RealmPolicy::AllowInsecureLoopback
+            ),
+            Err(CredentialError::InvalidRealm)
+        ));
+    }
+
+    #[test]
+    fn challenge_debug_uses_the_field_allowlist() {
+        let challenge = parse_auth_challenge(
+            r#"Bearer realm="https://auth.example/token",service="registry.example",extension="caller-secret""#,
+        )
+        .expect("challenge");
+        let debug = format!("{challenge:?}");
+        assert!(!debug.contains("caller-secret"));
+        assert!(debug.contains("auth.example"));
+    }
+
+    #[test]
+    fn rejects_oversized_challenge_input() {
+        let oversized = format!("Basic realm=\"{}\"", "a".repeat(MAX_CHALLENGE_HEADER_BYTES));
+        assert!(matches!(
+            parse_auth_challenges(&oversized),
+            Err(CredentialError::InvalidChallenge)
+        ));
+
+        let mut too_many = String::new();
+        for _ in 0..=MAX_CHALLENGES {
+            too_many.push_str("Basic realm=\"x\",");
+        }
+        assert!(matches!(
+            parse_auth_challenges(&too_many),
+            Err(CredentialError::InvalidChallenge)
+        ));
+    }
+
+    #[test]
+    fn redacts_quoted_and_structured_values() {
+        for input in [
+            r#"token: "secret val""#,
+            r#"{"token": secret-val}"#,
+            r#"{"password": "pw with spaces"}"#,
+            "access_token = query-secret",
+            "Authorization:Bearer glued-secret",
+        ] {
+            let output = redact_sensitive_text(input);
+            for canary in [
+                "secret val",
+                "secret-val",
+                "pw with spaces",
+                "query-secret",
+                "glued-secret",
+            ] {
+                assert!(
+                    !output.contains(canary),
+                    "{canary} leaked from {input}: {output}"
+                );
+            }
+        }
     }
 
     #[test]

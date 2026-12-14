@@ -10,8 +10,18 @@ use std::fmt;
 
 use sha2::{Digest as ShaDigest, Sha256, Sha512};
 
+/// Maximum accepted length of a canonical digest string.
+///
+/// A SHA-512 digest is 135 bytes (`sha512:` plus 128 hexadecimal digits), so
+/// this bound leaves generous room while rejecting oversized input before any
+/// allocation or algorithm work happens.
+const MAX_DIGEST_TEXT_LEN: usize = 256;
+/// Maximum accepted length of a digest algorithm name.
+const MAX_ALGORITHM_TEXT_LEN: usize = 16;
+
 /// A digest algorithm supported by this crate.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
 pub enum DigestAlgorithm {
     /// SHA-256, the digest used by the deterministic fixtures.
     Sha256,
@@ -40,6 +50,7 @@ impl DigestAlgorithm {
         match value {
             "sha256" => Ok(Self::Sha256),
             "sha512" => Ok(Self::Sha512),
+            _ if value.len() > MAX_ALGORITHM_TEXT_LEN => Err(DigestError::Malformed),
             _ => Err(DigestError::UnsupportedAlgorithm(value.to_owned())),
         }
     }
@@ -120,21 +131,23 @@ impl Digest {
     ///
     /// Returns an error for an unsupported algorithm or non-canonical digest.
     pub fn parse(value: &str) -> Result<Self, DigestError> {
-        if value.is_empty() || value.bytes().any(|byte| byte.is_ascii_control()) {
+        if value.is_empty()
+            || value.len() > MAX_DIGEST_TEXT_LEN
+            || value
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        {
             return Err(DigestError::Malformed);
         }
         let (algorithm_text, encoded) = value.split_once(':').ok_or(DigestError::Malformed)?;
-        if algorithm_text.is_empty()
-            || encoded.is_empty()
-            || encoded.contains(':')
-            || encoded.len() != DigestAlgorithm::parse(algorithm_text)?.encoded_length()
+        let algorithm = DigestAlgorithm::parse(algorithm_text)?;
+        if encoded.len() != algorithm.encoded_length()
             || !encoded
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         {
             return Err(DigestError::Malformed);
         }
-        let algorithm = DigestAlgorithm::parse(algorithm_text)?;
         Ok(Self {
             value: value.to_owned(),
             algorithm,
@@ -248,6 +261,7 @@ impl fmt::Debug for Digest {
 
 /// Errors returned while parsing a digest.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DigestError {
     /// The value did not have a canonical algorithm and hexadecimal shape.
     Malformed,
@@ -291,6 +305,7 @@ impl std::error::Error for DigestMismatch {}
 
 /// Errors while validating a `Docker-Content-Digest` header.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum HeaderDigestError {
     /// The registry omitted the required digest header.
     Missing,
@@ -315,7 +330,14 @@ impl fmt::Display for HeaderDigestError {
     }
 }
 
-impl std::error::Error for HeaderDigestError {}
+impl std::error::Error for HeaderDigestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Malformed(error) => Some(error),
+            Self::Missing | Self::Mismatch => None,
+        }
+    }
+}
 
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -329,7 +351,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Digest, DigestAlgorithm, DigestError, HeaderDigestError};
+    use super::{Digest, DigestAlgorithm, DigestError, HeaderDigestError, MAX_DIGEST_TEXT_LEN};
 
     #[test]
     fn computes_the_standard_sha256_digest() {
@@ -382,6 +404,30 @@ mod tests {
                 .encoded()
                 .len(),
             128
+        );
+        let digest = Digest::compute(DigestAlgorithm::Sha512, b"abc");
+        assert_eq!(digest.algorithm(), DigestAlgorithm::Sha512);
+        assert!(digest.verify(b"abc").is_ok());
+        assert!(Digest::parse(digest.as_str()).is_ok());
+    }
+
+    #[test]
+    fn rejects_oversized_digest_text_before_allocating() {
+        assert_eq!(
+            Digest::parse(&"a".repeat(MAX_DIGEST_TEXT_LEN + 1)),
+            Err(DigestError::Malformed)
+        );
+        assert_eq!(
+            Digest::parse(&format!("{}:{}", "a".repeat(200), "b".repeat(64))),
+            Err(DigestError::Malformed)
+        );
+        assert_eq!(
+            DigestAlgorithm::parse(&"a".repeat(200)),
+            Err(DigestError::Malformed)
+        );
+        assert_eq!(
+            Digest::parse(&format!("sha256:{} ", "a".repeat(64))),
+            Err(DigestError::Malformed)
         );
     }
 }

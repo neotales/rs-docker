@@ -21,48 +21,30 @@ pub mod transfer;
 
 pub use auth::{
     AuthChallenge, CredentialError, CredentialScheme, InMemoryRegistryCredentialProvider,
-    RegistryCredential, RegistryCredentialProvider, StaticRegistryCredentialProvider,
-    parse_auth_challenge, parse_auth_challenges, redact_sensitive_text,
+    RealmPolicy, RegistryCredential, RegistryCredentialProvider, StaticRegistryCredentialProvider,
+    parse_auth_challenge, parse_auth_challenge_with_policy, parse_auth_challenges,
+    parse_auth_challenges_with_policy, redact_sensitive_text,
 };
 pub use digest::{Digest, DigestAlgorithm, DigestError, DigestMismatch, HeaderDigestError};
 pub use fixture::{
     FIXTURE_BLOB, FIXTURE_INDEX_TAG, FIXTURE_REPOSITORY, FIXTURE_TAG, FixtureAuth, FixtureError,
-    FixtureSession, LocalRegistryFixture, LocalRegistrySession, RegistryFixture,
+    FixtureSession, LocalRegistryFixture,
 };
 pub use negotiation::{
-    AcceptEntry, AcceptHeader, ContentNegotiation, ContentPolicy, DOCKER_IMAGE_MANIFEST,
-    DOCKER_MANIFEST_LIST, ManifestContentPolicy, MediaType, NegotiationError,
-    OCI_ARTIFACT_MANIFEST, OCI_IMAGE_INDEX, OCI_IMAGE_MANIFEST, VerifiedContent,
+    AcceptEntry, AcceptHeader, ContentPolicy, DOCKER_IMAGE_MANIFEST, DOCKER_MANIFEST_LIST,
+    MediaType, NegotiationError, OCI_ARTIFACT_MANIFEST, OCI_IMAGE_INDEX, OCI_IMAGE_MANIFEST,
+    VerifiedContent,
 };
 pub use reference::{
     DEFAULT_REGISTRY, DOCKER_HUB_REGISTRY, ReferenceError, ReferenceKind, RegistryEndpoint,
     RegistryReference, RegistryScheme, normalize_registry, normalize_repository,
 };
 pub use transfer::{
-    BoundedTransferPolicy, DEFAULT_MAX_TRANSFER_BYTES, TransferError, TransferLimits,
-    TransferPolicy, TransferProgress, TransferReceipt,
+    DEFAULT_MAX_TRANSFER_BYTES, TransferError, TransferPolicy, TransferProgress, TransferReceipt,
 };
 
 /// The long-form package name used in documentation and issue references.
 pub const CRATE_NAME: &str = "neotales-oci-distribution";
-
-/// Compatibility aliases for callers that use the OCI terminology directly.
-///
-/// The OCI specification calls these things a reference, a digest and a
-/// credential. The crate's own names say "registry" instead, which reads better
-/// next to a Docker Engine client, so both spellings resolve to the same type
-/// rather than forcing a caller to pick one.
-pub type OciReference = RegistryReference;
-/// An alias for [`Digest`], under the OCI spelling.
-pub type OciDigest = Digest;
-/// An alias for [`RegistryCredential`], under the OCI spelling.
-pub type OciRegistryCredential = RegistryCredential;
-/// An alias for [`RegistryCredentialProvider`], under the OCI spelling.
-pub use RegistryCredentialProvider as OciRegistryCredentialProvider;
-/// An alias for [`RegistryCredential`], under the OCI spelling.
-pub type OciRegistryAuth = RegistryCredential;
-/// An alias for [`TransferPolicy`], under the OCI spelling.
-pub type OciTransferPolicy = TransferPolicy;
 
 /// Creates the fixed local registry fixture used by deterministic tests.
 #[must_use]
@@ -82,5 +64,18 @@ mod tests {
             ContentPolicy::new([MediaType::constant(OCI_IMAGE_MANIFEST)], 32).expect("policy");
         assert!(policy.accept_header().contains("application/vnd.oci"));
         assert!(!redact_sensitive_text("Bearer top-secret").contains("top-secret"));
+    }
+
+    #[test]
+    fn every_public_error_is_a_usable_std_error() {
+        fn assert_error<E: std::error::Error + Send + Sync + 'static>() {}
+        assert_error::<super::CredentialError>();
+        assert_error::<super::DigestError>();
+        assert_error::<super::DigestMismatch>();
+        assert_error::<super::FixtureError>();
+        assert_error::<super::HeaderDigestError>();
+        assert_error::<super::NegotiationError>();
+        assert_error::<super::ReferenceError>();
+        assert_error::<super::TransferError>();
     }
 }

@@ -161,6 +161,7 @@ impl TransferProgress {
 
 /// Errors produced by a bounded transfer.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum TransferError {
     /// A configured limit was zero.
     InvalidLimit,
@@ -191,15 +192,6 @@ impl fmt::Display for TransferError {
 }
 
 impl std::error::Error for TransferError {}
-
-/// Descriptive aliases used by transport adapters.
-///
-/// A transport author reaching for a name that describes what the policy
-/// *bounds* rather than what it *is* should not have to learn a second name for
-/// the same type. Both of these are the same [`TransferPolicy`].
-pub type TransferLimits = TransferPolicy;
-/// An alias for [`TransferPolicy`], named for the fact that it bounds a transfer.
-pub type BoundedTransferPolicy = TransferPolicy;
 
 #[cfg(test)]
 mod tests {

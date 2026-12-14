@@ -6,7 +6,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-docker)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-oci-distribution.svg)](https://crates.io/crates/neotales-oci-distribution)
+[![docs.rs](https://img.shields.io/docsrs/neotales-oci-distribution.svg)](https://docs.rs/neotales-oci-distribution)
+[![CI](https://github.com/neotales/rs-docker/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-docker/actions/workflows/ci.yml)
 
 ## Install
 
@@ -96,4 +98,4 @@ This is a policy and fixture layer, not an HTTP client. It does not implement tr
 
 ## Licence
 
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-docker/blob/dev/oci/LICENSE.md)

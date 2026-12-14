@@ -11,6 +11,14 @@ pub const DEFAULT_REGISTRY: &str = "docker.io";
 /// Docker Hub's registry-facing hostname.
 pub const DOCKER_HUB_REGISTRY: &str = "registry-1.docker.io";
 
+/// Maximum accepted length of a raw endpoint or reference URL.
+///
+/// The bound is checked on the original text, before any URL normalization,
+/// so an oversized value can never reach the parser or an allocation.
+const MAX_ENDPOINT_TEXT_LEN: usize = 2048;
+/// Maximum accepted length of a normalized repository path.
+const MAX_REPOSITORY_LEN: usize = 255;
+
 /// The transport scheme used to contact a registry.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum RegistryScheme {
@@ -66,19 +74,43 @@ impl RegistryEndpoint {
     /// user information.
     pub fn parse(value: &str) -> Result<Self, ReferenceError> {
         let value = value.trim();
-        if value.is_empty() || contains_control(value) {
+        if value.is_empty() {
             return Err(ReferenceError::EmptyEndpoint);
         }
-        let candidate = if value.contains("://") {
-            value.to_owned()
-        } else {
-            format!("https://{value}")
+        if value.len() > MAX_ENDPOINT_TEXT_LEN {
+            return Err(ReferenceError::InvalidEndpoint);
+        }
+        // Reject unsafe raw text before any URL parser can normalize it away.
+        if contains_control(value) || contains_whitespace(value) || value.contains('\\') {
+            return Err(ReferenceError::InvalidEndpoint);
+        }
+        let (scheme, rest) = match value.split_once("://") {
+            Some((scheme, rest)) => {
+                let scheme = match scheme.to_ascii_lowercase().as_str() {
+                    "http" => RegistryScheme::Http,
+                    "https" => RegistryScheme::Https,
+                    other => return Err(ReferenceError::UnsupportedScheme(other.to_owned())),
+                };
+                (scheme, rest)
+            }
+            None => (RegistryScheme::Https, value),
         };
-        let parsed = Url::parse(&candidate).map_err(|_| ReferenceError::InvalidEndpoint)?;
-        Self::from_url(&parsed)
+        let (authority, path) = split_raw_authority_and_path(rest)?;
+        let (host, port) = parse_raw_authority(authority)?;
+        let base_path = normalize_path_prefix(path)?;
+        Ok(Self {
+            scheme,
+            host,
+            port: port.filter(|port| *port != scheme.default_port()),
+            base_path,
+        })
     }
 
     /// Constructs an endpoint from already separated URL components.
+    ///
+    /// The `host` is validated with [`url::Host::parse`], so authority
+    /// confusion such as an embedded `/`, `?`, `#`, or `:port` is rejected
+    /// instead of being interpolated into a URL string.
     ///
     /// # Errors
     ///
@@ -89,21 +121,23 @@ impl RegistryEndpoint {
         port: Option<u16>,
         base_path: &str,
     ) -> Result<Self, ReferenceError> {
-        if host.is_empty() || contains_control(host) || host.contains('@') {
+        if host.is_empty()
+            || host.len() > MAX_ENDPOINT_TEXT_LEN
+            || contains_control(host)
+            || contains_whitespace(host)
+            || host.contains('@')
+        {
             return Err(ReferenceError::InvalidEndpoint);
         }
-        let base_path = base_path.trim_matches('/');
-        let candidate = if base_path.is_empty() {
-            format!("{scheme}://{host}/")
-        } else {
-            format!("{scheme}://{host}/{base_path}/")
-        };
-        let parsed = Url::parse(&candidate).map_err(|_| ReferenceError::InvalidEndpoint)?;
-        let mut endpoint = Self::from_url(&parsed)?;
-        if let Some(port) = port {
-            endpoint.port = (port != scheme.default_port()).then_some(port);
-        }
-        Ok(endpoint)
+        let parsed = Host::parse(host).map_err(|_| ReferenceError::InvalidEndpoint)?;
+        let host = normalize_host(parsed)?;
+        let base_path = normalize_path_prefix(base_path)?;
+        Ok(Self {
+            scheme,
+            host,
+            port: port.filter(|port| *port != scheme.default_port()),
+            base_path,
+        })
     }
 
     /// Returns the endpoint scheme.
@@ -140,14 +174,16 @@ impl RegistryEndpoint {
     }
 
     /// Returns a canonical absolute URL with one trailing slash.
+    ///
+    /// The base path prefix is preserved, and a root endpoint still renders
+    /// `https://registry.example/` rather than dropping the trailing slash.
     #[must_use]
     pub fn url(&self) -> String {
-        let path = if self.base_path.is_empty() {
-            String::new()
+        if self.base_path.is_empty() {
+            format!("{}://{}/", self.scheme, self.authority())
         } else {
-            format!("/{}/", self.base_path)
-        };
-        format!("{}://{}{path}", self.scheme, self.authority())
+            format!("{}://{}/{}/", self.scheme, self.authority(), self.base_path)
+        }
     }
 
     /// Alias for [`RegistryEndpoint::url`].
@@ -180,7 +216,11 @@ impl RegistryEndpoint {
     /// Returns [`ReferenceError::ForeignOrigin`] for a different origin and
     /// [`ReferenceError::InvalidLocation`] for malformed locations.
     pub fn resolve_location(&self, location: &str) -> Result<String, ReferenceError> {
-        if location.trim().is_empty() || contains_control(location) {
+        if location.trim().is_empty()
+            || contains_control(location)
+            || contains_whitespace(location)
+            || location.contains('\\')
+        {
             return Err(ReferenceError::InvalidLocation);
         }
         let base = self.url();
@@ -209,44 +249,89 @@ impl RegistryEndpoint {
             && self.host.eq_ignore_ascii_case(&other.host)
             && effective_port(self.scheme, self.port) == effective_port(other.scheme, other.port)
     }
+}
 
-    fn from_url(parsed: &Url) -> Result<Self, ReferenceError> {
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(ReferenceError::UnsupportedScheme(
-                parsed.scheme().to_owned(),
-            ));
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(ReferenceError::CredentialsInUrl);
-        }
-        if parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err(ReferenceError::EndpointHasQueryOrFragment);
-        }
-        let scheme = if parsed.scheme() == "http" {
-            RegistryScheme::Http
+/// Splits raw endpoint text into its authority and path before URL parsing.
+fn split_raw_authority_and_path(value: &str) -> Result<(&str, &str), ReferenceError> {
+    if value.is_empty()
+        || contains_control(value)
+        || contains_whitespace(value)
+        || value.contains('\\')
+        || value.contains('%')
+    {
+        return Err(ReferenceError::InvalidEndpoint);
+    }
+    if value.contains('?') || value.contains('#') {
+        return Err(ReferenceError::EndpointHasQueryOrFragment);
+    }
+    let (authority, path) = match value.find('/') {
+        Some(index) => (&value[..index], &value[index..]),
+        None => (value, ""),
+    };
+    // `@` in the authority is user information. In the path it may be the
+    // digest separator of a reference URL, which is validated later.
+    if authority.contains('@') {
+        return Err(ReferenceError::CredentialsInUrl);
+    }
+    Ok((authority, path))
+}
+
+/// Parses a raw `host[:port]` authority and normalizes the host spelling.
+fn parse_raw_authority(authority: &str) -> Result<(String, Option<u16>), ReferenceError> {
+    if authority.is_empty() {
+        return Err(ReferenceError::InvalidEndpoint);
+    }
+    let (host_text, port_text) = if authority.starts_with('[') {
+        let close = authority.find(']').ok_or(ReferenceError::InvalidEndpoint)?;
+        let host = &authority[..=close];
+        let remainder = &authority[close + 1..];
+        let port = if remainder.is_empty() {
+            None
         } else {
-            RegistryScheme::Https
+            Some(
+                remainder
+                    .strip_prefix(':')
+                    .ok_or(ReferenceError::InvalidEndpoint)?,
+            )
         };
-        let host = match parsed.host() {
-            Some(Host::Domain(domain)) => {
-                let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-                if domain.is_empty() || contains_control(&domain) {
-                    return Err(ReferenceError::InvalidEndpoint);
-                }
-                domain
+        (host, port)
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if host_text.is_empty() {
+        return Err(ReferenceError::InvalidEndpoint);
+    }
+    let host = Host::parse(host_text).map_err(|_| ReferenceError::InvalidEndpoint)?;
+    let host = normalize_host(host)?;
+    let port = match port_text {
+        Some(text) => {
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(ReferenceError::InvalidEndpoint);
             }
-            Some(Host::Ipv4(address)) => address.to_string(),
-            Some(Host::Ipv6(address)) => format!("[{address}]"),
-            None => return Err(ReferenceError::InvalidEndpoint),
-        };
-        let port = parsed.port().filter(|port| *port != scheme.default_port());
-        let base_path = normalize_path_prefix(parsed.path())?;
-        Ok(Self {
-            scheme,
-            host,
-            port,
-            base_path,
-        })
+            Some(
+                text.parse::<u16>()
+                    .map_err(|_| ReferenceError::InvalidEndpoint)?,
+            )
+        }
+        None => None,
+    };
+    Ok((host, port))
+}
+
+fn normalize_host(host: Host<String>) -> Result<String, ReferenceError> {
+    match host {
+        Host::Domain(domain) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            if domain.is_empty() || contains_control(&domain) {
+                return Err(ReferenceError::InvalidEndpoint);
+            }
+            Ok(domain)
+        }
+        Host::Ipv4(address) => Ok(address.to_string()),
+        Host::Ipv6(address) => Ok(format!("[{address}]")),
     }
 }
 
@@ -258,6 +343,7 @@ impl fmt::Display for RegistryEndpoint {
 
 /// The immutable or mutable part of a registry reference.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
 pub enum ReferenceKind {
     /// A mutable tag.
     Tag(String),
@@ -291,11 +377,13 @@ impl ReferenceKind {
     }
 
     /// Returns the reference spelling without a repository or registry.
+    ///
+    /// The returned string borrows from the reference; no allocation is made.
     #[must_use]
-    pub fn as_str(&self) -> String {
+    pub fn as_str(&self) -> &str {
         match self {
-            Self::Tag(tag) => tag.clone(),
-            Self::Digest(digest) => digest.to_string(),
+            Self::Tag(tag) => tag.as_str(),
+            Self::Digest(digest) => digest.as_str(),
         }
     }
 }
@@ -439,14 +527,17 @@ impl RegistryReference {
         self.to_string()
     }
 
-    /// Returns a URL-style spelling including the endpoint scheme.
+    /// Returns a URL-style spelling including the endpoint scheme and prefix.
+    ///
+    /// Unlike [`fmt::Display`], this spelling is absolute and
+    /// round-trips through [`RegistryEndpoint::url`] so a configured base path
+    /// prefix is not silently dropped.
     #[must_use]
     pub fn as_url(&self) -> String {
         let separator = if self.is_digest() { "@" } else { ":" };
         format!(
-            "{}://{}/{}{separator}{}",
-            self.endpoint.scheme,
-            self.registry,
+            "{}{}{separator}{}",
+            self.endpoint.url(),
             self.repository,
             self.kind.as_str()
         )
@@ -504,6 +595,7 @@ impl fmt::Display for RegistryReference {
 
 /// Errors returned while normalizing registry references.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ReferenceError {
     /// An endpoint or reference was empty.
     EmptyEndpoint,
@@ -562,7 +654,14 @@ impl fmt::Display for ReferenceError {
     }
 }
 
-impl std::error::Error for ReferenceError {}
+impl std::error::Error for ReferenceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidDigest(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<DigestError> for ReferenceError {
     fn from(error: DigestError) -> Self {
@@ -604,16 +703,18 @@ fn split_endpoint_and_repository(
         } else {
             "https"
         };
-        let parsed = Url::parse(&format!("{endpoint_scheme}://{rest}"))
-            .map_err(|_| ReferenceError::InvalidEndpoint)?;
-        let mut endpoint_url = parsed.clone();
-        endpoint_url.set_path("/");
-        let mut endpoint = RegistryEndpoint::from_url(&endpoint_url)?;
+        // Validate the raw authority and path before any URL parser sees the
+        // text, so `..`, control characters, whitespace, user information, and
+        // embedded query/fragment delimiters cannot be normalized away.
+        let (authority, path) = split_raw_authority_and_path(rest)?;
+        let endpoint = RegistryEndpoint::parse(&format!("{endpoint_scheme}://{authority}"))?;
         // In a reference URL the path is the repository, not an endpoint
         // prefix.  Endpoint prefixes are configured explicitly through
         // `RegistryEndpoint::parse` or `from_parts`.
-        endpoint.base_path.clear();
-        let repository = parsed.path().trim_matches('/').to_owned();
+        if path.contains("//") {
+            return Err(ReferenceError::InvalidRepository);
+        }
+        let repository = path.trim_matches('/').to_owned();
         if repository.is_empty() {
             return Err(ReferenceError::EmptyReference);
         }
@@ -646,34 +747,44 @@ fn split_repository_reference(
     supplied_reference: &str,
     explicit: bool,
 ) -> Result<(String, ReferenceKind), ReferenceError> {
-    let (repository, reference) = if supplied_reference.is_empty() {
+    let (repository, parsed_kind) = if supplied_reference.is_empty() {
         split_reference_component(value)?
     } else {
-        (value.to_owned(), supplied_reference.to_owned())
+        (value.to_owned(), None)
     };
     if repository.is_empty() || repository.starts_with('/') || repository.ends_with('/') {
         return Err(ReferenceError::InvalidRepository);
     }
-    let kind = if reference.is_empty() {
-        if explicit {
-            return Err(ReferenceError::MissingReference);
-        }
-        ReferenceKind::Tag("latest".to_owned())
-    } else if reference.starts_with("sha256:") || reference.starts_with("sha512:") {
-        ReferenceKind::Digest(Digest::parse(&reference).map_err(ReferenceError::InvalidDigest)?)
+    let kind = if !supplied_reference.is_empty() {
+        reference_kind_from_text(supplied_reference)?
+    } else if let Some(kind) = parsed_kind {
+        kind
+    } else if explicit {
+        return Err(ReferenceError::MissingReference);
     } else {
-        validate_tag(&reference)?;
-        ReferenceKind::Tag(reference)
+        ReferenceKind::Tag("latest".to_owned())
     };
     Ok((repository, kind))
 }
 
-fn split_reference_component(value: &str) -> Result<(String, String), ReferenceError> {
+/// Splits a repository and its optional `@digest` or `:tag` suffix.
+///
+/// Unlike a generic `rsplit_once`, the separator is preserved: an `@` suffix
+/// must be a canonical digest, so `app@latest` is rejected instead of being
+/// reinterpreted as the mutable tag `latest`.
+fn split_reference_component(
+    value: &str,
+) -> Result<(String, Option<ReferenceKind>), ReferenceError> {
     if let Some(at) = value.rfind('@') {
-        if value[..at].contains('@') || at == 0 || at + 1 >= value.len() {
+        if value[..at].contains('@') || at == 0 {
             return Err(ReferenceError::InvalidRepository);
         }
-        return Ok((value[..at].to_owned(), value[at + 1..].to_owned()));
+        let reference = &value[at + 1..];
+        if reference.is_empty() {
+            return Err(ReferenceError::InvalidDigest(DigestError::Malformed));
+        }
+        let digest = Digest::parse(reference).map_err(ReferenceError::InvalidDigest)?;
+        return Ok((value[..at].to_owned(), Some(ReferenceKind::Digest(digest))));
     }
     let slash = value.rfind('/').map_or(0, |index| index + 1);
     if let Some(colon) = value[slash..].find(':') {
@@ -681,12 +792,26 @@ fn split_reference_component(value: &str) -> Result<(String, String), ReferenceE
         if separator == 0 || separator + 1 >= value.len() {
             return Err(ReferenceError::InvalidTag);
         }
+        let reference = &value[separator + 1..];
         return Ok((
             value[..separator].to_owned(),
-            value[separator + 1..].to_owned(),
+            Some(reference_kind_from_text(reference)?),
         ));
     }
-    Ok((value.to_owned(), String::new()))
+    Ok((value.to_owned(), None))
+}
+
+fn reference_kind_from_text(reference: &str) -> Result<ReferenceKind, ReferenceError> {
+    if reference.is_empty() {
+        return Err(ReferenceError::MissingReference);
+    }
+    if reference.starts_with("sha256:") || reference.starts_with("sha512:") {
+        return Digest::parse(reference)
+            .map(ReferenceKind::Digest)
+            .map_err(ReferenceError::InvalidDigest);
+    }
+    validate_tag(reference)?;
+    Ok(ReferenceKind::Tag(reference.to_owned()))
 }
 
 fn normalize_repository_for_endpoint(
@@ -695,7 +820,7 @@ fn normalize_repository_for_endpoint(
 ) -> Result<String, ReferenceError> {
     let mut repository = value.to_ascii_lowercase();
     if repository.is_empty()
-        || repository.len() > 255
+        || repository.len() > MAX_REPOSITORY_LEN
         || repository.starts_with('/')
         || repository.ends_with('/')
         || repository.contains("//")
@@ -783,11 +908,15 @@ fn validate_tag(tag: &str) -> Result<(), ReferenceError> {
 }
 
 fn normalize_path_prefix(path: &str) -> Result<String, ReferenceError> {
+    // Percent escapes can decode to `.`, `/`, or `\` inside a URL parser, so a
+    // path prefix never contains one: the accepted segment alphabet is already
+    // URL-safe.
     if path.contains('\\')
-        || path.contains("%2f")
-        || path.contains("%2F")
-        || path.contains("%5c")
-        || path.contains("%5C")
+        || path.contains('%')
+        || path.contains('?')
+        || path.contains('#')
+        || contains_control(path)
+        || contains_whitespace(path)
     {
         return Err(ReferenceError::InvalidEndpoint);
     }
@@ -795,14 +924,16 @@ fn normalize_path_prefix(path: &str) -> Result<String, ReferenceError> {
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    if trimmed.split('/').any(|segment| {
-        segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || !segment.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~')
-            })
-    }) {
+    if trimmed.len() > MAX_ENDPOINT_TEXT_LEN
+        || trimmed.split('/').any(|segment| {
+            segment.is_empty()
+                || segment == "."
+                || segment == ".."
+                || !segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~')
+                })
+        })
+    {
         return Err(ReferenceError::InvalidEndpoint);
     }
     Ok(trimmed.to_owned())
@@ -840,9 +971,15 @@ fn contains_control(value: &str) -> bool {
     value.bytes().any(|byte| byte.is_ascii_control())
 }
 
+fn contains_whitespace(value: &str) -> bool {
+    value.chars().any(char::is_whitespace)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ReferenceError, RegistryEndpoint, RegistryReference, normalize_repository};
+    use super::{
+        ReferenceError, RegistryEndpoint, RegistryReference, RegistryScheme, normalize_repository,
+    };
 
     #[test]
     fn normalizes_docker_hub_and_explicit_registries() {
@@ -910,6 +1047,103 @@ mod tests {
         assert_eq!(
             endpoint.request_path("v2/team/app"),
             "/registry-prefix/v2/team/app"
+        );
+    }
+
+    #[test]
+    fn preserves_at_versus_colon_separators() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let parsed = RegistryReference::parse(&format!("registry.example/team/app@{digest}"))
+            .expect("digest reference");
+        assert!(parsed.is_digest());
+        assert_eq!(parsed.tag(), None);
+        assert_eq!(parsed.digest().map(ToString::to_string), Some(digest));
+
+        assert!(matches!(
+            RegistryReference::parse("registry.example/team/app@latest"),
+            Err(ReferenceError::InvalidDigest(_))
+        ));
+        assert!(matches!(
+            RegistryReference::parse("registry.example/team/app@sha256:nothex"),
+            Err(ReferenceError::InvalidDigest(_))
+        ));
+        assert!(matches!(
+            RegistryReference::parse("registry.example/team/app@"),
+            Err(ReferenceError::InvalidDigest(_))
+        ));
+
+        let tagged =
+            RegistryReference::parse("registry.example/team/app:latest").expect("tag reference");
+        assert_eq!(tagged.tag(), Some("latest"));
+        assert!(!tagged.is_digest());
+    }
+
+    #[test]
+    fn validates_raw_components_before_url_normalization() {
+        assert!(matches!(
+            RegistryEndpoint::parse("https://registry.example/a/../b"),
+            Err(ReferenceError::InvalidEndpoint)
+        ));
+        assert!(matches!(
+            RegistryEndpoint::parse("https://registry.example/%2e%2e/b"),
+            Err(ReferenceError::InvalidEndpoint)
+        ));
+        assert!(matches!(
+            RegistryEndpoint::parse("https://registry.example/a b"),
+            Err(ReferenceError::InvalidEndpoint)
+        ));
+        assert!(matches!(
+            RegistryEndpoint::parse("https://registry.example/a\\b"),
+            Err(ReferenceError::InvalidEndpoint)
+        ));
+        assert!(matches!(
+            RegistryReference::parse("https://registry.example/team/../app"),
+            Err(ReferenceError::InvalidRepository)
+        ));
+        assert!(matches!(
+            RegistryReference::parse("https://registry.example/team/app?x=1"),
+            Err(ReferenceError::EndpointHasQueryOrFragment)
+        ));
+        assert!(matches!(
+            RegistryReference::parse("https://user:pass@registry.example/team/app"),
+            Err(ReferenceError::CredentialsInUrl)
+        ));
+    }
+
+    #[test]
+    fn endpoint_parts_reject_authority_confusion() {
+        for host in ["evil?x", "evil#f", "evil/path", "evil:5000", "user@evil"] {
+            assert_eq!(
+                RegistryEndpoint::from_parts(RegistryScheme::Https, host, None, ""),
+                Err(ReferenceError::InvalidEndpoint),
+                "host {host}"
+            );
+        }
+        assert!(
+            RegistryEndpoint::from_parts(RegistryScheme::Https, "registry.example", None, "../out")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn urls_preserve_prefixes_and_the_root_trailing_slash() {
+        let root = RegistryEndpoint::parse("https://registry.example").expect("root endpoint");
+        assert_eq!(root.url(), "https://registry.example/");
+        assert_eq!(root.as_url(), "https://registry.example/");
+
+        let prefixed =
+            RegistryEndpoint::parse("https://registry.example/prefix/").expect("prefixed endpoint");
+        assert_eq!(prefixed.url(), "https://registry.example/prefix/");
+        let reference =
+            RegistryReference::from_parts("https://registry.example/prefix/", "team/app", "stable")
+                .expect("reference");
+        assert_eq!(
+            reference.as_url(),
+            "https://registry.example/prefix/team/app:stable"
+        );
+        assert_eq!(
+            reference.manifest_path(),
+            "/prefix/v2/team/app/manifests/stable"
         );
     }
 
