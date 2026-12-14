@@ -1,9 +1,9 @@
 //! The templates example in `README.md`, compiled and run.
 //!
-//! The README is crate documentation, but its `templates` example is marked
-//! `ignore` there because a doctest cannot enable a feature of the crate under
-//! test. This file is the executable half of that promise: it is the same code,
-//! and it only compiles when the feature that provides it is on.
+//! The README example is a doctest, and a doctest cannot turn a feature of the
+//! crate under test on, so the README gates its body on `templates`. This file is
+//! the executable half of that promise with the feature on: it is the same code,
+//! and it only compiles when the feature that provides it is enabled.
 
 #![cfg(feature = "templates")]
 #![allow(missing_docs)]

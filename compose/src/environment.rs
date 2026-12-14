@@ -4,11 +4,14 @@
 //! `neotales-env` publishes the platform rules this module uses and, since
 //! `0.1.0`, an environment map of its own. This module keeps a local map on
 //! purpose: `InterpolationValues` exposes infallible insertion, because the
-//! dotenv loader has already validated every key it inserts, and an `IndexMap`
-//! view that callers use for ordered iteration. Its twin is
-//! `neotales-docker-bake`'s `environment` module: the two crates must not
-//! depend on each other, and a shared crate holding this type would have to be
-//! published for either to be publishable. Keep the two copies in step.
+//! dotenv loader has already validated every key it inserts, and an ordered
+//! iterator that callers use without the backing container type becoming part of
+//! the public surface. Its twin is `neotales-docker-bake`'s `environment` module:
+//! the two crates must not depend on each other, and a shared crate holding this
+//! type would have to be published for either to be publishable. Keep the two
+//! copies in step.
+
+use std::{borrow::Cow, collections::HashMap};
 
 use indexmap::IndexMap;
 pub use neotales_env::Platform;
@@ -18,10 +21,16 @@ pub use neotales_env::Platform;
 /// On Windows, keys are compared ASCII case-insensitively and the spelling first
 /// inserted wins, so `Path` and `PATH` are one entry. No constructor reads the
 /// process environment: the values are the caller's.
+///
+/// A secondary index maps every key's platform-normalized spelling to the exact
+/// spelling retained in the ordered map, so every lookup and insertion is
+/// constant time rather than a scan over the entries. Iteration still follows
+/// the ordered map, so order and redaction are unchanged.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Environment {
     platform: Platform,
     values: IndexMap<String, String>,
+    index: HashMap<String, String>,
 }
 
 /// Metadata-only `Debug`: the values are a caller's injected secrets, so only
@@ -32,7 +41,7 @@ impl std::fmt::Debug for Environment {
             .debug_struct("Environment")
             .field("platform", &self.platform)
             .field("entries", &self.values.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -43,6 +52,7 @@ impl Environment {
         Self {
             platform,
             values: IndexMap::new(),
+            index: HashMap::new(),
         }
     }
 
@@ -58,17 +68,8 @@ impl Environment {
     /// an entry stored as `Path`.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&str> {
-        match self.platform {
-            Platform::Windows => self
-                .values
-                .iter()
-                .find(|(existing, _)| keys_equal(self.platform, existing, key))
-                .map(|(_, value)| value.as_str()),
-            // Unix keys compare bytes, so the ordered map's own O(1) lookup is
-            // exactly the documented rule; only case-insensitive key identity
-            // needs the scan.
-            _ => self.values.get(key).map(String::as_str),
-        }
+        let existing = self.index.get(&*normalize_key(self.platform, key))?;
+        self.values.get(existing).map(String::as_str)
     }
 
     /// Sets `key` to `value`, returning whatever it held before.
@@ -79,18 +80,17 @@ impl Environment {
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) -> Option<String> {
         let key = key.into();
         let value = value.into();
-        if self.platform != Platform::Windows {
-            return self.values.insert(key, value);
-        }
         if let Some(existing) = self
-            .values
-            .keys()
-            .find(|existing| keys_equal(self.platform, existing, &key))
+            .index
+            .get(&*normalize_key(self.platform, &key))
             .cloned()
         {
             return self.values.insert(existing, value);
         }
-        self.values.insert(key, value)
+        let normalized = normalize_key(self.platform, &key).into_owned();
+        self.values.insert(key.clone(), value);
+        self.index.insert(normalized, key);
+        None
     }
 
     /// Removes `key`, returning its value when it was set.
@@ -98,34 +98,47 @@ impl Environment {
     /// This is `shift_remove` rather than `swap_remove`, so the order of the
     /// remaining entries is preserved.
     pub fn remove(&mut self, key: &str) -> Option<String> {
-        if self.platform != Platform::Windows {
-            return self.values.shift_remove(key);
-        }
-        let existing = self
-            .values
-            .keys()
-            .find(|existing| keys_equal(self.platform, existing, key))
-            .cloned()?;
+        let existing = self.index.remove(&*normalize_key(self.platform, key))?;
         self.values.shift_remove(&existing)
     }
 
     /// Returns the entries in the order they were first inserted.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
+        self.values
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+    }
+
+    /// Returns the keys in the order they were first inserted.
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.values.keys().map(String::as_str)
+    }
+
+    /// Returns the number of entries.
     #[must_use]
-    pub fn as_map(&self) -> &IndexMap<String, String> {
-        &self.values
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns whether no entries were inserted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
     }
 }
-/// Compares two environment keys under `platform`'s rules.
+
+/// Returns the platform-normalized spelling of `key` used by the lookup index.
 ///
 /// `Platform` keeps its own comparison private, and these are the rules it
-/// documents: Windows folds ASCII case, every other platform compares bytes.
-fn keys_equal(platform: Platform, left: &str, right: &str) -> bool {
+/// documents: Windows folds ASCII case, every other platform compares bytes. A
+/// borrowed key costs nothing on Unix; only Windows allocates the folded form.
+fn normalize_key(platform: Platform, key: &str) -> Cow<'_, str> {
     match platform {
-        Platform::Windows => left.eq_ignore_ascii_case(right),
+        Platform::Windows => Cow::Owned(key.to_ascii_lowercase()),
         // Unix compares bytes. `Platform` is `#[non_exhaustive]`, so a future
         // target also falls back to the stricter byte comparison, where two
         // spellings are two keys. That can only under-merge, never silently
         // conflate two distinct names.
-        _ => left == right,
+        _ => Cow::Borrowed(key),
     }
 }

@@ -79,10 +79,12 @@ assert_eq!(runtime.project_name, "demo");
 🧮 **Merge values files for templates.** With `templates`, `parse_values` decodes JSON or YAML into the structured map a template ranges over, and `merge_values` recurses into nested mappings instead of replacing them. Numbers, booleans, and nulls stay distinct from strings.
 
 ```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "templates")]
+# {
 use neotales_docker_compose::{merge_values, parse_values};
 use neotales_sprig::Value;
 
-# fn example() -> Result<(), Box<dyn std::error::Error>> {
 let mut values = parse_values(
     "services:\n  api:\n    image: api:1\n    replicas: 3\n",
     "values.yaml",
@@ -98,11 +100,15 @@ assert_eq!(api.get("image"), Some(&Value::String("api:2".into())));
 // JSON integers decode to an exact `Int` (or `Uint` above `i64::MAX`), never a
 // float: `3` is `Value::Int(3)`, and a 64-bit id is not rounded.
 assert_eq!(api.get("replicas"), Some(&Value::Int(3)));
+# }
 # Ok(())
 # }
 ```
 
-The sample is compiled and run by the `--all-features` documentation pass and by `tests/readme_example.rs`, because `parse_values` and `merge_values` only exist with the `templates` feature.
+The sample is compiled and run by both documentation passes. `parse_values` and
+`merge_values` only exist with the `templates` feature, so the body is gated on
+it; with the feature off the doctest still compiles and runs, and the same code
+is exercised again by `tests/readme_example.rs` with the feature on.
 
 ## Redaction contract
 

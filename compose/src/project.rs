@@ -1113,7 +1113,7 @@ impl std::fmt::Debug for ComposeProjectService {
             .field("profiles", &self.profiles.len())
             .field("replicas", &self.replicas)
             .field("container_name", &self.container_name.is_some())
-            .field("pull_policy", &self.pull_policy)
+            .field("pull_policy", &self.pull_policy.is_some())
             .field("build", &self.build.is_some())
             .field("working_dir", &self.working_dir.is_some())
             .field("user", &self.user.is_some())
@@ -1134,8 +1134,8 @@ impl std::fmt::Debug for ComposeProjectService {
             .field("read_only", &self.read_only)
             .field("init", &self.init)
             .field("stop_grace_period", &self.stop_grace_period)
-            .field("stop_signal", &self.stop_signal)
-            .field("platform", &self.platform)
+            .field("stop_signal", &self.stop_signal.is_some())
+            .field("platform", &self.platform.is_some())
             .field("logging", &self.logging.is_some())
             .field("shm_size", &self.shm_size)
             .field("dns", &self.dns.len())
@@ -1145,14 +1145,14 @@ impl std::fmt::Debug for ComposeProjectService {
             .field("sysctls", &self.sysctls.len())
             .field("ulimits", &self.ulimits.len())
             .field("security_opt", &self.security_opt.len())
-            .field("isolation", &self.isolation)
-            .field("runtime", &self.runtime)
-            .field("pid", &self.pid)
-            .field("userns_mode", &self.userns_mode)
+            .field("isolation", &self.isolation.is_some())
+            .field("runtime", &self.runtime.is_some())
+            .field("pid", &self.pid.is_some())
+            .field("userns_mode", &self.userns_mode.is_some())
             .field("annotations", &self.annotations.len())
-            .field("network_mode", &self.network_mode)
+            .field("network_mode", &self.network_mode.is_some())
             .field("tmpfs", &self.tmpfs.len())
-            .field("domainname", &self.domainname)
+            .field("domainname", &self.domainname.is_some())
             .field("deploy", &self.deploy.is_some())
             .field("devices", &self.devices.len())
             .field("mem_limit", &self.mem_limit)
@@ -1164,7 +1164,7 @@ impl std::fmt::Debug for ComposeProjectService {
             .field("cpu_shares", &self.cpu_shares)
             .field("cpu_period", &self.cpu_period)
             .field("cpu_quota", &self.cpu_quota)
-            .field("cpuset", &self.cpuset)
+            .field("cpuset", &self.cpuset.is_some())
             .field("cpu_count", &self.cpu_count)
             .field("cpu_percent", &self.cpu_percent)
             .field("cpu_rt_period", &self.cpu_rt_period)
@@ -1173,14 +1173,14 @@ impl std::fmt::Debug for ComposeProjectService {
             .field("oom_kill_disable", &self.oom_kill_disable)
             .field("oom_score_adj", &self.oom_score_adj)
             .field("blkio_config", &self.blkio_config.is_some())
-            .field("cgroup_parent", &self.cgroup_parent)
+            .field("cgroup_parent", &self.cgroup_parent.is_some())
             .field("credential_spec", &self.credential_spec.is_some())
             .field("device_cgroup_rules", &self.device_cgroup_rules.len())
             .field("external_links", &self.external_links.len())
-            .field("ipc", &self.ipc)
-            .field("mac_address", &self.mac_address)
+            .field("ipc", &self.ipc.is_some())
+            .field("mac_address", &self.mac_address.is_some())
             .field("storage_opt", &self.storage_opt.len())
-            .field("uts", &self.uts)
+            .field("uts", &self.uts.is_some())
             .field("volumes_from", &self.volumes_from.len())
             .field("declared", &self.declared.len())
             .finish()
@@ -2938,10 +2938,22 @@ fn parse_source_with_processing(
                     )?
                 };
             }
-            "networks" => project.networks = parse_resources(value, path, "networks")?,
-            "volumes" => project.volumes = parse_resources(value, path, "volumes")?,
-            "configs" => project.configs = parse_config_resources(value, path, "configs")?,
-            "secrets" => project.secrets = parse_secret_resources(value, path, "secrets")?,
+            "networks" => {
+                project.networks =
+                    parse_resources(value, path, "networks", values, options.interpolation)?;
+            }
+            "volumes" => {
+                project.volumes =
+                    parse_resources(value, path, "volumes", values, options.interpolation)?;
+            }
+            "configs" => {
+                project.configs =
+                    parse_config_resources(value, path, "configs", values, options.interpolation)?;
+            }
+            "secrets" => {
+                project.secrets =
+                    parse_secret_resources(value, path, "secrets", values, options.interpolation)?;
+            }
             // `models` is validated and then dropped, which is exactly what
             // Docker does with it: measured on 29.8, a document with a `models`
             // block prints no `models` key at all, while `models: {llm: {}}` is
@@ -5070,6 +5082,8 @@ fn parse_resources(
     value: &Value,
     path: &str,
     kind: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<BTreeMap<String, ComposeProjectResource>, ComposeError> {
     let resources = mapping(value, path, &format!("$.{kind}"))?;
     reject_duplicate(resources, path, &format!("$.{kind}"))?;
@@ -5106,29 +5120,51 @@ fn parse_resources(
         for (key, value) in resource_map {
             let key = scalar_key(key, path, &resource_path)?;
             match key.as_str() {
-                "name" => parsed.name = scalar(value, path, &format!("{resource_path}.name"))?,
+                // Every scalar in a top-level resource is caller text and is
+                // interpolated exactly as a service field is: Compose expands the
+                // whole document before reading it, so a `${...}` here is not a
+                // literal. Reading the raw scalar left the value unresolved.
+                "name" => {
+                    parsed.name = resolved_scalar(
+                        value,
+                        path,
+                        &format!("{resource_path}.name"),
+                        values,
+                        policy,
+                    )?;
+                }
                 "external" => {
                     parsed.external = parse_bool(value, path, &resource_path, "external")?;
                 }
                 "driver" => {
-                    parsed.driver = Some(scalar(value, path, &format!("{resource_path}.driver"))?);
+                    parsed.driver = Some(resolved_scalar(
+                        value,
+                        path,
+                        &format!("{resource_path}.driver"),
+                        values,
+                        policy,
+                    )?);
                 }
                 // An `environment:` source names a variable rather than a file,
                 // and Docker supports it for both configs and secrets. Refusing
                 // the field made an ordinary compose file unusable, and the value
                 // is only read at the moment it is written into a container.
                 "environment" => {
-                    parsed.environment = Some(scalar(
+                    parsed.environment = Some(resolved_scalar(
                         value,
                         path,
                         &format!("{resource_path}.environment"),
+                        values,
+                        policy,
                     )?);
                 }
                 "labels" => {
-                    parsed.labels = string_map_without_interpolation(
+                    parsed.labels = string_map_values_interpolated(
                         value,
                         path,
                         &format!("{resource_path}.labels"),
+                        values,
+                        policy,
                     )?;
                 }
                 _ if key.starts_with("x-") => {}
@@ -5182,6 +5218,8 @@ fn parse_swarm_resource(
     kind: &str,
     name: &str,
     resource_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<SwarmResourceFields, ComposeError> {
     let resource_map = mapping(value, path, resource_path)?;
     reject_duplicate(resource_map, path, resource_path)?;
@@ -5193,10 +5231,26 @@ fn parse_swarm_resource(
     for (key, value) in resource_map {
         let key = scalar_key(key, path, resource_path)?;
         match key.as_str() {
-            "name" => engine_name = scalar(value, path, &format!("{resource_path}.name"))?,
+            // A top-level `configs`/`secrets` field is interpolated exactly like
+            // a service field: Compose expands the document before reading it.
+            "name" => {
+                engine_name = resolved_scalar(
+                    value,
+                    path,
+                    &format!("{resource_path}.name"),
+                    values,
+                    policy,
+                )?;
+            }
             "external" => external = parse_bool(value, path, resource_path, "external")?,
             "file" => {
-                file = Some(scalar(value, path, &format!("{resource_path}.file"))?);
+                file = Some(resolved_scalar(
+                    value,
+                    path,
+                    &format!("{resource_path}.file"),
+                    values,
+                    policy,
+                )?);
             }
             // An `environment:` source names a variable rather than a file, and
             // Docker supports it for both configs and secrets. Refusing the field
@@ -5204,17 +5258,21 @@ fn parse_swarm_resource(
             // at the moment it is written into a container, so nothing sensitive
             // is retained here.
             "environment" => {
-                environment = Some(scalar(
+                environment = Some(resolved_scalar(
                     value,
                     path,
                     &format!("{resource_path}.environment"),
+                    values,
+                    policy,
                 )?);
             }
             "labels" => {
-                labels = string_map_without_interpolation(
+                labels = string_map_values_interpolated(
                     value,
                     path,
                     &format!("{resource_path}.labels"),
+                    values,
+                    policy,
                 )?;
             }
             _ if key.starts_with("x-") => {}
@@ -5299,6 +5357,8 @@ fn parse_config_resources(
     value: &Value,
     path: &str,
     kind: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<BTreeMap<String, ComposeProjectConfig>, ComposeError> {
     let resources = mapping(value, path, &format!("$.{kind}"))?;
     reject_duplicate(resources, path, &format!("$.{kind}"))?;
@@ -5307,7 +5367,8 @@ fn parse_config_resources(
         let name = scalar_key(name, path, &format!("$.{kind}"))?;
         validate_service_name(&name, path, &format!("$.{kind}.{name}"))?;
         let resource_path = format!("$.{kind}.{name}");
-        let fields = parse_swarm_resource(resource, path, kind, &name, &resource_path)?;
+        let fields =
+            parse_swarm_resource(resource, path, kind, &name, &resource_path, values, policy)?;
         result.insert(
             name,
             ComposeProjectConfig {
@@ -5326,6 +5387,8 @@ fn parse_secret_resources(
     value: &Value,
     path: &str,
     kind: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<BTreeMap<String, ComposeProjectSecret>, ComposeError> {
     let resources = mapping(value, path, &format!("$.{kind}"))?;
     reject_duplicate(resources, path, &format!("$.{kind}"))?;
@@ -5334,7 +5397,8 @@ fn parse_secret_resources(
         let name = scalar_key(name, path, &format!("$.{kind}"))?;
         validate_service_name(&name, path, &format!("$.{kind}.{name}"))?;
         let resource_path = format!("$.{kind}.{name}");
-        let fields = parse_swarm_resource(resource, path, kind, &name, &resource_path)?;
+        let fields =
+            parse_swarm_resource(resource, path, kind, &name, &resource_path, values, policy)?;
         result.insert(
             name,
             ComposeProjectSecret {
@@ -8930,44 +8994,6 @@ fn parse_string_map(
     Ok(result)
 }
 
-fn string_map_without_interpolation(
-    value: &Value,
-    path: &str,
-    field_path: &str,
-) -> Result<BTreeMap<String, String>, ComposeError> {
-    let mut result = BTreeMap::new();
-    let mut insert = |key: String, value: String| -> Result<(), ComposeError> {
-        if result.insert(key.clone(), value).is_some() {
-            return Err(compose_error(
-                "compose_duplicate_key",
-                format!("duplicate string map key '{key}'"),
-                Some(path),
-                field_path,
-            ));
-        }
-        Ok(())
-    };
-    match value {
-        Value::Mapping(mapping) => {
-            reject_duplicate(mapping, path, field_path)?;
-            for (key, value) in mapping {
-                insert(
-                    scalar_key(key, path, field_path)?,
-                    scalar(value, path, field_path)?,
-                )?;
-            }
-        }
-        Value::Sequence(entries) => {
-            for entry in entries {
-                let (key, value) = string_map_sequence_entry(entry, path, field_path)?;
-                insert(key, value)?;
-            }
-        }
-        _ => return Err(string_map_type_error(path, field_path)),
-    }
-    Ok(result)
-}
-
 /// Parses a mapping whose **values** are interpolated and whose keys are not.
 ///
 /// A sequence spelling is refused: this is the shape Compose declares as a
@@ -9462,19 +9488,6 @@ fn resolve_env_files(
             let Some(contents) = supplied.get(key.as_str()) else {
                 return Err(missing_env_file(name, "env_file", &key, source_path));
             };
-            // The size is checked before the contents are used, so an oversized
-            // file is refused rather than copied and then refused.
-            if contents.len() > crate::MAX_DOTENV_BYTES {
-                return Err(compose_error(
-                    "compose_dotenv_too_large",
-                    format!(
-                        "dotenv source exceeds the {}-byte limit",
-                        crate::MAX_DOTENV_BYTES
-                    ),
-                    Some(source_path),
-                    &format!("$.services.{name}.env_file"),
-                ));
-            }
             let loaded = parse_env_file(
                 contents,
                 &key,
@@ -9619,6 +9632,21 @@ fn parse_env_file(
     values: &InterpolationValues,
     interpolation: InterpolationPolicy,
 ) -> Result<BTreeMap<String, String>, ComposeError> {
+    // Every auxiliary file read goes through here, so the byte size is checked
+    // here, before the contents are copied into a `DotenvSource`. `env_file`
+    // checked and `label_file` did not, which let a label file be copied into
+    // memory without a bound.
+    if contents.len() > crate::MAX_DOTENV_BYTES {
+        return Err(compose_error(
+            "compose_dotenv_too_large",
+            format!(
+                "dotenv source exceeds the {}-byte limit",
+                crate::MAX_DOTENV_BYTES
+            ),
+            Some(key),
+            field_path,
+        ));
+    }
     let label = key.to_owned();
     let source = crate::dotenv::DotenvSource::new(label.clone(), contents.to_owned());
     // The file's own assignments win over the caller's injected values, because

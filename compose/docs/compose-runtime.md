@@ -106,8 +106,12 @@ key constants are `COMPOSE_PROJECT_LABEL`, `COMPOSE_SERVICE_LABEL`,
 `ComposePlanOptions::default_network` makes the planner create the implicit
 `<project>_default` network. The library default is `false`, so an explicitly
 modeled project is planned exactly as written; a caller that executes containers
-against a daemon enables it. `ComposePlanOptions::applied_create` and
-`applied_up` set it together with the matching start behavior.
+against a daemon enables it. Image pulls follow the same rule: the default
+options request no pull operations and carry the strict policy, so a default plan
+never asks for an operation its policy would refuse. `applied_create` and
+`applied_up` are the daemon-facing opt-in — they set `default_network` together
+with the matching start behavior, request the pull operations, and open the pull
+gate.
 
 `ComposeProject::select_services_with_dependencies` selects services together
 with everything they require, in dependency order.

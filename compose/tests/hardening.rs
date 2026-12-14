@@ -328,7 +328,11 @@ fn plan_operations_are_strictly_unique() {
     );
     let plan = ComposePlanner::create(
         &shared,
-        ComposePlanOptions::default().with_policy(ComposePlanPolicy::permissive()),
+        ComposePlanOptions::default()
+            .with_policy(ComposePlanPolicy::permissive())
+            // The strict default asks for no pull operations; this test is about
+            // deduplicating the ones a daemon-facing plan does ask for.
+            .with_pull_images(true),
     )
     .expect("plan");
     let pulls = plan
@@ -492,7 +496,9 @@ fn mount_options_are_preserved_or_refused() {
     assert_eq!(container.binds, ["/src:/dst:ro,Z,rshared"]);
     assert_eq!(
         container.tmpfs.get("/scratch").map(String::as_str),
-        Some("size=67108864,mode=288")
+        // A tmpfs `mode=` is octal on both sides: `0440` parses to 288 and is
+        // emitted as `440`, which the kernel reads back as `0440`.
+        Some("size=67108864,mode=440")
     );
     assert_eq!(container.tmpfs.get("/plain").map(String::as_str), Some(""));
 

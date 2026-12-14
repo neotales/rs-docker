@@ -542,7 +542,11 @@ mod tests {
         ComposePlanner::create(
             &project,
             crate::ComposePlanOptions::default()
-                .with_policy(crate::ComposePlanPolicy::permissive()),
+                .with_policy(crate::ComposePlanPolicy::permissive())
+                // The pull operation is what makes the container create a
+                // *second* operation, which is the point of the ordering tests
+                // below; the strict default no longer asks for one.
+                .with_pull_images(true),
         )
         .expect("plan")
     }

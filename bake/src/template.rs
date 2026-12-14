@@ -289,13 +289,93 @@ mod sprig_helpers {
                 // source's depth and string budget first.
                 let mut source_bytes = 0usize;
                 super::check_value_budget(value, &mut source_bytes)?;
+                // Reserve the entry against the *aggregate* budget before the
+                // rendered copy exists. A rendered value can be longer than its
+                // source — a list renders brackets and separators — so the
+                // prospective rendered size is what has to fit. Rendering first
+                // and charging afterwards would materialize one entry past the
+                // aggregate limit before refusing it.
+                let reserved = name.len().saturating_add(rendered_value_bytes_bound(value));
+                if bytes.saturating_add(reserved) > MAX_TEMPLATE_VALUE_BYTES {
+                    return Err(Error::ResourceLimitExceeded);
+                }
                 let rendered = value.render();
-                account(&mut bytes, name.len())?;
-                account(&mut bytes, rendered.len())?;
+                // The reservation is an upper bound, so the sum of what was
+                // actually retained can never exceed the aggregate budget.
+                bytes = bytes
+                    .saturating_add(name.len())
+                    .saturating_add(rendered.len());
                 environment.insert(name.clone(), rendered);
             }
         }
         Ok(environment)
+    }
+
+    /// Returns an upper bound on the bytes [`HelperValue::render`] would write.
+    ///
+    /// The environment budget has to refuse an oversized entry *before* the
+    /// rendered copy exists, and the renderer has no output cap, so this walks
+    /// the same shape and counts what rendering writes: a list contributes a
+    /// bracket at each end plus a space between items, a map contributes
+    /// `map[`, a `key:` per member, a space between members and a closing
+    /// bracket, and a scalar contributes its own text. The value is depth- and
+    /// size-bounded by [`check_value_budget`] before this runs; each level's own
+    /// brackets are counted here, so the bound is never smaller than the
+    /// rendered text.
+    pub(super) fn rendered_value_bytes_bound(value: &HelperValue) -> usize {
+        // The renderer stops expanding a list or map at this depth and writes
+        // its placeholder instead. `check_value_budget` already refuses a value
+        // that deep, so the arm only keeps this walk total.
+        const RENDER_DEPTH_LIMIT: usize = 128;
+        let mut total = 0usize;
+        let mut stack = vec![(value, 1usize)];
+        while let Some((value, depth)) = stack.pop() {
+            match value {
+                HelperValue::String(text) | HelperValue::Object { display: text, .. } => {
+                    total = total.saturating_add(text.len());
+                }
+                // A method renders as its helper's name; the receiver is not
+                // printed.
+                HelperValue::Method { helper, .. } => {
+                    total = total.saturating_add(helper.len());
+                }
+                HelperValue::Bool(_) => total = total.saturating_add(5),
+                // `i64::MIN` is twenty characters with its sign, and the largest
+                // `u64` is twenty digits.
+                HelperValue::Int(_) | HelperValue::Uint(_) => total = total.saturating_add(20),
+                // The renderer stages the shortest scientific form in a 32-byte
+                // buffer and never writes more than that for one float.
+                HelperValue::Float(_) => total = total.saturating_add(32),
+                // `Null` renders as `<no value>`.
+                HelperValue::Null => total = total.saturating_add(10),
+                HelperValue::List(_) if depth >= RENDER_DEPTH_LIMIT => {
+                    total = total.saturating_add(5);
+                }
+                HelperValue::Map(_) if depth >= RENDER_DEPTH_LIMIT => {
+                    total = total.saturating_add(8);
+                }
+                HelperValue::List(values) => {
+                    total = total.saturating_add(2);
+                    total = total.saturating_add(values.len().saturating_sub(1));
+                    for value in values {
+                        stack.push((value, depth + 1));
+                    }
+                }
+                HelperValue::Map(values) => {
+                    total = total.saturating_add(5);
+                    total = total.saturating_add(values.len().saturating_sub(1));
+                    for (name, value) in values {
+                        total = total.saturating_add(name.len() + 1);
+                        stack.push((value, depth + 1));
+                    }
+                }
+                // `Value` is `#[non_exhaustive]`: a future variant this adapter
+                // cannot measure is treated as unbounded, so the entry is
+                // refused rather than under-counted.
+                _ => total = MAX_TEMPLATE_VALUE_BYTES,
+            }
+        }
+        total
     }
 }
 
@@ -554,7 +634,7 @@ mod tests {
 
     use super::{
         MAX_TEMPLATE_VALUE_BYTES,
-        sprig_helpers::{check_argument_budget, environment},
+        sprig_helpers::{check_argument_budget, environment, rendered_value_bytes_bound},
     };
 
     #[test]
@@ -580,5 +660,61 @@ mod tests {
         );
         let values = BTreeMap::from([("env".to_owned(), HelperValue::Map(entries))]);
         assert_eq!(environment(&values), Err(Error::ResourceLimitExceeded));
+    }
+
+    #[test]
+    fn multi_entry_environment_rendering_stops_at_the_remaining_budget() {
+        // The first entry consumes almost the whole aggregate budget; the
+        // second's source is tiny but a list renders brackets and a separator
+        // per item, so its prospective rendered size is what has to fit the
+        // remaining bytes. It is refused before its rendered copy exists.
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "FIRST".to_owned(),
+            HelperValue::String("x".repeat(MAX_TEMPLATE_VALUE_BYTES - 64)),
+        );
+        entries.insert(
+            "SECOND".to_owned(),
+            HelperValue::List(vec![HelperValue::String("y".to_owned()); 200]),
+        );
+        let values = BTreeMap::from([("env".to_owned(), HelperValue::Map(entries))]);
+        assert_eq!(environment(&values), Err(Error::ResourceLimitExceeded));
+    }
+
+    #[test]
+    fn the_rendered_environment_bound_covers_the_rendered_text() {
+        for value in [
+            HelperValue::String("text".to_owned()),
+            HelperValue::Int(i64::MIN),
+            HelperValue::Uint(u64::MAX),
+            HelperValue::Float(1.0e300),
+            HelperValue::Bool(true),
+            HelperValue::Null,
+            HelperValue::List(vec![
+                HelperValue::String("a".to_owned()),
+                HelperValue::List(vec![HelperValue::Int(-1)]),
+                HelperValue::Map(BTreeMap::from([(
+                    "name".to_owned(),
+                    HelperValue::String("value".to_owned()),
+                )])),
+            ]),
+            HelperValue::Object {
+                display: "object".to_owned(),
+                members: BTreeMap::from([(
+                    "name".to_owned(),
+                    HelperValue::String("value".to_owned()),
+                )]),
+            },
+            HelperValue::Method {
+                helper: "semver".to_owned(),
+                receiver: Box::new(HelperValue::String("1.2.3".to_owned())),
+            },
+        ] {
+            let rendered = value.render();
+            assert!(
+                rendered_value_bytes_bound(&value) >= rendered.len(),
+                "{rendered:?} exceeds its bound"
+            );
+        }
     }
 }

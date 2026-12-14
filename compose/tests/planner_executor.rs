@@ -21,9 +21,16 @@ fn project() -> ComposeProject {
 }
 
 fn plan() -> ComposePlan {
+    // The fixture is a daemon-facing rollout, so it explicitly asks for the pull
+    // operations the executor is expected to call; the strict default asks for
+    // none.
     ComposePlanner::create(
         &project(),
-        neotales_docker_compose::ComposePlanOptions::default(),
+        neotales_docker_compose::ComposePlanOptions::default()
+            .with_pull_images(true)
+            .with_policy(
+                neotales_docker_compose::ComposePlanPolicy::default().with_image_pulls(true),
+            ),
     )
     .expect("lifecycle plan")
 }

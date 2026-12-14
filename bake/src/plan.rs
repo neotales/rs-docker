@@ -563,6 +563,10 @@ struct ResolveFrame {
     next: usize,
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one inheritance walk keeps the frame transitions and the budget charge in view together"
+)]
 fn resolve_target(
     root: &str,
     document: &BakeDocument,
@@ -608,8 +612,28 @@ fn resolve_target(
                 Some(ResolveState::Resolved) => {
                     let base_definition = resolved
                         .get(&base)
-                        .cloned()
                         .ok_or_else(|| BakeError::MissingTarget(base.clone()))?;
+                    // Charge the prospective inherited bytes before the parent is
+                    // cloned or merged. `merge_definition` copies every retained
+                    // string of the base into this frame, so a target that inherits
+                    // one large base would otherwise materialize that copy before
+                    // the post-materialization limit could observe it. The
+                    // prospective size is the *merged* size, not the sum of the
+                    // two definitions: a base that overrides a field replaces it
+                    // rather than adding to it.
+                    let prospective = frames.last().map_or(0, |frame| {
+                        merged_definition_bytes(&frame.merged, base_definition)
+                    });
+                    if resolved_bytes
+                        .checked_add(prospective)
+                        .is_none_or(|next| next > MAX_EXPANDED_BYTES)
+                    {
+                        return Err(BakeError::ResourceLimitExceeded {
+                            resource: "resolved target document",
+                            limit: MAX_EXPANDED_BYTES,
+                        });
+                    }
+                    let base_definition = base_definition.clone();
                     if let Some(frame) = frames.last_mut() {
                         merge_definition(&mut frame.merged, &base_definition);
                     }
@@ -718,6 +742,103 @@ fn target_definition_bytes(definition: &TargetDefinition) -> usize {
     }
     for list in [&definition.tags, &definition.platforms] {
         for value in list.as_ref().into_iter().flatten() {
+            bytes = bytes.saturating_add(value.len());
+        }
+    }
+    bytes
+}
+
+/// Counts every retained byte of the definition `merge_definition` would build.
+///
+/// This is the prospective size the resolver charges *before* it clones a
+/// resolved base into an inheriting frame. It mirrors [`merge_definition`]
+/// exactly — a scalar from the overlay replaces the base's, a map entry from the
+/// overlay replaces the same-named base entry, and a list from the overlay
+/// replaces the base's list — so a document is never refused for a merged size
+/// it would not actually materialize.
+///
+/// `inherits` is not counted because [`merge_definition`] never copies it: the
+/// merged frame keeps no inherited base names, so copying that vector would
+/// charge bytes that are not retained.
+fn merged_definition_bytes(base: &TargetDefinition, overlay: &TargetDefinition) -> usize {
+    let mut bytes = 0usize;
+    for (base_value, overlay_value) in [
+        (&base.context, &overlay.context),
+        (&base.dockerfile, &overlay.dockerfile),
+        (&base.target, &overlay.target),
+        (&base.description, &overlay.description),
+    ] {
+        if let Some(value) = overlay_value.as_ref().or(base_value.as_ref()) {
+            bytes = bytes.saturating_add(value.len());
+        }
+    }
+    bytes = bytes.saturating_add(merged_argument_map_bytes(
+        base.args.as_ref(),
+        overlay.args.as_ref(),
+    ));
+    bytes = bytes.saturating_add(merged_argument_map_bytes(
+        base.labels.as_ref(),
+        overlay.labels.as_ref(),
+    ));
+    bytes = bytes.saturating_add(merged_context_map_bytes(
+        base.contexts.as_ref(),
+        overlay.contexts.as_ref(),
+    ));
+    for (base_values, overlay_values) in [
+        (&base.tags, &overlay.tags),
+        (&base.platforms, &overlay.platforms),
+    ] {
+        if let Some(values) = overlay_values.as_ref().or(base_values.as_ref()) {
+            for value in values {
+                bytes = bytes.saturating_add(value.len());
+            }
+        }
+    }
+    bytes
+}
+
+/// Counts the bytes of a merged build-argument or label map.
+fn merged_argument_map_bytes(
+    base: Option<&IndexMap<String, Option<String>>>,
+    overlay: Option<&IndexMap<String, Option<String>>>,
+) -> usize {
+    let mut bytes = 0usize;
+    if let Some(base) = base {
+        for (name, value) in base {
+            if overlay.is_some_and(|overlay| overlay.contains_key(name)) {
+                continue;
+            }
+            bytes = bytes.saturating_add(name.len());
+            bytes = bytes.saturating_add(value.as_ref().map_or(0, String::len));
+        }
+    }
+    if let Some(overlay) = overlay {
+        for (name, value) in overlay {
+            bytes = bytes.saturating_add(name.len());
+            bytes = bytes.saturating_add(value.as_ref().map_or(0, String::len));
+        }
+    }
+    bytes
+}
+
+/// Counts the bytes of a merged named-context map.
+fn merged_context_map_bytes(
+    base: Option<&IndexMap<String, String>>,
+    overlay: Option<&IndexMap<String, String>>,
+) -> usize {
+    let mut bytes = 0usize;
+    if let Some(base) = base {
+        for name in base.keys() {
+            if overlay.is_some_and(|overlay| overlay.contains_key(name)) {
+                continue;
+            }
+            bytes = bytes.saturating_add(name.len());
+            bytes = bytes.saturating_add(base[name].len());
+        }
+    }
+    if let Some(overlay) = overlay {
+        for (name, value) in overlay {
+            bytes = bytes.saturating_add(name.len());
             bytes = bytes.saturating_add(value.len());
         }
     }
@@ -1390,9 +1511,10 @@ mod tests {
 
     use super::{
         MAX_EXPANDED_BYTES, MAX_NAME_BYTES, NormalizedDocument, ResolvedTarget, VariableValues,
-        glob_matches, normalize_with_values,
+        glob_matches, merge_definition, merged_definition_bytes, normalize_with_values,
+        target_definition_bytes,
     };
-    use crate::{BakeError, MAX_DOCUMENT_BYTES, parse_json};
+    use crate::{BakeError, MAX_DOCUMENT_BYTES, TargetDefinition, parse_json};
 
     #[test]
     fn resolves_multiple_bases_from_left_to_right() {
@@ -1532,6 +1654,86 @@ mod tests {
         };
         assert_eq!(document.normalize(), Err(error.clone()));
         assert_eq!(document.plan(&["child199"]), Err(error));
+    }
+
+    #[test]
+    fn an_inherited_definition_is_charged_before_it_is_merged() {
+        // Sixty-seven inheritors of one 60 KiB base fill the expanded budget
+        // without exceeding it. The last target then inherits that base and
+        // overrides the description, which would leave a tiny *merged*
+        // definition — but the parent is cloned into the frame before the
+        // override replaces it, so the prospective merged size is what has to
+        // fit the remaining bytes. Charging only after the merge would let this
+        // document through while it transiently materialized one more copy.
+        let description = "x".repeat(60 * 1024);
+        let mut source = format!(r#"{{"target":{{"base":{{"description":"{description}"}}"#);
+        for index in 0..67 {
+            let _ = write!(source, r#","child{index}":{{"inherits":["base"]}}"#);
+        }
+        source.push_str(r#","override":{"inherits":["base"],"description":"tiny"}}}"#);
+        assert!(source.len() < MAX_DOCUMENT_BYTES);
+        let document = parse_json(&source).expect("valid JSON shape");
+        assert_eq!(
+            document.normalize(),
+            Err(BakeError::ResourceLimitExceeded {
+                resource: "resolved target document",
+                limit: MAX_EXPANDED_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn the_prospective_merge_size_matches_the_materialized_merge() {
+        // Every field kind is exercised, including a build argument and a label
+        // that the overlay replaces, and a context the overlay replaces, so the
+        // prospective accounting cannot drift from what merging retains.
+        let mut base = TargetDefinition {
+            inherits: vec!["ignored".to_owned()],
+            context: Some(".".to_owned()),
+            dockerfile: Some("Dockerfile".to_owned()),
+            args: Some(indexmap! {
+                "KEEP".to_owned() => Some("kept".to_owned()),
+                "REPLACED".to_owned() => Some("old".to_owned()),
+                "DEFAULTED".to_owned() => None,
+            }),
+            labels: Some(indexmap! {
+                "org.example.label".to_owned() => Some("value".to_owned()),
+            }),
+            contexts: Some(indexmap! {
+                "one".to_owned() => "target:one".to_owned(),
+            }),
+            tags: Some(vec!["base:1".to_owned()]),
+            platforms: Some(vec!["linux/amd64".to_owned()]),
+            target: Some("base-stage".to_owned()),
+            no_cache: Some(true),
+            pull: Some(false),
+            description: Some("base".to_owned()),
+        };
+        let overlay = TargetDefinition {
+            context: Some("src".to_owned()),
+            args: Some(indexmap! {
+                "REPLACED".to_owned() => Some("new".to_owned()),
+                "ADDED".to_owned() => Some("added".to_owned()),
+            }),
+            contexts: Some(indexmap! {
+                "two".to_owned() => "target:two".to_owned(),
+            }),
+            tags: Some(vec!["child:1".to_owned(), "child:2".to_owned()]),
+            platforms: Some(vec!["linux/arm64".to_owned()]),
+            description: Some("child".to_owned()),
+            ..TargetDefinition::default()
+        };
+
+        let prospective = merged_definition_bytes(&base, &overlay);
+        merge_definition(&mut base, &overlay);
+        // The merged frame keeps no inherited base names, so the prospective
+        // count (which excludes them) is exactly the merged definition's bytes
+        // without the declaration's own `inherits` vector.
+        let inherited_bytes = base.inherits.iter().map(String::len).sum::<usize>();
+        assert_eq!(
+            prospective,
+            target_definition_bytes(&base) - inherited_bytes
+        );
     }
 
     #[test]

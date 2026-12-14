@@ -254,7 +254,7 @@ pub(crate) fn parse_document(source: &str, path: &str) -> Result<YamlValue, Comp
     let mut receiver = Receiver::default();
     parser
         .load(&mut receiver, true)
-        .map_err(|error| parse_error(path, format!("could not parse Compose YAML: {error}")))?;
+        .map_err(|error| yaml_parse_error(path, &error))?;
     if let Some(reason) = receiver.failure {
         return Err(parse_error(
             path,
@@ -273,6 +273,38 @@ pub(crate) fn parse_document(source: &str, path: &str) -> Result<YamlValue, Comp
             path,
             "could not parse Compose YAML: the document is empty".to_owned(),
         )
+    })
+}
+
+/// A typed, owned YAML parse failure.
+///
+/// The parser's own message can quote the offending source text, so it is
+/// retained as [`ComposeError`]'s `source()` rather than folded into the
+/// caller-facing `message`. A caller that wants the detail walks the error
+/// chain; a log line that prints the diagnostic cannot.
+#[derive(Debug)]
+pub(crate) struct ComposeYamlError {
+    detail: String,
+}
+
+impl fmt::Display for ComposeYamlError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "could not parse Compose YAML: {}", self.detail)
+    }
+}
+
+impl std::error::Error for ComposeYamlError {}
+
+/// Wraps a parser scan failure as a safe diagnostic with a typed cause.
+fn yaml_parse_error(path: &str, error: &saphyr_parser::ScanError) -> ComposeError {
+    ComposeError::new(
+        "compose_parse",
+        "could not parse Compose YAML",
+        Some(path.to_owned()),
+        "$",
+    )
+    .with_cause(ComposeYamlError {
+        detail: error.to_string(),
     })
 }
 
@@ -705,6 +737,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::{YamlValue, parse_document};
+
+    #[test]
+    fn a_parse_failure_keeps_the_parser_error_as_a_typed_cause() {
+        let error =
+            parse_document("key: [1, 2\n", "compose.yaml").expect_err("malformed YAML document");
+        assert_eq!(error.code(), "compose_parse");
+        // The parser's own text can quote the offending source, so it is held as
+        // the structured cause rather than folded into the loggable message.
+        assert_eq!(error.message(), "could not parse Compose YAML");
+        assert!(std::error::Error::source(&error).is_some());
+    }
 
     #[test]
     fn reads_yaml_12_core_scalars() {

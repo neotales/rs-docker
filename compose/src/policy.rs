@@ -248,7 +248,7 @@ impl std::fmt::Debug for InterpolationValues {
         formatter
             .debug_struct("InterpolationValues")
             .field("platform", &self.environment.platform())
-            .field("entries", &self.environment.as_map().len())
+            .field("entries", &self.environment.len())
             .finish()
     }
 }
@@ -337,22 +337,19 @@ impl InterpolationValues {
 
     /// Returns values in first-selected insertion order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.environment
-            .as_map()
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
+        self.environment.iter()
     }
 
     /// Returns the number of injected values.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.environment.as_map().len()
+        self.environment.len()
     }
 
     /// Returns whether no values were injected.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.environment.as_map().is_empty()
+        self.environment.is_empty()
     }
 }
 

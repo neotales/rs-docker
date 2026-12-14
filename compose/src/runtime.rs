@@ -486,9 +486,14 @@ impl ComposeRuntime {
             volumes: BTreeMap::new(),
             containers: Vec::new(),
         };
-        runtime.bind_networks(project, plan);
-        runtime.bind_volumes(project, plan);
-        runtime.bind_containers(project, plan, &order)?;
+        // One budget for every spec the binding materializes: network specs
+        // first, then volume specs, then one container spec per replica. A
+        // separate budget per kind would let a project with a thousand networks
+        // and a thousand containers materialize twice the limit.
+        let mut spec_bytes = 0_usize;
+        runtime.bind_networks(project, plan, &mut spec_bytes)?;
+        runtime.bind_volumes(project, plan, &mut spec_bytes)?;
+        runtime.bind_containers(project, plan, &order, &mut spec_bytes)?;
         runtime.verify(project, plan)?;
         Ok(runtime)
     }
@@ -519,7 +524,12 @@ impl ComposeRuntime {
         &self.containers
     }
 
-    fn bind_networks(&mut self, project: &ComposeProject, plan: &ComposePlan) {
+    fn bind_networks(
+        &mut self,
+        project: &ComposeProject,
+        plan: &ComposePlan,
+        spec_bytes: &mut usize,
+    ) -> Result<(), ComposeError> {
         for (key, resource) in &project.networks {
             if resource.external {
                 continue;
@@ -529,6 +539,20 @@ impl ComposeRuntime {
             // whether or not any service implicitly attached to it, so skipping
             // it here left a planned operation with no spec. Only the
             // *synthesized* default below depends on `uses_default_network`.
+            // Charge the spec before its generated name, operation id, driver,
+            // and label map are materialized: the user labels are cloned into
+            // the spec, and they are the large part.
+            charge_spec_bytes(
+                spec_bytes,
+                estimate_resource_spec_bytes(
+                    project,
+                    plan,
+                    key,
+                    true,
+                    resource.driver.as_deref(),
+                    &resource.labels,
+                ),
+            )?;
             let name = project.resource_name(key, true);
             let operation_id = network_operation_id(&name);
             self.networks.insert(
@@ -552,6 +576,17 @@ impl ComposeRuntime {
                 .iter()
                 .any(|operation| operation.id == default_operation)
         {
+            charge_spec_bytes(
+                spec_bytes,
+                estimate_resource_spec_bytes(
+                    project,
+                    plan,
+                    crate::COMPOSE_DEFAULT_NETWORK_KEY,
+                    true,
+                    None,
+                    &BTreeMap::new(),
+                ),
+            )?;
             self.networks.insert(
                 default_operation.clone(),
                 ComposeNetworkSpec {
@@ -562,13 +597,30 @@ impl ComposeRuntime {
                 },
             );
         }
+        Ok(())
     }
 
-    fn bind_volumes(&mut self, project: &ComposeProject, plan: &ComposePlan) {
+    fn bind_volumes(
+        &mut self,
+        project: &ComposeProject,
+        plan: &ComposePlan,
+        spec_bytes: &mut usize,
+    ) -> Result<(), ComposeError> {
         for (key, resource) in &project.volumes {
             if resource.external {
                 continue;
             }
+            charge_spec_bytes(
+                spec_bytes,
+                estimate_resource_spec_bytes(
+                    project,
+                    plan,
+                    key,
+                    false,
+                    resource.driver.as_deref(),
+                    &resource.labels,
+                ),
+            )?;
             let name = project.resource_name(key, false);
             let operation_id = volume_operation_id(&name);
             self.volumes.insert(
@@ -581,6 +633,7 @@ impl ComposeRuntime {
                 },
             );
         }
+        Ok(())
     }
 
     /// Binds one container spec per replica of every service.
@@ -596,8 +649,8 @@ impl ComposeRuntime {
         project: &ComposeProject,
         plan: &ComposePlan,
         order: &[String],
+        spec_bytes: &mut usize,
     ) -> Result<(), ComposeError> {
-        let mut spec_bytes = 0_usize;
         for service_name in order {
             let service = project.service(service_name).ok_or_else(|| {
                 runtime_error(
@@ -609,8 +662,16 @@ impl ComposeRuntime {
             // Charge the service's aggregate spec budget before any of its
             // resource vectors are materialized. The estimate only reads model
             // fields, so moving it ahead of `mounts`/`network_attachments`
-            // means an oversized project is refused before the first clone.
-            let per_replica = estimate_spec_bytes(service);
+            // means an oversized project is refused before the first clone. The
+            // per-replica estimate includes the fields the binding *generates* —
+            // the container name, its operation identifier, and the ownership
+            // labels — which are not part of the service definition.
+            let per_replica = estimate_spec_bytes(service).saturating_add(generated_replica_bytes(
+                project,
+                plan,
+                service_name,
+                service,
+            ));
             if self.containers.len() + usize::try_from(service.replicas).unwrap_or(usize::MAX)
                 > MAX_RUNTIME_CONTAINERS
             {
@@ -622,18 +683,15 @@ impl ComposeRuntime {
                     "$.plan",
                 ));
             }
-            let total = per_replica
-                .checked_mul(usize::try_from(service.replicas).unwrap_or(usize::MAX))
-                .and_then(|bytes| spec_bytes.checked_add(bytes))
-                .filter(|bytes| *bytes <= MAX_RUNTIME_SPEC_BYTES)
-                .ok_or_else(|| {
-                    runtime_error(
-                        "compose_runtime_limit",
-                        "the runtime specification memory budget is exceeded".to_owned(),
-                        "$.plan",
-                    )
-                })?;
-            spec_bytes = total;
+            let replicas = usize::try_from(service.replicas).unwrap_or(usize::MAX);
+            let total = per_replica.checked_mul(replicas).ok_or_else(|| {
+                runtime_error(
+                    "compose_runtime_limit",
+                    "the runtime specification memory budget is exceeded".to_owned(),
+                    "$.plan",
+                )
+            })?;
+            charge_spec_bytes(spec_bytes, total)?;
             let attachments = network_attachments(project, service_name, service)?;
             let mounts = mounts(project, service_name, service)?;
             let resources = deploy_resources(service_name, service)?;
@@ -917,6 +975,149 @@ impl ComposeRuntime {
 
 /// Estimates the materialized size of one container spec.
 ///
+/// Charges `amount` bytes against the one runtime specification budget.
+///
+/// Every spec the binding materializes — network, volume, and per-replica
+/// container — is charged through this function *before* the spec is built, so
+/// the budget bounds what is allocated rather than reporting what was.
+fn charge_spec_bytes(spec_bytes: &mut usize, amount: usize) -> Result<(), ComposeError> {
+    *spec_bytes = spec_bytes
+        .checked_add(amount)
+        .filter(|bytes| *bytes <= MAX_RUNTIME_SPEC_BYTES)
+        .ok_or_else(|| {
+            runtime_error(
+                "compose_runtime_limit",
+                "the runtime specification memory budget is exceeded".to_owned(),
+                "$.plan",
+            )
+        })?;
+    Ok(())
+}
+
+/// Estimates the bytes a network or volume spec materializes.
+///
+/// The Engine name and its operation identifier are generated from the model, so
+/// they are estimated here without building either. The label map is the large
+/// part: every user label is cloned into the spec beside the ownership entries.
+fn estimate_resource_spec_bytes(
+    project: &ComposeProject,
+    plan: &ComposePlan,
+    key: &str,
+    network: bool,
+    driver: Option<&str>,
+    user_labels: &BTreeMap<String, String>,
+) -> usize {
+    let name_bytes = estimate_resource_name_bytes(project, key, network);
+    let prefix = if network { "network:" } else { "volume:" };
+    let mut total = prefix
+        .len()
+        .saturating_add(name_bytes)
+        .saturating_add(name_bytes);
+    total = total.saturating_add(driver.map_or(0, str::len));
+    total = total.saturating_add(estimate_labels_bytes(
+        project,
+        &plan.configuration_digest,
+        None,
+        user_labels,
+    ));
+    total.saturating_add(64)
+}
+
+/// Returns an upper bound on the generated Engine name of a network or volume.
+///
+/// [`ComposeProject::resource_name`] returns the declared `name:` when it is set
+/// and distinct from the Compose key, and `<project>_<key>` otherwise. Both
+/// lengths are compared so the bound holds whichever spelling the model takes.
+fn estimate_resource_name_bytes(project: &ComposeProject, key: &str, network: bool) -> usize {
+    let declared = if network {
+        project.networks.get(key)
+    } else {
+        project.volumes.get(key)
+    }
+    .map(|resource| resource.name.as_str())
+    .filter(|name| !name.is_empty() && *name != key);
+    let derived = project
+        .name
+        .len()
+        .saturating_add(1)
+        .saturating_add(key.len());
+    declared.map_or(derived, |name| name.len().max(derived))
+}
+
+/// Estimates the bytes an ownership label map materializes.
+fn estimate_labels_bytes(
+    project: &ComposeProject,
+    digest: &str,
+    service: Option<&str>,
+    user_labels: &BTreeMap<String, String>,
+) -> usize {
+    let mut total = 0usize;
+    for (key, value) in user_labels {
+        total = total.saturating_add(key.len() + value.len() + 2);
+    }
+    total = total.saturating_add(COMPOSE_PROJECT_LABEL.len() + project.name.len() + 2);
+    total = total.saturating_add(COMPOSE_VERSION_LABEL.len() + COMPOSE_VERSION_VALUE.len() + 2);
+    total = total.saturating_add(COMPOSE_CONFIG_DIGEST_LABEL.len() + digest.len() + 2);
+    if let Some(service) = service {
+        total = total.saturating_add(COMPOSE_SERVICE_LABEL.len() + service.len() + 2);
+    }
+    total
+}
+
+/// Estimates the fields one generated container spec adds beyond its service.
+///
+/// A container name, its operation identifier, and the ownership labels are
+/// generated per replica rather than copied from the service definition, so
+/// [`estimate_spec_bytes`] cannot see them. They are charged here, before the
+/// first replica of the service is built: a service with a very large replica
+/// count materializes one name and one label map per replica.
+fn generated_replica_bytes(
+    project: &ComposeProject,
+    plan: &ComposePlan,
+    service_name: &str,
+    service: &ComposeProjectService,
+) -> usize {
+    // `<project>-<service>-<replica>`, or the fixed `container_name`. The
+    // twelve-byte allowance covers the two separators and the longest `u32`
+    // replica number.
+    let name_bytes = service.container_name.as_ref().map_or_else(
+        || {
+            project
+                .name
+                .len()
+                .saturating_add(service_name.len())
+                .saturating_add(12)
+        },
+        String::len,
+    );
+    // The name is kept on the spec and again inside `container:<name>`.
+    let mut total = name_bytes.saturating_mul(2);
+    total = total.saturating_add(estimate_labels_bytes(
+        project,
+        &plan.configuration_digest,
+        Some(service_name),
+        &service.labels,
+    ));
+    total = total.saturating_add(COMPOSE_CONTAINER_NUMBER_LABEL.len() + 10 + 2);
+    total = total.saturating_add(COMPOSE_ONEOFF_LABEL.len() + COMPOSE_ONEOFF_VALUE.len() + 2);
+    if !service.depends_on.is_empty() {
+        let names = service
+            .depends_on
+            .iter()
+            .map(|dependency| dependency.service.len())
+            .sum::<usize>();
+        total = total
+            .saturating_add(COMPOSE_DEPENDS_ON_LABEL.len() + names + service.depends_on.len() + 2);
+    }
+    // The primary-network label carries the first attachment's Engine name.
+    let network_bytes = service.networks.first().map_or_else(
+        || estimate_resource_name_bytes(project, crate::COMPOSE_DEFAULT_NETWORK_KEY, true),
+        |network| estimate_resource_name_bytes(project, &network.name, true),
+    );
+    total = total.saturating_add(COMPOSE_NETWORK_LABEL.len() + network_bytes + 2);
+    total.saturating_add(64)
+}
+
 /// This is deliberately a cheap upper-bound-ish count of the strings the spec
 /// copies, not an exact allocator measurement: the point is to reject a project
 /// whose aggregate specs would be enormous before the first one is built. Every
@@ -1460,7 +1661,11 @@ fn mounts(
                         parts.push(format!("size={size}"));
                     }
                     if let Some(mode) = tmpfs.mode {
-                        parts.push(format!("mode={mode}"));
+                        // Linux parses a tmpfs `mode=` option as *octal*
+                        // (`mm/shmem.c`), so `01777` has to reach the kernel as
+                        // `1777`. Emitting the parsed number in decimal wrote
+                        // `1023`, which the kernel read as a different mode.
+                        parts.push(format!("mode={mode:o}"));
                     }
                     options = parts.join(",");
                 }
@@ -1663,7 +1868,10 @@ fn runtime_error(code: &str, message: String, path: &str) -> ComposeError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ComposeRuntime, container_operation_id, network_operation_id};
+    use super::{
+        ComposeRuntime, MAX_RUNTIME_SPEC_BYTES, charge_spec_bytes, container_operation_id,
+        estimate_resource_spec_bytes, generated_replica_bytes, network_operation_id,
+    };
     use crate::{
         ComposeMount, ComposeMountKind, ComposePlanOptions, ComposePlanPolicy, ComposePlanner,
         ComposeProject, ComposeProjectOptions, InterpolationValues,
@@ -1811,6 +2019,93 @@ mod tests {
     }
 
     #[test]
+    fn resetting_a_command_and_declaring_an_empty_one_are_different_bindings() {
+        // `command: null` resets the image's command and `command: []` declares
+        // an empty argv. The rendered document prints neither key, so the public
+        // digest cannot tell them apart; the concrete projection carries the
+        // declaration and reset bits, and that is what refuses the switch.
+        let declared =
+            project("name: demo\nservices:\n  app:\n    image: alpine\n    command: []\n");
+        let plan = ComposePlanner::create(
+            &declared,
+            ComposePlanOptions::default().with_default_network(true),
+        )
+        .expect("plan");
+        let reset =
+            project("name: demo\nservices:\n  app:\n    image: alpine\n    command: null\n");
+        assert_eq!(
+            crate::ComposeConfigRenderer::digest(&reset),
+            plan.configuration_digest,
+            "the redacted document is the same for both spellings"
+        );
+        let error = ComposeRuntime::bind(&reset, &plan).expect_err("command state changed");
+        assert_eq!(error.code(), "compose_runtime_digest_mismatch");
+    }
+
+    #[test]
+    fn network_and_volume_specs_are_charged_before_they_are_built() {
+        let project = project(
+            "name: demo\nnetworks:\n  private:\n    labels:\n      owner: platform\nvolumes:\n  data:\n    labels:\n      owner: platform\nservices:\n  app:\n    image: alpine\n    networks: [private]\n    volumes: ['data:/data']\n",
+        );
+        let plan = ComposePlanner::create(&project, ComposePlanOptions::default()).expect("plan");
+        let network = estimate_resource_spec_bytes(
+            &project,
+            &plan,
+            "private",
+            true,
+            None,
+            &project.networks["private"].labels,
+        );
+        let volume = estimate_resource_spec_bytes(
+            &project,
+            &plan,
+            "data",
+            false,
+            None,
+            &project.volumes["data"].labels,
+        );
+        // Each estimate carries the user label and the generated Engine name,
+        // so neither can be smaller than the label text it clones.
+        for estimate in [network, volume] {
+            assert!(estimate > "owner".len() + "platform".len());
+        }
+        // One budget covers both, and it is charged before either spec exists.
+        let mut used = MAX_RUNTIME_SPEC_BYTES - network - volume;
+        charge_spec_bytes(&mut used, network).expect("network fits");
+        charge_spec_bytes(&mut used, volume).expect("volume fits");
+        assert!(charge_spec_bytes(&mut used, 1).is_err());
+    }
+
+    #[test]
+    fn generated_replica_names_and_labels_are_charged_against_the_budget() {
+        // The service definition alone fits: a thousand replicas of a ~15.5 KiB
+        // spec sit under the 16 MiB budget. What pushes the binding over is the
+        // per-replica *generated* material — the container name, its operation
+        // identifier, and the ownership label map — none of which the service
+        // definition contains. Charging only the definition would let the
+        // binding materialize a thousand of each and then refuse nothing.
+        let mut source = String::from(
+            "name: demo\nservices:\n  app:\n    image: alpine\n    scale: 1000\n    environment:\n      BLOB: \"",
+        );
+        source.push_str(&"x".repeat(15_500));
+        source.push_str("\"\n");
+        let bounded = project(&source);
+        let service = bounded.service("app").expect("app");
+        let generated = generated_replica_bytes(
+            &bounded,
+            &ComposePlanner::create(&bounded, ComposePlanOptions::default()).expect("plan"),
+            "app",
+            service,
+        );
+        assert!(
+            generated > bounded.container_name("app", 1000).len() * 2,
+            "the generated name and the label map are both charged"
+        );
+        let error = bind(&source).expect_err("generated replica material");
+        assert_eq!(error.code(), "compose_runtime_limit");
+    }
+
+    #[test]
     fn a_spec_larger_than_the_byte_budget_fails_before_materializing_replicas() {
         let mut source = String::from(
             "name: demo\nservices:\n  app:\n    image: alpine\n    scale: 6\n    environment:\n      BLOB: \"",
@@ -1830,7 +2125,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tmpfs_octal_mode_is_emitted_as_the_parsed_decimal_value() {
+    fn a_tmpfs_octal_mode_is_emitted_as_octal() {
         let runtime = bind(
             "name: demo\nservices:\n  app:\n    image: alpine\n    volumes:\n      - type: tmpfs\n        target: /x\n        tmpfs:\n          mode: 01777\n",
         )
@@ -1838,11 +2133,12 @@ mod tests {
         let container = runtime
             .container(&container_operation_id("demo-app-1"))
             .expect("app");
-        // 01777 is octal for 1023. It is parsed once and emitted once as the
-        // number the request field carries, never re-read as octal.
+        // `01777` on a tmpfs mount is an octal mode, and the kernel parses the
+        // `mode=` option as octal too (`mm/shmem.c`). The request therefore
+        // carries `1777`, not the decimal value `1023` the document parses to.
         assert_eq!(
             container.tmpfs.get("/x").map(String::as_str),
-            Some("mode=1023")
+            Some("mode=1777")
         );
     }
 

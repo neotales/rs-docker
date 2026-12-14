@@ -141,25 +141,18 @@ fn windows_key_rules_preserve_first_spelling_and_last_value() {
     .into_parts()
     .1;
 
-    assert_eq!(values.environment().as_map().len(), 7);
-    assert_eq!(
-        values
-            .environment()
-            .as_map()
-            .keys()
-            .next()
-            .map(String::as_str),
-        Some("ROOT")
-    );
+    assert_eq!(values.environment().len(), 7);
+    assert_eq!(values.environment().keys().next(), Some("ROOT"));
     assert_eq!(values.get("path"), Some("second"));
-    assert!(!values.environment().as_map().contains_key("PATH"));
+    assert!(
+        !values.environment().keys().any(|key| key == "PATH"),
+        "the retained spelling is the first one inserted"
+    );
     assert_eq!(
         values
             .environment()
-            .as_map()
             .keys()
-            .find(|key| key.eq_ignore_ascii_case("PATH"))
-            .map(String::as_str),
+            .find(|key| key.eq_ignore_ascii_case("PATH")),
         Some("Path")
     );
 }

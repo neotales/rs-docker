@@ -374,41 +374,72 @@ fn materialize_document(
         // which cannot invent a value from a syntax this crate does not know.
         let quote = assignment.quote();
         let interpolated = matches!(quote, QuoteStyle::Unquoted | QuoteStyle::Double);
-        let source_value = assignment.value().to_owned();
+        let key = assignment.key();
+        let raw_value = assignment.value();
+        // What is left of the aggregate budget after this entry's key. The
+        // value is charged against it *before* it is expanded or copied, so a
+        // source of many assignments can never materialize more than the limit
+        // by doing it one small value at a time.
+        let remaining = MAX_DOTENV_EXPANDED_BYTES
+            .checked_sub(expanded_bytes)
+            .and_then(|remaining| remaining.checked_sub(key.len()))
+            .ok_or_else(|| expanded_limit(path))?;
         let value = if interpolated {
-            resolver::interpolate(&source_value, values, options.policy.interpolation).map_err(
-                |error| {
-                    ComposeError::new(
-                        error.code(),
-                        error.message(),
-                        Some(path.to_owned()),
-                        format!("$.dotenv[{}].value", assignment.span().start_line),
-                    )
-                },
-            )?
+            // The interpolation is bounded by the remaining budget, so its
+            // output cannot push the source past the limit; the check inside
+            // the expansion refuses before each append.
+            let mut budget = remaining;
+            resolver::interpolate_with_budget(
+                raw_value,
+                values,
+                options.policy.interpolation,
+                &format!("$.dotenv[{}].value", assignment.span().start_line),
+                &mut budget,
+            )
+            .map_err(|error| {
+                // The interpolation's own limit *is* this source's aggregate
+                // limit here, because the expansion was given only what is left
+                // of it. Report it as the dotenv limit the caller documents.
+                if error.code() == "compose_interpolation_limit" {
+                    return expanded_limit(path);
+                }
+                ComposeError::new(
+                    error.code(),
+                    error.message(),
+                    Some(path.to_owned()),
+                    format!("$.dotenv[{}].value", assignment.span().start_line),
+                )
+            })?
         } else {
-            source_value
+            // No expansion: the exact text is the value, and it is measured
+            // before it is copied.
+            if raw_value.len() > remaining {
+                return Err(expanded_limit(path));
+            }
+            raw_value.to_owned()
         };
-        // Charge the expanded entry before inserting it. The interpolation
+        // The expanded entry is charged before it is inserted. The interpolation
         // itself is bounded, but a source of many assignments would still
         // materialize their sum; the aggregate check happens before the value is
         // cloned into the map.
         expanded_bytes = expanded_bytes
-            .checked_add(assignment.key().len() + value.len())
+            .checked_add(key.len() + value.len())
             .filter(|bytes| *bytes <= MAX_DOTENV_EXPANDED_BYTES)
-            .ok_or_else(|| {
-                ComposeError::new(
-                    "compose_dotenv_too_large",
-                    format!(
-                        "dotenv source expands beyond the {MAX_DOTENV_EXPANDED_BYTES}-byte limit"
-                    ),
-                    Some(path.to_owned()),
-                    "$.dotenv",
-                )
-            })?;
-        let _ = values.insert(assignment.key().to_owned(), value);
+            .ok_or_else(|| expanded_limit(path))?;
+        let _ = values.insert(key.to_owned(), value);
     }
     Ok(())
+}
+
+/// Reports a dotenv source whose selected values would exceed the aggregate
+/// limit.
+fn expanded_limit(path: &str) -> ComposeError {
+    ComposeError::new(
+        "compose_dotenv_too_large",
+        format!("dotenv source expands beyond the {MAX_DOTENV_EXPANDED_BYTES}-byte limit"),
+        Some(path.to_owned()),
+        "$.dotenv",
+    )
 }
 
 /// Rejects the load when the caller's cancellation flag is set.

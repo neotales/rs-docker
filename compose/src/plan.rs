@@ -139,10 +139,13 @@ pub struct ComposePlanPolicy {
 }
 
 /// The default is [`ComposePlanPolicy::strict`]: every host-impacting gate,
-/// including `allow_image_pulls`, is closed until the caller opens it. The pull
-/// operations [`ComposePlanOptions::default`] asks for are enabled only by that
-/// options value explicitly calling [`ComposePlanPolicy::with_image_pulls`], so
-/// there is no path where a default policy authorizes a pull on its own.
+/// including `allow_image_pulls`, is closed until the caller opens it.
+///
+/// [`ComposePlanOptions::default`] does not open any of them. A caller that
+/// wants pull operations opts in explicitly, with [`Self::with_image_pulls`] on
+/// the policy (and [`ComposePlanOptions::with_pull_images`] on the options), or
+/// by choosing [`ComposePlanOptions::applied_up`]. There is no path where a
+/// default policy authorizes a pull on its own.
 impl Default for ComposePlanPolicy {
     fn default() -> Self {
         Self::strict()
@@ -285,30 +288,36 @@ pub struct ComposePlanOptions {
 impl Default for ComposePlanOptions {
     fn default() -> Self {
         Self {
-            pull_images: true,
+            // The strict default policy authorizes no pull, and the options
+            // agree with it: a default plan never asks for an operation the
+            // default policy would refuse. A caller that wants pulls enables
+            // both halves explicitly.
+            pull_images: false,
             start_services: true,
             include_down_operations: false,
             default_network: false,
             remove_volumes: false,
-            // Requesting pulls is the opt-in: the policy field itself defaults
-            // closed, and this options value is what says the caller wants the
-            // pull operations the flag above asks for.
-            policy: ComposePlanPolicy::strict().with_image_pulls(true),
+            policy: ComposePlanPolicy::strict(),
         }
     }
 }
 
 impl ComposePlanOptions {
     /// Creates options for a create-only plan.
+    ///
+    /// The default policy is strict and this constructor does not open it, so
+    /// image pulls are included only when the caller enables them, with
+    /// [`Self::with_pull_images`] and the matching policy gate — or by choosing
+    /// [`Self::applied_create`], which is the daemon-facing opt-in.
     #[must_use]
     pub const fn create() -> Self {
         Self {
-            pull_images: true,
+            pull_images: false,
             start_services: false,
             include_down_operations: false,
             default_network: false,
             remove_volumes: false,
-            policy: ComposePlanPolicy::strict().with_image_pulls(true),
+            policy: ComposePlanPolicy::strict(),
         }
     }
 
@@ -380,16 +389,29 @@ impl ComposePlanOptions {
     }
 
     /// Creates options for an applied `create` plan.
+    ///
+    /// This is the daemon-facing opt-in: it enables the implicit default
+    /// network and asks for image pulls, opening the pull gate together with the
+    /// pull operations so the request and the gate cannot disagree.
     #[must_use]
     pub fn applied_create() -> Self {
-        Self::create().with_default_network(true)
+        Self::create()
+            .with_default_network(true)
+            .with_pull_images(true)
+            .with_policy(ComposePlanPolicy::strict().with_image_pulls(true))
     }
 
     /// Creates options for an applied `up` plan.
+    ///
+    /// Like [`Self::applied_create`], this is the explicit opt-in to pull
+    /// operations, because it is the options value a caller uses to reach a
+    /// daemon.
     #[must_use]
     pub fn applied_up() -> Self {
         Self {
             default_network: true,
+            pull_images: true,
+            policy: ComposePlanPolicy::strict().with_image_pulls(true),
             ..Self::default()
         }
     }
@@ -452,9 +474,8 @@ impl ComposePlanner {
         // digest covers the unredacted projection and is crate-private, so the
         // binder can reject a plan whose hidden values changed while the public
         // document stayed byte-identical.
-        let concrete_config_digest = digest(&render_config(
+        let concrete_config_digest = digest(&render_concrete_config(
             project,
-            false,
             &ComposeRenderOptions::default(),
         ));
         let mut operations = Vec::new();
@@ -503,13 +524,11 @@ impl ComposePlanner {
                 for replica in (1..=service.replicas).rev() {
                     add_operation(
                         &mut operations,
-                        operation(
-                            "remove-container",
-                            ComposePlanOperationKind::RemoveContainer,
-                            project.container_name(service_name, replica),
-                            labels.clone(),
-                            BTreeMap::new(),
-                        ),
+                        "remove-container",
+                        ComposePlanOperationKind::RemoveContainer,
+                        &project.container_name(service_name, replica),
+                        &labels,
+                        BTreeMap::new(),
                         options.policy,
                         &mut plan_bytes,
                     )?;
@@ -521,13 +540,11 @@ impl ComposePlanner {
                 }
                 add_operation(
                     &mut operations,
-                    operation(
-                        "remove-network",
-                        ComposePlanOperationKind::RemoveNetwork,
-                        project.resource_name(key, true),
-                        resource_labels(project, None, &configuration_digest, &resource.labels),
-                        BTreeMap::new(),
-                    ),
+                    "remove-network",
+                    ComposePlanOperationKind::RemoveNetwork,
+                    &project.resource_name(key, true),
+                    &resource_labels(project, None, &configuration_digest, &resource.labels),
+                    BTreeMap::new(),
                     options.policy,
                     &mut plan_bytes,
                 )?;
@@ -538,13 +555,11 @@ impl ComposePlanner {
             {
                 add_operation(
                     &mut operations,
-                    operation(
-                        "remove-network",
-                        ComposePlanOperationKind::RemoveNetwork,
-                        project.default_network_name(),
-                        resource_labels(project, None, &configuration_digest, &BTreeMap::new()),
-                        BTreeMap::new(),
-                    ),
+                    "remove-network",
+                    ComposePlanOperationKind::RemoveNetwork,
+                    &project.default_network_name(),
+                    &resource_labels(project, None, &configuration_digest, &BTreeMap::new()),
+                    BTreeMap::new(),
                     options.policy,
                     &mut plan_bytes,
                 )?;
@@ -556,13 +571,11 @@ impl ComposePlanner {
                     }
                     add_operation(
                         &mut operations,
-                        operation(
-                            "remove-volume",
-                            ComposePlanOperationKind::RemoveVolume,
-                            project.resource_name(key, false),
-                            resource_labels(project, None, &configuration_digest, &resource.labels),
-                            BTreeMap::new(),
-                        ),
+                        "remove-volume",
+                        ComposePlanOperationKind::RemoveVolume,
+                        &project.resource_name(key, false),
+                        &resource_labels(project, None, &configuration_digest, &resource.labels),
+                        BTreeMap::new(),
                         options.policy,
                         &mut plan_bytes,
                     )?;
@@ -578,13 +591,11 @@ impl ComposePlanner {
             {
                 add_operation(
                     &mut operations,
-                    operation(
-                        "network",
-                        ComposePlanOperationKind::CreateNetwork,
-                        project.default_network_name(),
-                        resource_labels(project, None, &configuration_digest, &BTreeMap::new()),
-                        BTreeMap::new(),
-                    ),
+                    "network",
+                    ComposePlanOperationKind::CreateNetwork,
+                    &project.default_network_name(),
+                    &resource_labels(project, None, &configuration_digest, &BTreeMap::new()),
+                    BTreeMap::new(),
                     options.policy,
                     &mut plan_bytes,
                 )?;
@@ -603,13 +614,11 @@ impl ComposePlanner {
                 let intent = resource_intent(resource.driver.as_deref());
                 add_operation(
                     &mut operations,
-                    operation(
-                        "network",
-                        ComposePlanOperationKind::CreateNetwork,
-                        name,
-                        labels,
-                        intent,
-                    ),
+                    "network",
+                    ComposePlanOperationKind::CreateNetwork,
+                    &name,
+                    &labels,
+                    intent,
                     options.policy,
                     &mut plan_bytes,
                 )?;
@@ -624,13 +633,11 @@ impl ComposePlanner {
                 let intent = resource_intent(resource.driver.as_deref());
                 add_operation(
                     &mut operations,
-                    operation(
-                        "volume",
-                        ComposePlanOperationKind::CreateVolume,
-                        name,
-                        labels,
-                        intent,
-                    ),
+                    "volume",
+                    ComposePlanOperationKind::CreateVolume,
+                    &name,
+                    &labels,
+                    intent,
                     options.policy,
                     &mut plan_bytes,
                 )?;
@@ -666,13 +673,11 @@ impl ComposePlanner {
                         }
                         add_operation(
                             &mut operations,
-                            operation(
-                                "pull",
-                                ComposePlanOperationKind::PullImage,
-                                service.image.clone(),
-                                labels.clone(),
-                                intent,
-                            ),
+                            "pull",
+                            ComposePlanOperationKind::PullImage,
+                            &service.image,
+                            &labels,
+                            intent,
                             options.policy,
                             &mut plan_bytes,
                         )?;
@@ -683,13 +688,11 @@ impl ComposePlanner {
                     intent.insert("service".to_owned(), service_name.clone());
                     add_operation(
                         &mut operations,
-                        operation(
-                            "build",
-                            ComposePlanOperationKind::BuildImage,
-                            service.image.clone(),
-                            labels.clone(),
-                            intent,
-                        ),
+                        "build",
+                        ComposePlanOperationKind::BuildImage,
+                        &service.image,
+                        &labels,
+                        intent,
                         options.policy,
                         &mut plan_bytes,
                     )?;
@@ -699,26 +702,22 @@ impl ComposePlanner {
                     let intent = service_intent(service);
                     add_operation(
                         &mut operations,
-                        operation(
-                            "container",
-                            ComposePlanOperationKind::CreateContainer,
-                            name.clone(),
-                            labels.clone(),
-                            intent,
-                        ),
+                        "container",
+                        ComposePlanOperationKind::CreateContainer,
+                        &name,
+                        &labels,
+                        intent,
                         options.policy,
                         &mut plan_bytes,
                     )?;
                     if options.start_services {
                         add_operation(
                             &mut operations,
-                            operation(
-                                "start",
-                                ComposePlanOperationKind::StartContainer,
-                                name,
-                                labels.clone(),
-                                BTreeMap::new(),
-                            ),
+                            "start",
+                            ComposePlanOperationKind::StartContainer,
+                            &name,
+                            &labels,
+                            BTreeMap::new(),
                             options.policy,
                             &mut plan_bytes,
                         )?;
@@ -767,9 +766,22 @@ pub(crate) const MAX_COMPOSE_PLAN_OPERATIONS: usize = 100_000;
 /// enormous fails without ever materializing them.
 pub(crate) const MAX_COMPOSE_PLAN_BYTES: usize = 16 * 1024 * 1024;
 
+/// Appends one operation after charging its borrowed inputs against the budget.
+///
+/// The identifier, resource name, labels, and intent are measured from the
+/// borrows *before* any of them is cloned into the operation, so a plan whose
+/// operations would be enormous fails without materializing the offending one.
+/// `intent` is moved in rather than borrowed because it is built per operation
+/// by the caller and is the one input that already exists; every other input is
+/// still owned by the project or the plan and is only cloned here.
+#[allow(clippy::too_many_arguments)]
 fn add_operation(
     operations: &mut Vec<ComposePlanOperation>,
-    operation: ComposePlanOperation,
+    prefix: &str,
+    kind: ComposePlanOperationKind,
+    resource_name: &str,
+    labels: &BTreeMap<String, String>,
+    intent: BTreeMap<String, String>,
     policy: ComposePlanPolicy,
     plan_bytes: &mut usize,
 ) -> Result<(), ComposeError> {
@@ -781,18 +793,15 @@ fn add_operation(
             "$.plan",
         ));
     }
-    if let Some(violation) = policy.evaluate(&operation) {
-        return Err(ComposeError::new(
-            violation.code,
-            violation.message,
-            None,
-            "$.plan",
-        ));
-    }
     // Charge the operation before pushing it: the check must happen before the
     // clone, not after, or the budget is a report rather than a limit.
     *plan_bytes = plan_bytes
-        .checked_add(estimate_operation_bytes(&operation))
+        .checked_add(estimate_operation_bytes(
+            prefix,
+            resource_name,
+            labels,
+            &intent,
+        ))
         .filter(|bytes| *bytes <= MAX_COMPOSE_PLAN_BYTES)
         .ok_or_else(|| {
             ComposeError::new(
@@ -802,25 +811,47 @@ fn add_operation(
                 "$.plan",
             )
         })?;
+    let operation = operation(
+        prefix,
+        kind,
+        resource_name.to_owned(),
+        labels.clone(),
+        intent,
+    );
+    if let Some(violation) = policy.evaluate(&operation) {
+        return Err(ComposeError::new(
+            violation.code,
+            violation.message,
+            None,
+            "$.plan",
+        ));
+    }
     operations.push(operation);
     Ok(())
 }
 
-/// Estimates the bytes one operation materializes.
+/// Estimates the bytes one operation will materialize from its borrowed inputs.
 ///
 /// Every variable-length member is counted: the identifier, the resource name,
 /// each label key and value, and each intent key and value. The intent map is
 /// where a service's mount, namespace, port, and device markers live, so a
 /// service that widens an operation is charged for what it widened.
-fn estimate_operation_bytes(operation: &ComposePlanOperation) -> usize {
-    let mut total = operation
-        .id
+fn estimate_operation_bytes(
+    prefix: &str,
+    resource_name: &str,
+    labels: &BTreeMap<String, String>,
+    intent: &BTreeMap<String, String>,
+) -> usize {
+    // The identifier is `{prefix}:{resource_name}`.
+    let mut total = prefix
         .len()
-        .saturating_add(operation.resource_name.len());
-    for (key, value) in &operation.labels {
+        .saturating_add(1)
+        .saturating_add(resource_name.len())
+        .saturating_add(resource_name.len());
+    for (key, value) in labels {
         total = total.saturating_add(key.len() + value.len() + 2);
     }
-    for (key, value) in &operation.intent {
+    for (key, value) in intent {
         total = total.saturating_add(key.len() + value.len() + 2);
     }
     total.saturating_add(64)
@@ -1268,6 +1299,52 @@ fn render_config(
     options: &ComposeRenderOptions<'_>,
 ) -> String {
     render_document(project, redact, options, ComposeDialect::Spec).to_canonical_json()
+}
+
+/// Renders the canonical *concrete* projection of a project.
+///
+/// The rendered document cannot tell a service that omitted `command` from one
+/// that wrote `command: []`: Docker prints no key for either, because both mean
+/// "no argv to override". The plan binder has to tell them apart, because `null`
+/// resets the image's command and `[]` declares an empty one — two different
+/// container requests. So the concrete projection adds the declaration and reset
+/// bits for `command` and `entrypoint` to every service. They are booleans, so
+/// the projection is as value-free as the document it wraps; only the hidden
+/// command and entrypoint text the rendered document already carried stays.
+fn render_concrete_config(project: &ComposeProject, options: &ComposeRenderOptions<'_>) -> String {
+    let mut document = render_document(project, false, options, ComposeDialect::Spec);
+    if let plan_yaml::OrderedValue::Mapping(root) = &mut document
+        && let Some(plan_yaml::OrderedValue::Mapping(mut services)) = root.remove("services")
+    {
+        let mut annotated = plan_yaml::OrderedMap::new();
+        for (name, service) in &project.services {
+            let Some(plan_yaml::OrderedValue::Mapping(mut item)) = services.remove(name) else {
+                continue;
+            };
+            item.insert(
+                "commandDeclared".to_owned(),
+                plan_yaml::OrderedValue::Bool(service.declared_field("command")),
+            );
+            item.insert(
+                "commandReset".to_owned(),
+                plan_yaml::OrderedValue::Bool(service.command_reset),
+            );
+            item.insert(
+                "entrypointDeclared".to_owned(),
+                plan_yaml::OrderedValue::Bool(service.declared_field("entrypoint")),
+            );
+            item.insert(
+                "entrypointReset".to_owned(),
+                plan_yaml::OrderedValue::Bool(service.entrypoint_reset),
+            );
+            annotated.insert(name.clone(), plan_yaml::OrderedValue::Mapping(item));
+        }
+        root.insert(
+            "services".to_owned(),
+            plan_yaml::OrderedValue::Mapping(annotated),
+        );
+    }
+    document.to_canonical_json()
 }
 
 /// Renders the project as YAML in the Docker CLI's style.
@@ -3399,9 +3476,8 @@ pub(crate) fn digest(value: &str) -> String {
 /// recomputes, so a redacted value that changed between planning and binding is
 /// caught even though the public document is unchanged.
 pub(crate) fn concrete_digest(project: &ComposeProject) -> String {
-    digest(&render_config(
+    digest(&render_concrete_config(
         project,
-        false,
         &ComposeRenderOptions::default(),
     ))
 }
@@ -3433,12 +3509,20 @@ mod tests {
             "name: demo\nservices:\n  app:\n    image: alpine\n    environment:\n      API_TOKEN: super-secret\n    ports: ['8080:80']\n",
         );
         let policy = ComposePlanPolicy::permissive();
-        let first =
-            ComposePlanner::create(&project, ComposePlanOptions::default().with_policy(policy))
-                .expect("plan");
-        let second =
-            ComposePlanner::create(&project, ComposePlanOptions::default().with_policy(policy))
-                .expect("plan");
+        let first = ComposePlanner::create(
+            &project,
+            ComposePlanOptions::default()
+                .with_policy(policy)
+                .with_pull_images(true),
+        )
+        .expect("plan");
+        let second = ComposePlanner::create(
+            &project,
+            ComposePlanOptions::default()
+                .with_policy(policy)
+                .with_pull_images(true),
+        )
+        .expect("plan");
         assert_eq!(first, second);
         assert!(!first.config_json.contains("super-secret"));
         assert!(!first.to_json().contains("super-secret"));
@@ -3852,6 +3936,32 @@ networks:
     fn the_default_policy_requires_explicit_image_pull_opt_in() {
         assert_eq!(ComposePlanPolicy::default(), ComposePlanPolicy::strict());
         assert!(!ComposePlanPolicy::default().allow_image_pulls);
+    }
+
+    #[test]
+    fn default_planning_options_never_authorize_a_pull() {
+        // The options default used to ask for pull operations while opening the
+        // pull gate, which made the strict policy default meaningless. Both
+        // halves are closed now, and the two agree.
+        assert!(!ComposePlanOptions::default().pull_images);
+        assert_eq!(
+            ComposePlanOptions::default().policy,
+            ComposePlanPolicy::strict()
+        );
+        assert!(!ComposePlanOptions::create().pull_images);
+        assert_eq!(
+            ComposePlanOptions::create().policy,
+            ComposePlanPolicy::strict()
+        );
+        // The daemon-facing constructors are the explicit opt-in: they ask for
+        // the operation and open its gate together.
+        for applied in [
+            ComposePlanOptions::applied_create(),
+            ComposePlanOptions::applied_up(),
+        ] {
+            assert!(applied.pull_images);
+            assert!(applied.policy.allow_image_pulls);
+        }
     }
 
     #[test]

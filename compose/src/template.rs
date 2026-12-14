@@ -222,7 +222,6 @@ impl TemplateValues for InterpolationValues {
 impl TemplateValues for Environment {
     fn template_values(&self) -> BTreeMap<String, Value> {
         let values: BTreeMap<String, Value> = self
-            .as_map()
             .iter()
             .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
             .collect();

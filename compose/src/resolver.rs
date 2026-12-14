@@ -14,12 +14,14 @@ use crate::policy::{
 
 const MAX_EXPANSION_DEPTH: usize = 32;
 
-/// Maximum bytes one interpolation may materialize, including nested fallback
-/// expansions.
+/// Maximum bytes the interpolations of one resolve pass may materialize.
 ///
 /// The source size cap bounds the input; this bounds the output. A nested
 /// `${A:-${B:-...}}` chain or a fallback repeated across a large source could
-/// otherwise expand into a much larger string than the bytes it came from.
+/// otherwise expand into a much larger string than the bytes it came from. The
+/// budget is cumulative across every scalar the pass interpolates — not reset
+/// per scalar — because a document of many small expansions can add up to the
+/// same materialization as one large one.
 pub(crate) const MAX_INTERPOLATED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum include nesting the lightweight resolver will follow.
@@ -130,6 +132,10 @@ impl ComposeResolver {
         let mut merged = None;
         let mut ancestors = Vec::new();
         let mut work = 0_usize;
+        // One cumulative byte budget for every scalar this pass interpolates.
+        // A per-scalar reset let a document of many expansions materialize the
+        // limit once per scalar.
+        let mut interpolated_bytes = MAX_INTERPOLATED_BYTES;
         for document in documents {
             let expanded = resolve_document(
                 document,
@@ -139,6 +145,7 @@ impl ComposeResolver {
                 &mut ancestors,
                 0,
                 &mut work,
+                &mut interpolated_bytes,
             )?;
             merged = Some(merge_documents(merged, expanded, policy.merge)?);
         }
@@ -165,13 +172,31 @@ impl ComposeResolver {
 ///
 /// Returns an error when interpolation is disabled, a token is malformed,
 /// command substitution is present, a required value is absent, or expansion
-/// exceeds the bounded nesting depth.
+/// exceeds the bounded nesting depth or the output byte budget.
 pub fn interpolate(
     value: &str,
     values: &InterpolationValues,
     policy: InterpolationPolicy,
 ) -> Result<String, ComposeError> {
-    let path = "$";
+    // A single scalar expanded on its own gets the whole budget; the resolver
+    // passes one cumulative budget across every scalar instead.
+    let mut budget = MAX_INTERPOLATED_BYTES;
+    interpolate_with_budget(value, values, policy, "$", &mut budget)
+}
+
+/// Expands one scalar, charging a caller-owned cumulative budget.
+///
+/// The resolver shares one budget across every scalar in a pass, and the dotenv
+/// loader shares one across a source, so neither can materialize more than the
+/// limit by doing it in many small pieces. The budget is decremented as bytes
+/// are appended, before the append, so a refused expansion never exists.
+pub(crate) fn interpolate_with_budget(
+    value: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
+    path: &str,
+    budget: &mut usize,
+) -> Result<String, ComposeError> {
     // A Go template must be rendered before this runs. Nested Compose
     // expressions such as `${A:-${B}}` legitimately contain `}}`, so the check
     // walks balanced `${...}` spans instead of rejecting any `}}` it sees.
@@ -192,10 +217,11 @@ pub fn interpolate(
                 path,
             ));
         }
+        // The literal is copied into the output, so it is charged too.
+        charge_interpolated(budget, value.len(), path)?;
         return Ok(value.to_owned());
     }
-    let mut budget = MAX_INTERPOLATED_BYTES;
-    expand_explicit(value, values, policy, path, 0, &mut budget)
+    expand_explicit(value, values, policy, path, 0, budget)
 }
 
 /// Charges `amount` bytes against the interpolation budget.
@@ -260,6 +286,10 @@ fn matching_brace(characters: &[char], open: usize) -> Option<usize> {
     None
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the document, its policy, its include map, the traversal state, and the shared byte budget are all distinct"
+)]
 fn resolve_document(
     document: &ComposeDocument,
     values: &InterpolationValues,
@@ -268,6 +298,7 @@ fn resolve_document(
     ancestors: &mut Vec<String>,
     depth: usize,
     work: &mut usize,
+    budget: &mut usize,
 ) -> Result<ComposeDocument, ComposeError> {
     if depth > MAX_INCLUDE_DEPTH {
         return Err(ComposeError::new(
@@ -298,22 +329,27 @@ fn resolve_document(
     }
 
     let mut merged = None;
-    for include in &document.include {
-        let include_path = include_path(include, values, policy)?;
+    for (index, include) in document.include.iter().enumerate() {
+        // The caller-supplied identity key is what this pass looks up, but it is
+        // *interpolated*, so it is caller-derived text. A diagnostic names the
+        // declaration by position instead: an interpolated path may itself carry
+        // a value the caller injected, and an error message must never echo one.
+        let identity = format!("$.include[{index}]");
+        let include_path = include_path(include, values, policy, budget, &identity)?;
         if ancestors.iter().any(|ancestor| ancestor == &include_path) {
             return Err(ComposeError::new(
                 "compose_include_cycle",
-                format!("include cycle detected at '{include_path}'"),
+                "include cycle detected",
                 None,
-                "$.include",
+                identity,
             ));
         }
         let Some(included) = included_documents.get(&include_path) else {
             return Err(ComposeError::new(
                 "compose_include_missing",
-                format!("caller did not supply include '{include_path}'"),
+                "caller did not supply the referenced include document",
                 None,
-                "$.include",
+                identity,
             ));
         };
         ancestors.push(include_path);
@@ -325,6 +361,7 @@ fn resolve_document(
             ancestors,
             depth + 1,
             work,
+            budget,
         );
         ancestors.pop();
         merged = Some(merge_documents(merged, expanded?, policy.merge)?);
@@ -336,7 +373,7 @@ fn resolve_document(
     // the order the project loader uses, and it means a value an override file
     // supplies is resolved against the same values as the base without a second
     // pass that could expand a literal `$` the first pass produced.
-    let own = interpolate_document(own, values, policy)?;
+    let own = interpolate_document(own, values, policy, budget)?;
     merged = Some(merge_documents(merged, own, policy.merge)?);
     Ok(merged.unwrap_or_else(|| ComposeDocument {
         name: None,
@@ -351,17 +388,26 @@ fn include_path(
     include: &ComposeInclude,
     values: &InterpolationValues,
     policy: ComposePolicy,
+    budget: &mut usize,
+    identity: &str,
 ) -> Result<String, ComposeError> {
     // The result is the caller-supplied identity key, not a filesystem path this
     // crate resolved: `included_documents` is keyed by what the caller chose to
     // call the file. Diagnostics therefore name that identity and never a host
-    // path the crate never saw.
-    let path = interpolate(include.path.as_str(), values, policy.interpolation).map_err(|_| {
+    // path the crate never saw — or an interpolated value the caller injected.
+    let path = interpolate_with_budget(
+        include.path.as_str(),
+        values,
+        policy.interpolation,
+        identity,
+        budget,
+    )
+    .map_err(|_| {
         ComposeError::new(
             "compose_invalid_include",
             "include path contains invalid interpolation",
             None,
-            "$.include",
+            identity,
         )
     })?;
     if path.trim().is_empty() {
@@ -369,7 +415,7 @@ fn include_path(
             "compose_invalid_include",
             "include path must not be empty",
             None,
-            "$.include",
+            identity,
         ));
     }
     Ok(path)
@@ -423,13 +469,13 @@ fn interpolate_document(
     document: ComposeDocument,
     values: &InterpolationValues,
     policy: ComposePolicy,
+    budget: &mut usize,
 ) -> Result<ComposeDocument, ComposeError> {
     let name = document
         .name
         .as_deref()
-        .map(|value| interpolate(value, values, policy.interpolation))
-        .transpose()
-        .map_err(|error| rebase_error(&error, "$.name"))?;
+        .map(|value| interpolate_with_budget(value, values, policy.interpolation, "$.name", budget))
+        .transpose()?;
     if name
         .as_deref()
         .is_some_and(|value| !is_valid_project_name(value))
@@ -444,21 +490,28 @@ fn interpolate_document(
     let version = document
         .version
         .as_deref()
-        .map(|value| interpolate(value, values, policy.interpolation))
-        .transpose()
-        .map_err(|error| rebase_error(&error, "$.version"))?;
+        .map(|value| {
+            interpolate_with_budget(value, values, policy.interpolation, "$.version", budget)
+        })
+        .transpose()?;
 
     let mut services = BTreeMap::new();
     for (service_name, service) in document.services {
         let service_path = format!("$.services.{service_name}");
-        let image_text = interpolate(service.image.as_str(), values, policy.interpolation)
-            .map_err(|error| rebase_error(&error, &format!("{service_path}.image")))?;
+        let image_path = format!("{service_path}.image");
+        let image_text = interpolate_with_budget(
+            service.image.as_str(),
+            values,
+            policy.interpolation,
+            &image_path,
+            budget,
+        )?;
         let image = ImageReference::new(image_text).map_err(|_| {
             ComposeError::new(
                 "compose_invalid_image",
                 "expanded image must be a non-empty reference without whitespace",
                 None,
-                format!("{service_path}.image"),
+                image_path,
             )
         })?;
 
@@ -478,8 +531,13 @@ fn interpolate_document(
             }
             let path = format!("{service_path}.environment.{resolved_key}");
             let resolved_value = match value {
-                Some(value) => interpolate(value.as_str(), values, policy.interpolation)
-                    .map_err(|error| rebase_error(&error, &path))?,
+                Some(value) => interpolate_with_budget(
+                    value.as_str(),
+                    values,
+                    policy.interpolation,
+                    &path,
+                    budget,
+                )?,
                 None if policy.interpolation.mode == InterpolationMode::Disabled => {
                     return Err(ComposeError::new(
                         "compose_interpolation_disabled",
@@ -560,15 +618,6 @@ fn build_resolved(document: ComposeDocument) -> ResolvedComposeDocument {
     }
 }
 
-fn rebase_error(error: &ComposeError, path: &str) -> ComposeError {
-    ComposeError::new(
-        error.code(),
-        error.message(),
-        error.source_path().map(str::to_owned),
-        path,
-    )
-}
-
 fn expand_explicit(
     value: &str,
     values: &InterpolationValues,
@@ -591,7 +640,9 @@ fn expand_explicit(
     let mut index = 0;
     while index < characters.len() {
         if characters[index] != '$' {
-            charge_interpolated(budget, 1, path)?;
+            // A literal is appended as UTF-8, so a non-ASCII character costs
+            // more than the one byte a `char` was charged.
+            charge_interpolated(budget, characters[index].len_utf8(), path)?;
             output.push(characters[index]);
             index += 1;
             continue;
@@ -639,10 +690,11 @@ fn expand_explicit(
                 depth,
                 budget,
             )?;
-            // Charge before appending: the replacement's bytes have already been
-            // materialized by `resolve_expression`, so the check must precede the
-            // append rather than follow it.
-            charge_interpolated(budget, replacement.len(), path)?;
+            // `resolve_expression` has already charged the replacement's bytes
+            // as it materialized them — an injected value through
+            // `take_interpolated`, a fallback through its own expansion — so
+            // appending it here charges nothing a second time. Charging again
+            // would make the budget a function of how a value was spelled.
             output.push_str(&replacement);
             index = end + 1;
             continue;
@@ -659,7 +711,7 @@ fn expand_explicit(
             let name: String = characters[start..end].iter().collect();
             let replacement =
                 resolve_expression(&name, "", None, values, policy, path, depth, budget)?;
-            charge_interpolated(budget, replacement.len(), path)?;
+            // The replacement was charged as it was materialized.
             output.push_str(&replacement);
             index = end;
         } else {
