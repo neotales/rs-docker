@@ -19,10 +19,19 @@ categories = ["compilers", "network-programming"]
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+# The contract types are the reason this crate exists. The fixture adapter is a
+# testing aid, so it is on by default but removable: `--no-default-features`
+# builds the wire and contract types without `serde_json` or a tokio runtime.
+default = ["fixture"]
+fixture = ["dep:serde_json", "tokio/macros", "tokio/rt", "tokio/time"]
+
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
-tokio.workspace = true
+serde_json = { workspace = true, optional = true }
+# Only `sync` is needed by the contract types (channels and watch signals).
+# The `fixture` feature adds the runtime, macros, and timers it replays with.
+tokio = { version = "1.47", default-features = false, features = ["sync"] }
 url.workspace = true
 zeroize.workspace = true
 

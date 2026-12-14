@@ -7,6 +7,7 @@ pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A wire failure. Peer-provided text is never included in diagnostic output.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GrpcError {
     /// A message exceeds the configured or absolute limit.
     Oversized,
@@ -80,7 +81,9 @@ pub fn decode_message(input: &[u8], max: usize) -> Result<(u8, &[u8], usize), Gr
     if len > max.min(MAX_MESSAGE_BYTES) {
         return Err(GrpcError::Oversized);
     }
-    let end = 5 + len;
+    // The length prefix is `u32`, so this cannot overflow on any supported
+    // target, but keep the check explicit: framing arithmetic must never wrap.
+    let end = len.checked_add(5).ok_or(GrpcError::Oversized)?;
     if input.len() < end {
         return Err(GrpcError::Truncated);
     }

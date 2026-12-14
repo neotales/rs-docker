@@ -1,6 +1,12 @@
 #![allow(missing_docs)] // Internal cross-crate wire types, not a stable API.
 //! Minimal protobuf messages, without framing. `crate::grpc` supplies framing.
 //!
+//! This module is an internal, lockstep wire substrate shared with the
+//! `neotales-docker` Engine transport. It is `#[doc(hidden)]` and is not part
+//! of the supported public surface: field numbers, message shapes, and the
+//! [`Message`] trait follow the pinned BuildKit protobuf revision below and may
+//! change with it. The trait is sealed, so no external crate can implement it.
+//!
 //! Field numbers and wire types: moby/buildkit commit
 //! 6aebc64bd145fdf0bc27d439a75a47890fee80ba,
 //! `api/services/control/control.proto`, `session/secrets/secrets.proto`,
@@ -10,8 +16,16 @@
 //! Timestamp is google/protobuf/timestamp.proto (seconds=1, nanos=2).
 //! FileSync's packets are from tonistiigi/fsutil commit e075fd9305eb,
 //! `types/wire.proto` and `types/stat.proto`, pinned in BuildKit's go.mod.
+//!
+//! Decoding is budgeted. A frame may legally be four mebibytes of two-byte
+//! fields; without a budget that frame would materialise millions of decoded
+//! items, so every top-level decode carries a shared item and byte budget
+//! ([`MAX_DECODED_ITEMS`], [`MAX_DECODED_BYTES`]) that nested messages and map
+//! entries draw from. Encoding is bounded too: a message that cannot be
+//! represented within one frame ([`MAX_MESSAGE_BYTES`]) is rejected instead of
+//! being staged without limit.
 
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap, fmt, rc::Rc};
 
 use crate::grpc::MAX_MESSAGE_BYTES;
 
@@ -20,15 +34,56 @@ pub const FILESYNC_SERVICE: &str = "moby.filesync.v1.FileSync";
 pub const FILESEND_SERVICE: &str = "moby.filesync.v1.FileSend";
 pub const SSHFORWARD_SERVICE: &str = "moby.sshforward.v1.SSH";
 
+/// Maximum number of decoded items one top-level message may materialise.
+///
+/// An item is a nested message, a repeated entry, or a map entry. The limit is
+/// deliberately larger than any legitimate BuildKit status frame (hundreds of
+/// vertexes and logs) and small enough that a four-mebibyte frame of empty
+/// nested messages is rejected before it becomes a memory amplifier.
+pub const MAX_DECODED_ITEMS: usize = 16_384;
+
+/// Maximum number of bytes one top-level message may copy into owned storage.
+///
+/// Copied bytes are strings, byte fields, and map keys and values. The budget
+/// equals one frame, because a correct decoder copies each input byte at most
+/// once, so no valid frame is refused.
+pub const MAX_DECODED_BYTES: usize = MAX_MESSAGE_BYTES;
+
+/// A protobuf wire failure. Decoded payload bytes never appear in diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProtoError {
+    /// The input ended before the message was complete.
     Truncated,
+    /// A varint was non-canonical or wider than ten bytes.
     Varint,
+    /// A field number was zero or out of range.
     InvalidTag,
+    /// A wire type was not valid for the field that carried it.
     WireType,
+    /// A string field was not valid UTF-8.
     Utf8,
+    /// A message exceeded [`MAX_MESSAGE_BYTES`] while encoding or decoding.
     Oversized,
+    /// A decode exceeded [`MAX_DECODED_ITEMS`] or [`MAX_DECODED_BYTES`].
+    Budget,
 }
+
+impl fmt::Display for ProtoError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => formatter.write_str("protobuf input is truncated"),
+            Self::Varint => formatter.write_str("protobuf varint is not canonical"),
+            Self::InvalidTag => formatter.write_str("protobuf field number is invalid"),
+            Self::WireType => formatter.write_str("protobuf wire type is invalid for the field"),
+            Self::Utf8 => formatter.write_str("protobuf string field is not valid UTF-8"),
+            Self::Oversized => formatter.write_str("protobuf message exceeds the frame limit"),
+            Self::Budget => formatter.write_str("protobuf decode exceeds its decoded budget"),
+        }
+    }
+}
+
+impl std::error::Error for ProtoError {}
 
 type Result<T> = std::result::Result<T, ProtoError>;
 
@@ -55,22 +110,79 @@ fn fixed64(field: u32, value: u64, out: &mut Vec<u8>) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn bytes(field: u32, value: &[u8], out: &mut Vec<u8>) {
-    tag(field, 2, out);
-    varint(value.len() as u64, out);
-    out.extend_from_slice(value);
+fn varint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 128 {
+        value >>= 7;
+        len += 1;
+    }
+    len
 }
 
-fn string(field: u32, value: &str, out: &mut Vec<u8>) {
-    if !value.is_empty() {
-        bytes(field, value.as_bytes(), out);
+fn bytes(field: u32, value: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let len = u64::try_from(value.len()).map_err(|_| ProtoError::Oversized)?;
+    // Check the exact encoded size before appending, so a nested or repeated
+    // field cannot build a buffer that the frame cap later rejects.
+    let total = out
+        .len()
+        .checked_add(varint_len((u64::from(field) << 3) | 2))
+        .and_then(|total| total.checked_add(varint_len(len)))
+        .and_then(|total| total.checked_add(value.len()))
+        .ok_or(ProtoError::Oversized)?;
+    if total > MAX_MESSAGE_BYTES {
+        return Err(ProtoError::Oversized);
+    }
+    tag(field, 2, out);
+    varint(len, out);
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+fn string(field: u32, value: &str, out: &mut Vec<u8>) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    bytes(field, value.as_bytes(), out)
+}
+
+/// Decoded item and byte budget shared by one top-level decode and its nested
+/// readers. Not atomic: decoding is single-threaded and short-lived.
+#[derive(Debug, Default)]
+struct Budget {
+    items: Cell<usize>,
+    bytes: Cell<usize>,
+}
+
+impl Budget {
+    fn item(&self) -> Result<()> {
+        let next = self.items.get().checked_add(1).ok_or(ProtoError::Budget)?;
+        if next > MAX_DECODED_ITEMS {
+            return Err(ProtoError::Budget);
+        }
+        self.items.set(next);
+        Ok(())
+    }
+
+    fn bytes(&self, count: usize) -> Result<()> {
+        let next = self
+            .bytes
+            .get()
+            .checked_add(count)
+            .ok_or(ProtoError::Budget)?;
+        if next > MAX_DECODED_BYTES {
+            return Err(ProtoError::Budget);
+        }
+        self.bytes.set(next);
+        Ok(())
     }
 }
 
+/// A budgeted protobuf reader over one frame or one nested field.
 #[derive(Debug)]
 pub struct Reader<'a> {
     input: &'a [u8],
     pos: usize,
+    budget: Rc<Budget>,
 }
 
 impl<'a> Reader<'a> {
@@ -78,7 +190,15 @@ impl<'a> Reader<'a> {
         if input.len() > MAX_MESSAGE_BYTES {
             return Err(ProtoError::Oversized);
         }
-        Ok(Self { input, pos: 0 })
+        Ok(Self::within(input, Rc::new(Budget::default())))
+    }
+
+    fn within(input: &'a [u8], budget: Rc<Budget>) -> Self {
+        Self {
+            input,
+            pos: 0,
+            budget,
+        }
     }
 
     fn varint(&mut self) -> Result<u64> {
@@ -146,10 +266,67 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
+    /// Borrows a field, charging its length against the decoded byte budget.
+    fn copy_bytes(&mut self, wire: u8) -> Result<Vec<u8>> {
+        let value = self.bytes(wire)?;
+        self.budget.bytes(value.len())?;
+        Ok(value.to_vec())
+    }
+
     fn string(&mut self, wire: u8) -> Result<String> {
-        Ok(std::str::from_utf8(self.bytes(wire)?)
-            .map_err(|_| ProtoError::Utf8)?
-            .to_owned())
+        let value = std::str::from_utf8(self.bytes(wire)?).map_err(|_| ProtoError::Utf8)?;
+        self.budget.bytes(value.len())?;
+        Ok(value.to_owned())
+    }
+
+    /// Charges one decoded item for a repeated entry that is not a message.
+    fn item(&mut self) -> Result<()> {
+        self.budget.item()
+    }
+
+    fn child(&mut self, input: &'a [u8]) -> Reader<'a> {
+        Self::within(input, Rc::clone(&self.budget))
+    }
+
+    /// Decodes one nested message, charging one item against the budget.
+    fn message<M: Message>(&mut self, wire: u8) -> Result<M> {
+        let value = self.bytes(wire)?;
+        self.budget.item()?;
+        decode_reader(&mut self.child(value))
+    }
+
+    /// Decodes one string map entry, charging one item against the budget.
+    fn map(&mut self, wire: u8, map: &mut BTreeMap<String, String>) -> Result<()> {
+        let value = self.bytes(wire)?;
+        let mut reader = self.child(value);
+        let (mut key, mut entry) = (String::new(), String::new());
+        while let Some((field, wire)) = reader.next()? {
+            match field {
+                1 => key = reader.string(wire)?,
+                2 => entry = reader.string(wire)?,
+                _ => reader.skip(wire)?,
+            }
+        }
+        reader.budget.item()?;
+        map.insert(key, entry);
+        Ok(())
+    }
+
+    /// Decodes one bytes map entry, charging one item against the budget.
+    fn map_bytes(&mut self, wire: u8, map: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+        let value = self.bytes(wire)?;
+        let mut reader = self.child(value);
+        let (mut key, mut entry) = (String::new(), Vec::new());
+        while let Some((field, wire)) = reader.next()? {
+            match field {
+                1 => key = reader.string(wire)?,
+                2 => entry = reader.copy_bytes(wire)?,
+                _ => reader.skip(wire)?,
+            }
+        }
+        reader.budget.item()?;
+        map.insert(key, entry);
+        Ok(())
     }
 
     fn skip(&mut self, wire: u8) -> Result<()> {
@@ -172,54 +349,83 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub trait Message: Sized + Default {
-    fn encode_to(&self, out: &mut Vec<u8>);
+/// A protobuf message with a pinned wire form.
+///
+/// The trait is sealed: only the message types in this module implement it.
+/// Callers use the provided [`Message::encode`], [`Message::try_encode`], and
+/// [`Message::decode`] methods and never implement the trait themselves.
+pub trait Message: Sized + Default + private::Sealed {
+    /// Appends this message's fields to `out`.
+    ///
+    /// # Errors
+    /// Returns [`ProtoError::Oversized`] when the message cannot fit one frame.
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()>;
+
+    /// Merges one decoded field into this message.
+    ///
+    /// # Errors
+    /// Returns a wire error for malformed input or an exhausted budget.
     fn merge_field(&mut self, field: u32, wire: u8, reader: &mut Reader<'_>) -> Result<()>;
 
-    fn encode(&self) -> Vec<u8> {
+    /// Encodes this message, rejecting a result larger than one frame.
+    ///
+    /// # Errors
+    /// Returns [`ProtoError::Oversized`] when the message cannot fit one frame.
+    fn try_encode(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.encode_to(&mut out);
-        out
-    }
-
-    fn decode(input: &[u8]) -> Result<Self> {
-        let mut reader = Reader::new(input)?;
-        let mut value = Self::default();
-        while let Some((field, wire)) = reader.next()? {
-            value.merge_field(field, wire, &mut reader)?;
+        self.encode_to(&mut out)?;
+        if out.len() > MAX_MESSAGE_BYTES {
+            return Err(ProtoError::Oversized);
         }
-        Ok(value)
+        Ok(out)
+    }
+
+    /// Encodes this message without reporting an oversized result.
+    ///
+    /// A message that cannot be represented within one frame encodes to an
+    /// empty buffer; use [`Message::try_encode`] to observe the failure.
+    fn encode(&self) -> Vec<u8> {
+        self.try_encode().unwrap_or_default()
+    }
+
+    /// Decodes one message with a fresh decoded item and byte budget.
+    ///
+    /// # Errors
+    /// Returns a wire error for malformed input or an exhausted budget.
+    fn decode(input: &[u8]) -> Result<Self> {
+        decode_reader(&mut Reader::new(input)?)
     }
 }
 
-fn nested<M: Message>(field: u32, message: &M, out: &mut Vec<u8>) {
-    bytes(field, &message.encode(), out);
+mod private {
+    /// Seals [`super::Message`] so external crates cannot implement it.
+    pub trait Sealed {}
 }
 
-fn map_encode(field: u32, map: &BTreeMap<String, String>, out: &mut Vec<u8>) {
+fn decode_reader<M: Message>(reader: &mut Reader<'_>) -> Result<M> {
+    let mut value = M::default();
+    while let Some((field, wire)) = reader.next()? {
+        value.merge_field(field, wire, reader)?;
+    }
+    Ok(value)
+}
+
+fn nested<M: Message>(field: u32, message: &M, out: &mut Vec<u8>) -> Result<()> {
+    let child = message.try_encode()?;
+    bytes(field, &child, out)
+}
+
+fn map_encode(field: u32, map: &BTreeMap<String, String>, out: &mut Vec<u8>) -> Result<()> {
     for (key, value) in map {
         let mut entry = Vec::new();
-        string(1, key, &mut entry);
-        string(2, value, &mut entry);
-        bytes(field, &entry, out);
+        string(1, key, &mut entry)?;
+        string(2, value, &mut entry)?;
+        bytes(field, &entry, out)?;
     }
-}
-
-fn map_decode(input: &[u8], map: &mut BTreeMap<String, String>) -> Result<()> {
-    let mut r = Reader::new(input)?;
-    let (mut key, mut value) = (String::new(), String::new());
-    while let Some((field, wire)) = r.next()? {
-        match field {
-            1 => key = r.string(wire)?,
-            2 => value = r.string(wire)?,
-            _ => r.skip(wire)?,
-        }
-    }
-    map.insert(key, value);
     Ok(())
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct SolveRequest {
     pub reference: String,
     pub frontend: String,
@@ -227,6 +433,20 @@ pub struct SolveRequest {
     pub session: String,
     pub exporters: Vec<Exporter>,
     pub cache: CacheOptions,
+}
+
+impl fmt::Debug for SolveRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SolveRequest")
+            .field("reference_bytes", &self.reference.len())
+            .field("frontend", &self.frontend)
+            .field("frontend_attrs", &self.frontend_attrs.len())
+            .field("session_bytes", &self.session.len())
+            .field("exporters", &self.exporters.len())
+            .field("cache", &self.cache)
+            .finish()
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -241,9 +461,10 @@ pub struct CacheOptionsEntry {
     pub attrs: BTreeMap<String, String>,
 }
 
-impl std::fmt::Debug for CacheOptionsEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CacheOptionsEntry")
+impl fmt::Debug for CacheOptionsEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CacheOptionsEntry")
             .field("kind", &self.kind)
             .field("attrs", &"<withheld>")
             .finish()
@@ -251,14 +472,16 @@ impl std::fmt::Debug for CacheOptionsEntry {
 }
 
 impl Message for CacheOptionsEntry {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.kind, out);
-        map_encode(2, &self.attrs, out);
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.kind, out)?;
+        map_encode(2, &self.attrs, out)?;
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.kind = r.string(wire)?,
-            2 => map_decode(r.bytes(wire)?, &mut self.attrs)?,
+            2 => r.map(wire, &mut self.attrs)?,
             _ => r.skip(wire)?,
         }
         Ok(())
@@ -266,22 +489,20 @@ impl Message for CacheOptionsEntry {
 }
 
 impl Message for CacheOptions {
-    fn encode_to(&self, out: &mut Vec<u8>) {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
         for export in &self.exports {
-            nested(4, export, out);
+            nested(4, export, out)?;
         }
         for import in &self.imports {
-            nested(5, import, out);
+            nested(5, import, out)?;
         }
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
-            4 => self
-                .exports
-                .push(CacheOptionsEntry::decode(r.bytes(wire)?)?),
-            5 => self
-                .imports
-                .push(CacheOptionsEntry::decode(r.bytes(wire)?)?),
+            4 => self.exports.push(r.message(wire)?),
+            5 => self.imports.push(r.message(wire)?),
             _ => r.skip(wire)?,
         }
         Ok(())
@@ -289,20 +510,33 @@ impl Message for CacheOptions {
 }
 
 /// `moby.buildkit.v1.Exporter`, from control.proto.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct Exporter {
     pub kind: String,
     pub attrs: BTreeMap<String, String>,
 }
-impl Message for Exporter {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.kind, out);
-        map_encode(2, &self.attrs, out);
+
+impl fmt::Debug for Exporter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Exporter")
+            .field("kind_bytes", &self.kind.len())
+            .field("attrs", &self.attrs.len())
+            .finish()
     }
+}
+
+impl Message for Exporter {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.kind, out)?;
+        map_encode(2, &self.attrs, out)?;
+        Ok(())
+    }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.kind = r.string(wire)?,
-            2 => map_decode(r.bytes(wire)?, &mut self.attrs)?,
+            2 => r.map(wire, &mut self.attrs)?,
             _ => r.skip(wire)?,
         }
         Ok(())
@@ -310,35 +544,46 @@ impl Message for Exporter {
 }
 
 impl Message for SolveRequest {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.reference, out);
-        string(5, &self.session, out);
-        string(6, &self.frontend, out);
-        map_encode(7, &self.frontend_attrs, out);
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.reference, out)?;
+        string(5, &self.session, out)?;
+        string(6, &self.frontend, out)?;
+        map_encode(7, &self.frontend_attrs, out)?;
         if !self.cache.exports.is_empty() || !self.cache.imports.is_empty() {
-            nested(8, &self.cache, out);
+            nested(8, &self.cache, out)?;
         }
         for exporter in &self.exporters {
-            nested(13, exporter, out);
+            nested(13, exporter, out)?;
         }
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.reference = r.string(wire)?,
             5 => self.session = r.string(wire)?,
             6 => self.frontend = r.string(wire)?,
-            7 => map_decode(r.bytes(wire)?, &mut self.frontend_attrs)?,
-            8 => self.cache = CacheOptions::decode(r.bytes(wire)?)?,
-            13 => self.exporters.push(Exporter::decode(r.bytes(wire)?)?),
+            7 => r.map(wire, &mut self.frontend_attrs)?,
+            8 => self.cache = r.message(wire)?,
+            13 => self.exporters.push(r.message(wire)?),
             _ => r.skip(wire)?,
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct SolveResponse {
     pub exporter_response: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for SolveResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SolveResponse")
+            .field("exporter_response", &self.exporter_response.len())
+            .finish()
+    }
 }
 
 /// BuildKit's `InfoResponse`, from control.proto and api/types/worker.proto.
@@ -346,15 +591,18 @@ pub struct SolveResponse {
 pub struct InfoResponse {
     pub version: Option<BuildkitVersion>,
 }
+
 impl Message for InfoResponse {
-    fn encode_to(&self, out: &mut Vec<u8>) {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
         if let Some(version) = &self.version {
-            nested(1, version, out);
+            nested(1, version, out)?;
         }
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
-            1 => self.version = Some(BuildkitVersion::decode(r.bytes(wire)?)?),
+            1 => self.version = Some(r.message(wire)?),
             _ => r.skip(wire)?,
         }
         Ok(())
@@ -369,13 +617,16 @@ pub struct BuildkitVersion {
     pub revision: String,
     pub dockerfile_version: String,
 }
+
 impl Message for BuildkitVersion {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.package, out);
-        string(2, &self.version, out);
-        string(3, &self.revision, out);
-        string(4, &self.dockerfile_version, out);
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.package, out)?;
+        string(2, &self.version, out)?;
+        string(3, &self.revision, out)?;
+        string(4, &self.dockerfile_version, out)?;
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.package = r.string(wire)?,
@@ -387,13 +638,15 @@ impl Message for BuildkitVersion {
         Ok(())
     }
 }
+
 impl Message for SolveResponse {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        map_encode(1, &self.exporter_response, out);
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        map_encode(1, &self.exporter_response, out)
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
-            1 => map_decode(r.bytes(wire)?, &mut self.exporter_response)?,
+            1 => r.map(wire, &mut self.exporter_response)?,
             _ => r.skip(wire)?,
         }
         Ok(())
@@ -405,15 +658,18 @@ pub struct Timestamp {
     pub seconds: i64,
     pub nanos: i32,
 }
+
 impl Message for Timestamp {
-    fn encode_to(&self, out: &mut Vec<u8>) {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
         if self.seconds != 0 {
             number(1, self.seconds.cast_unsigned(), out);
         }
         if self.nanos != 0 {
             number(2, i64::from(self.nanos).cast_unsigned(), out);
         }
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.seconds = r.number(wire)?.cast_signed(),
@@ -431,10 +687,12 @@ impl Message for Timestamp {
 pub struct StatusRequest {
     pub reference: String,
 }
+
 impl Message for StatusRequest {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.reference, out);
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.reference, out)
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.reference = r.string(wire)?,
@@ -454,32 +712,38 @@ pub struct Vertex {
     pub completed: Option<Timestamp>,
     pub error: String,
 }
+
 impl Message for Vertex {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.digest, out);
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.digest, out)?;
         for input in &self.inputs {
-            bytes(2, input.as_bytes(), out);
+            bytes(2, input.as_bytes(), out)?;
         }
-        string(3, &self.name, out);
+        string(3, &self.name, out)?;
         if self.cached {
             number(4, 1, out);
         }
         if let Some(v) = &self.started {
-            nested(5, v, out);
+            nested(5, v, out)?;
         }
         if let Some(v) = &self.completed {
-            nested(6, v, out);
+            nested(6, v, out)?;
         }
-        string(7, &self.error, out);
+        string(7, &self.error, out)?;
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.digest = r.string(wire)?,
-            2 => self.inputs.push(r.string(wire)?),
+            2 => {
+                r.item()?;
+                self.inputs.push(r.string(wire)?);
+            }
             3 => self.name = r.string(wire)?,
             4 => self.cached = r.number(wire)? != 0,
-            5 => self.started = Some(Timestamp::decode(r.bytes(wire)?)?),
-            6 => self.completed = Some(Timestamp::decode(r.bytes(wire)?)?),
+            5 => self.started = Some(r.message(wire)?),
+            6 => self.completed = Some(r.message(wire)?),
             7 => self.error = r.string(wire)?,
             _ => r.skip(wire)?,
         }
@@ -498,11 +762,12 @@ pub struct VertexStatus {
     pub started: Option<Timestamp>,
     pub completed: Option<Timestamp>,
 }
+
 impl Message for VertexStatus {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.id, out);
-        string(2, &self.vertex, out);
-        string(3, &self.name, out);
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.id, out)?;
+        string(2, &self.vertex, out)?;
+        string(3, &self.name, out)?;
         if self.current != 0 {
             number(4, self.current.cast_unsigned(), out);
         }
@@ -510,15 +775,17 @@ impl Message for VertexStatus {
             number(5, self.total.cast_unsigned(), out);
         }
         if let Some(v) = &self.timestamp {
-            nested(6, v, out);
+            nested(6, v, out)?;
         }
         if let Some(v) = &self.started {
-            nested(7, v, out);
+            nested(7, v, out)?;
         }
         if let Some(v) = &self.completed {
-            nested(8, v, out);
+            nested(8, v, out)?;
         }
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.id = r.string(wire)?,
@@ -526,90 +793,132 @@ impl Message for VertexStatus {
             3 => self.name = r.string(wire)?,
             4 => self.current = r.number(wire)?.cast_signed(),
             5 => self.total = r.number(wire)?.cast_signed(),
-            6 => self.timestamp = Some(Timestamp::decode(r.bytes(wire)?)?),
-            7 => self.started = Some(Timestamp::decode(r.bytes(wire)?)?),
-            8 => self.completed = Some(Timestamp::decode(r.bytes(wire)?)?),
+            6 => self.timestamp = Some(r.message(wire)?),
+            7 => self.started = Some(r.message(wire)?),
+            8 => self.completed = Some(r.message(wire)?),
             _ => r.skip(wire)?,
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct VertexLog {
     pub vertex: String,
     pub timestamp: Option<Timestamp>,
     pub stream: i64,
     pub msg: Vec<u8>,
 }
+
+impl fmt::Debug for VertexLog {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VertexLog")
+            .field("vertex_bytes", &self.vertex.len())
+            .field("timestamp", &self.timestamp)
+            .field("stream", &self.stream)
+            .field("msg_bytes", &self.msg.len())
+            .finish()
+    }
+}
+
 impl Message for VertexLog {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.vertex, out);
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.vertex, out)?;
         if let Some(v) = &self.timestamp {
-            nested(2, v, out);
+            nested(2, v, out)?;
         }
         if self.stream != 0 {
             number(3, self.stream.cast_unsigned(), out);
         }
         if !self.msg.is_empty() {
-            bytes(4, &self.msg, out);
+            bytes(4, &self.msg, out)?;
         }
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.vertex = r.string(wire)?,
-            2 => self.timestamp = Some(Timestamp::decode(r.bytes(wire)?)?),
+            2 => self.timestamp = Some(r.message(wire)?),
             3 => self.stream = r.number(wire)?.cast_signed(),
-            4 => self.msg = r.bytes(wire)?.to_vec(),
+            4 => self.msg = r.copy_bytes(wire)?,
             _ => r.skip(wire)?,
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct StatusResponse {
     pub vertexes: Vec<Vertex>,
     pub statuses: Vec<VertexStatus>,
     pub logs: Vec<VertexLog>,
 }
-impl Message for StatusResponse {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        for v in &self.vertexes {
-            nested(1, v, out);
-        }
-        for v in &self.statuses {
-            nested(2, v, out);
-        }
-        for v in &self.logs {
-            nested(3, v, out);
-        }
+
+impl fmt::Debug for StatusResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StatusResponse")
+            .field("vertexes", &self.vertexes.len())
+            .field("statuses", &self.statuses.len())
+            .field("logs", &self.logs.len())
+            .finish()
     }
+}
+
+impl Message for StatusResponse {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        for vertex in &self.vertexes {
+            nested(1, vertex, out)?;
+        }
+        for status in &self.statuses {
+            nested(2, status, out)?;
+        }
+        for log in &self.logs {
+            nested(3, log, out)?;
+        }
+        Ok(())
+    }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
-            1 => self.vertexes.push(Vertex::decode(r.bytes(wire)?)?),
-            2 => self.statuses.push(VertexStatus::decode(r.bytes(wire)?)?),
-            3 => self.logs.push(VertexLog::decode(r.bytes(wire)?)?),
+            1 => self.vertexes.push(r.message(wire)?),
+            2 => self.statuses.push(r.message(wire)?),
+            3 => self.logs.push(r.message(wire)?),
             _ => r.skip(wire)?,
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct GetSecretRequest {
     pub id: String,
     pub annotations: BTreeMap<String, String>,
 }
-impl Message for GetSecretRequest {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.id, out);
-        map_encode(2, &self.annotations, out);
+
+impl fmt::Debug for GetSecretRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GetSecretRequest")
+            .field("id_bytes", &self.id.len())
+            .field("annotations", &self.annotations.len())
+            .finish()
     }
+}
+
+impl Message for GetSecretRequest {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.id, out)?;
+        map_encode(2, &self.annotations, out)?;
+        Ok(())
+    }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.id = r.string(wire)?,
-            2 => map_decode(r.bytes(wire)?, &mut self.annotations)?,
+            2 => r.map(wire, &mut self.annotations)?,
             _ => r.skip(wire)?,
         }
         Ok(())
@@ -626,9 +935,10 @@ pub struct CheckAgentRequest {
 }
 
 impl Message for CheckAgentRequest {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.id, out);
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.id, out)
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.id = r.string(wire)?,
@@ -643,7 +953,10 @@ impl Message for CheckAgentRequest {
 pub struct CheckAgentResponse;
 
 impl Message for CheckAgentResponse {
-    fn encode_to(&self, _out: &mut Vec<u8>) {}
+    fn encode_to(&self, _out: &mut Vec<u8>) -> Result<()> {
+        Ok(())
+    }
+
     fn merge_field(&mut self, _field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         r.skip(wire)
     }
@@ -651,9 +964,18 @@ impl Message for CheckAgentResponse {
 
 // GetSecretResponse, FileSend.BytesMessage and sshforward.BytesMessage
 // have the same data field.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct BytesMessage {
     pub data: Vec<u8>,
+}
+
+impl fmt::Debug for BytesMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BytesMessage")
+            .field("data_bytes", &self.data.len())
+            .finish()
+    }
 }
 
 /// `fsutil.types.Stat`, sent inside a DiffCopy `PACKET_STAT`.
@@ -672,8 +994,8 @@ pub struct FileStat {
 }
 
 impl Message for FileStat {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        string(1, &self.path, out);
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        string(1, &self.path, out)?;
         if self.mode != 0 {
             number(2, u64::from(self.mode), out);
         }
@@ -689,7 +1011,7 @@ impl Message for FileStat {
         if self.mod_time != 0 {
             number(6, self.mod_time.cast_unsigned(), out);
         }
-        string(7, &self.linkname, out);
+        string(7, &self.linkname, out)?;
         if self.devmajor != 0 {
             number(8, self.devmajor.cast_unsigned(), out);
         }
@@ -698,13 +1020,15 @@ impl Message for FileStat {
         }
         for (key, value) in &self.xattrs {
             let mut entry = Vec::new();
-            string(1, key, &mut entry);
+            string(1, key, &mut entry)?;
             if !value.is_empty() {
-                bytes(2, value, &mut entry);
+                bytes(2, value, &mut entry)?;
             }
-            bytes(10, &entry, out);
+            bytes(10, &entry, out)?;
         }
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => self.path = r.string(wire)?,
@@ -716,18 +1040,7 @@ impl Message for FileStat {
             7 => self.linkname = r.string(wire)?,
             8 => self.devmajor = r.number(wire)?.cast_signed(),
             9 => self.devminor = r.number(wire)?.cast_signed(),
-            10 => {
-                let mut entry = Reader::new(r.bytes(wire)?)?;
-                let (mut key, mut value) = (String::new(), Vec::new());
-                while let Some((field, wire)) = entry.next()? {
-                    match field {
-                        1 => key = entry.string(wire)?,
-                        2 => value = entry.bytes(wire)?.to_vec(),
-                        _ => entry.skip(wire)?,
-                    }
-                }
-                self.xattrs.insert(key, value);
-            }
+            10 => r.map_bytes(wire, &mut self.xattrs)?,
             _ => r.skip(wire)?,
         }
         Ok(())
@@ -736,7 +1049,7 @@ impl Message for FileStat {
 
 /// `fsutil.types.Packet`. A missing stat on a STAT packet marks the end of
 /// the file list; it is not an empty file.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct FilePacket {
     pub kind: i32,
     pub stat: Option<FileStat>,
@@ -744,49 +1057,86 @@ pub struct FilePacket {
     pub data: Vec<u8>,
 }
 
+impl fmt::Debug for FilePacket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FilePacket")
+            .field("kind", &self.kind)
+            .field("stat", &self.stat)
+            .field("id", &self.id)
+            .field("data_bytes", &self.data.len())
+            .finish()
+    }
+}
+
 impl Message for FilePacket {
-    fn encode_to(&self, out: &mut Vec<u8>) {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
         if self.kind != 0 {
             number(1, i64::from(self.kind).cast_unsigned(), out);
         }
         if let Some(stat) = &self.stat {
-            nested(2, stat, out);
+            nested(2, stat, out)?;
         }
         if self.id != 0 {
             number(3, u64::from(self.id), out);
         }
         if !self.data.is_empty() {
-            bytes(4, &self.data, out);
+            bytes(4, &self.data, out)?;
         }
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
             1 => {
                 let bytes = r.number(wire)?.to_le_bytes();
                 self.kind = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             }
-            2 => self.stat = Some(FileStat::decode(r.bytes(wire)?)?),
+            2 => self.stat = Some(r.message(wire)?),
             3 => self.id = u32::try_from(r.number(wire)?).map_err(|_| ProtoError::Varint)?,
-            4 => self.data = r.bytes(wire)?.to_vec(),
+            4 => self.data = r.copy_bytes(wire)?,
             _ => r.skip(wire)?,
         }
         Ok(())
     }
 }
+
 impl Message for BytesMessage {
-    fn encode_to(&self, out: &mut Vec<u8>) {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
         if !self.data.is_empty() {
-            bytes(1, &self.data, out);
+            bytes(1, &self.data, out)?;
         }
+        Ok(())
     }
+
     fn merge_field(&mut self, field: u32, wire: u8, r: &mut Reader<'_>) -> Result<()> {
         match field {
-            1 => self.data = r.bytes(wire)?.to_vec(),
+            1 => self.data = r.copy_bytes(wire)?,
             _ => r.skip(wire)?,
         }
         Ok(())
     }
 }
+
+impl private::Sealed for CacheOptionsEntry {}
+impl private::Sealed for CacheOptions {}
+impl private::Sealed for Exporter {}
+impl private::Sealed for SolveRequest {}
+impl private::Sealed for InfoResponse {}
+impl private::Sealed for BuildkitVersion {}
+impl private::Sealed for SolveResponse {}
+impl private::Sealed for Timestamp {}
+impl private::Sealed for StatusRequest {}
+impl private::Sealed for Vertex {}
+impl private::Sealed for VertexStatus {}
+impl private::Sealed for VertexLog {}
+impl private::Sealed for StatusResponse {}
+impl private::Sealed for GetSecretRequest {}
+impl private::Sealed for CheckAgentRequest {}
+impl private::Sealed for CheckAgentResponse {}
+impl private::Sealed for FileStat {}
+impl private::Sealed for FilePacket {}
+impl private::Sealed for BytesMessage {}
 
 #[cfg(test)]
 mod tests {
@@ -850,7 +1200,7 @@ mod tests {
         .encode();
         number(22, 300, &mut input);
         fixed64(23, 0x0102_0304_0506_0708, &mut input);
-        bytes(24, b"unknown", &mut input);
+        bytes(24, b"unknown", &mut input).unwrap();
         tag(25, 5, &mut input);
         input.extend_from_slice(&42_u32.to_le_bytes());
         assert_eq!(StatusRequest::decode(&input).unwrap().reference, "x");
@@ -1038,5 +1388,108 @@ mod tests {
         };
         assert_eq!(request.encode(), [0x6a, 6, 0x0a, 4, b'm', b'o', b'b', b'y']);
         assert_eq!(SolveRequest::decode(&request.encode()).unwrap(), request);
+    }
+
+    #[test]
+    fn decoded_item_budget_rejects_collection_amplification() {
+        // A frame of two-byte empty nested messages: legal wire data that would
+        // otherwise materialise one decoded item per two input bytes.
+        let mut input = Vec::with_capacity((MAX_DECODED_ITEMS + 1) * 2);
+        for _ in 0..=MAX_DECODED_ITEMS {
+            tag(1, 2, &mut input);
+            varint(0, &mut input);
+        }
+        assert_eq!(
+            StatusResponse::decode(&input).map(|_| ()),
+            Err(ProtoError::Budget)
+        );
+    }
+
+    #[test]
+    fn decoded_byte_budget_is_enforced() {
+        let budget = Budget::default();
+        assert!(budget.bytes(MAX_DECODED_BYTES).is_ok());
+        assert_eq!(budget.bytes(1), Err(ProtoError::Budget));
+
+        let items = Budget::default();
+        for _ in 0..MAX_DECODED_ITEMS {
+            assert!(items.item().is_ok());
+        }
+        assert_eq!(items.item(), Err(ProtoError::Budget));
+    }
+
+    #[test]
+    fn full_frame_string_payload_still_decodes() {
+        let value = "a".repeat(MAX_DECODED_BYTES - 16);
+        let message = SolveResponse {
+            exporter_response: [("k".to_owned(), value)].into(),
+        };
+        let encoded = message.encode();
+        assert!(encoded.len() <= MAX_MESSAGE_BYTES);
+        assert_eq!(SolveResponse::decode(&encoded).unwrap(), message);
+    }
+
+    #[test]
+    fn encoding_is_bounded_to_one_frame() {
+        let request = SolveRequest {
+            frontend_attrs: [("k".to_owned(), "v".repeat(MAX_MESSAGE_BYTES))].into(),
+            ..SolveRequest::default()
+        };
+        assert_eq!(request.try_encode().map(|_| ()), Err(ProtoError::Oversized));
+        assert_eq!(request.encode(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn diagnostics_never_print_payload_bytes() {
+        const CANARY: &str = "canary-payload-6b1f4c";
+        let secret = GetSecretRequest {
+            id: CANARY.to_owned(),
+            annotations: [(CANARY.to_owned(), CANARY.to_owned())].into(),
+        };
+        assert!(!format!("{secret:?}").contains(CANARY));
+
+        let bytes = BytesMessage {
+            data: CANARY.as_bytes().to_vec(),
+        };
+        assert!(!format!("{bytes:?}").contains(CANARY));
+
+        let exporter = Exporter {
+            kind: CANARY.to_owned(),
+            attrs: [(CANARY.to_owned(), CANARY.to_owned())].into(),
+        };
+        assert!(!format!("{exporter:?}").contains(CANARY));
+
+        let request = SolveRequest {
+            reference: CANARY.to_owned(),
+            frontend_attrs: [(CANARY.to_owned(), CANARY.to_owned())].into(),
+            session: CANARY.to_owned(),
+            exporters: vec![exporter],
+            ..SolveRequest::default()
+        };
+        assert!(!format!("{request:?}").contains(CANARY));
+
+        let log = VertexLog {
+            vertex: CANARY.to_owned(),
+            msg: CANARY.as_bytes().to_vec(),
+            ..VertexLog::default()
+        };
+        assert!(!format!("{log:?}").contains(CANARY));
+
+        let status = StatusResponse {
+            logs: vec![log],
+            ..StatusResponse::default()
+        };
+        assert!(!format!("{status:?}").contains(CANARY));
+
+        let response = SolveResponse {
+            exporter_response: [(CANARY.to_owned(), CANARY.to_owned())].into(),
+        };
+        assert!(!format!("{response:?}").contains(CANARY));
+
+        let packet = FilePacket {
+            data: CANARY.as_bytes().to_vec(),
+            ..FilePacket::default()
+        };
+        assert!(!format!("{packet:?}").contains(CANARY));
     }
 }

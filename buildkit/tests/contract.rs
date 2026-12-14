@@ -4,12 +4,16 @@
 // unreadable. Scoped to this file: an undocumented public item in the crate is
 // still reported.
 #![allow(missing_docs)]
+// This suite drives the fixture adapter, so it only exists when the `fixture`
+// feature is enabled (the default). With `--no-default-features` the crate has
+// no fixture to replay and this binary compiles empty.
+#![cfg(feature = "fixture")]
 
 use std::time::Duration;
 
 use neotales_docker_buildkit::{
     AdapterError, BuildContext, BuildKitAdapter, BuildKitAdapterFixture, BuilderEndpoint,
-    BuilderSelection, CancellationRequest, DockerfilePath, SolveRequest, SolveStatus,
+    BuilderSelection, CancellationRequest, DockerfilePath, SolveOutcome, SolveRequest, SolveStatus,
 };
 
 const SUCCESS_FIXTURE: &str = include_str!("fixtures/solve-success.json");
@@ -74,6 +78,12 @@ async fn replays_checked_in_status_fixture() {
         ]
     );
     assert!(statuses.last().expect("terminal status").is_terminal());
+    assert_eq!(
+        handle.outcome(),
+        Some(&SolveOutcome::Completed {
+            image_refs: vec!["registry.example/buildkit-fixture:latest".to_owned()],
+        })
+    );
 }
 
 #[tokio::test]

@@ -15,6 +15,7 @@ enum BuilderTransport {
 
 /// Errors returned while parsing or naming an explicit BuildKit builder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum BuilderError {
     /// The endpoint was empty or surrounded by whitespace.
     InvalidEndpointText,
@@ -28,6 +29,12 @@ pub enum BuilderError {
     MissingPort,
     /// A Unix endpoint did not contain an absolute socket path.
     MissingUnixPath,
+    /// A Unix endpoint socket path was relative or not hierarchical.
+    RelativeUnixPath,
+    /// A Unix endpoint socket path contained `.`, `..`, or an empty component.
+    UnixPathTraversal,
+    /// A Unix endpoint socket path contained a NUL or control character.
+    UnixPathCharacter,
     /// A network endpoint contained a path other than `/`.
     UnexpectedPath,
     /// Endpoint user information is forbidden.
@@ -53,14 +60,81 @@ pub struct BuilderEndpoint {
     transport: BuilderTransport,
 }
 
+/// Requires an absolute, hierarchical Unix socket path.
+///
+/// The caller's raw path is percent-decoded and validated before the URL
+/// parser normalises it, so encoded traversal (`%2e%2e`) and a literal `..`
+/// are both rejected instead of being silently folded into a different socket.
+fn validate_unix_path(endpoint: &str, url: &Url) -> Result<(), BuilderError> {
+    if url.cannot_be_a_base() {
+        return Err(BuilderError::RelativeUnixPath);
+    }
+    let raw = endpoint
+        .split_once(':')
+        .map_or(endpoint, |(_scheme, rest)| rest);
+    let raw = raw.strip_prefix("//").unwrap_or(raw);
+    let path = decode_path(raw).ok_or(BuilderError::InvalidEndpointUrl)?;
+    if !path.starts_with('/') {
+        return Err(BuilderError::RelativeUnixPath);
+    }
+    if path.chars().any(char::is_control) {
+        return Err(BuilderError::UnixPathCharacter);
+    }
+    let Some(rest) = path.strip_prefix('/') else {
+        return Err(BuilderError::MissingUnixPath);
+    };
+    if rest.is_empty() {
+        return Err(BuilderError::MissingUnixPath);
+    }
+    if rest
+        .split('/')
+        .any(|component| matches!(component, "" | "." | ".."))
+    {
+        return Err(BuilderError::UnixPathTraversal);
+    }
+    Ok(())
+}
+
+/// Percent-decodes a URL path supplied by the `url` crate.
+///
+/// Returns `None` only for malformed escapes or non-UTF-8 output, which the
+/// `url` crate does not produce.
+fn decode_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 impl BuilderEndpoint {
     /// Parses an explicit BuildKit endpoint.
     ///
     /// # Errors
     ///
     /// Returns an error for malformed, ambiguous, credential-bearing, or
-    /// unsupported endpoint values. No environment or configuration fallback is
-    /// attempted.
+    /// unsupported endpoint values, and for Unix endpoints whose socket path is
+    /// not an absolute hierarchical path. No environment or configuration
+    /// fallback is attempted.
     pub fn parse(value: &str) -> Result<Self, BuilderError> {
         if value.is_empty() || value.trim() != value {
             return Err(BuilderError::InvalidEndpointText);
@@ -102,9 +176,7 @@ impl BuilderEndpoint {
                 if url.host_str().is_some_and(|host| !host.is_empty()) || url.port().is_some() {
                     return Err(BuilderError::MissingUnixPath);
                 }
-                if url.path().len() <= 1 {
-                    return Err(BuilderError::MissingUnixPath);
-                }
+                validate_unix_path(value, &url)?;
                 BuilderTransport::UnixSocket
             }
             _ => return Err(BuilderError::UnsupportedScheme),
@@ -173,6 +245,14 @@ impl fmt::Display for BuilderError {
             Self::MissingUnixPath => {
                 formatter.write_str("BuildKit Unix endpoint has no absolute socket path")
             }
+            Self::RelativeUnixPath => formatter.write_str(
+                "BuildKit Unix endpoint socket path must be an absolute hierarchical path",
+            ),
+            Self::UnixPathTraversal => {
+                formatter.write_str("BuildKit Unix endpoint socket path contains a traversal")
+            }
+            Self::UnixPathCharacter => formatter
+                .write_str("BuildKit Unix endpoint socket path contains a control character"),
             Self::UnexpectedPath => {
                 formatter.write_str("BuildKit network endpoint must not contain a path")
             }
@@ -267,6 +347,41 @@ mod tests {
         assert_eq!(
             BuilderEndpoint::parse("https://builder.example:9443?token=secret"),
             Err(BuilderError::EndpointQuery)
+        );
+    }
+
+    #[test]
+    fn rejects_relative_or_traversing_unix_sockets() {
+        assert_eq!(
+            BuilderEndpoint::parse("unix:buildkit.sock"),
+            Err(BuilderError::RelativeUnixPath)
+        );
+        // `unix:/run/buildkit.sock` is still an absolute hierarchical path.
+        assert!(BuilderEndpoint::parse("unix:/run/buildkit.sock").is_ok());
+        assert_eq!(
+            BuilderEndpoint::parse("unix:///"),
+            Err(BuilderError::MissingUnixPath)
+        );
+        for path in [
+            "unix:///run/../etc/buildkit.sock",
+            "unix:///run/./buildkit.sock",
+            "unix:///run//buildkit.sock",
+            "unix:///run/%2e%2e/etc/buildkit.sock",
+            "unix:///run/buildkit.sock/",
+        ] {
+            assert_eq!(
+                BuilderEndpoint::parse(path),
+                Err(BuilderError::UnixPathTraversal),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            BuilderEndpoint::parse("unix:///run/%00.sock"),
+            Err(BuilderError::UnixPathCharacter)
+        );
+        assert_eq!(
+            BuilderEndpoint::parse("unix://run/buildkit.sock"),
+            Err(BuilderError::MissingUnixPath)
         );
     }
 

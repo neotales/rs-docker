@@ -13,6 +13,7 @@ const MAX_DOCKERFILE_PATH_BYTES: usize = 4096;
 
 /// Errors returned while constructing bounded solve input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum BuildContextError {
     /// A Dockerfile solve context archive cannot be empty.
     Empty,
@@ -27,6 +28,7 @@ pub enum BuildContextError {
 
 /// Errors returned while validating a Dockerfile path inside a context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DockerfilePathError {
     /// The path was empty or too long.
     InvalidLength,
@@ -36,6 +38,8 @@ pub enum DockerfilePathError {
     InvalidSeparator,
     /// The path contained a control character.
     InvalidCharacter,
+    /// The path began with a Windows drive-qualified prefix such as `C:`.
+    DrivePrefix,
 }
 
 /// A bounded, diagnostic-safe build context archive.
@@ -127,11 +131,15 @@ impl DockerfilePath {
     /// # Errors
     ///
     /// Returns an error for an empty or oversized path, an absolute or parent
-    /// path, a backslash separator, or a control character.
+    /// path, a Windows drive-qualified prefix, a backslash separator, or a
+    /// control character.
     pub fn new(value: impl Into<String>) -> Result<Self, DockerfilePathError> {
         let value = value.into();
         if value.is_empty() || value.len() > MAX_DOCKERFILE_PATH_BYTES {
             return Err(DockerfilePathError::InvalidLength);
+        }
+        if has_drive_prefix(&value) {
+            return Err(DockerfilePathError::DrivePrefix);
         }
         if value.contains('\\') {
             return Err(DockerfilePathError::InvalidSeparator);
@@ -164,6 +172,15 @@ impl fmt::Display for DockerfilePath {
     }
 }
 
+/// Reports a Windows drive-qualified prefix such as `C:foo` or `C:\foo`.
+fn has_drive_prefix(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic()
+    )
+}
+
 impl fmt::Display for BuildContextError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -189,6 +206,9 @@ impl fmt::Display for DockerfilePathError {
             Self::InvalidCharacter => {
                 formatter.write_str("Dockerfile path contains a control character")
             }
+            Self::DrivePrefix => {
+                formatter.write_str("Dockerfile path must not use a Windows drive prefix")
+            }
         }
     }
 }
@@ -203,7 +223,11 @@ impl std::error::Error for DockerfilePathError {}
 /// and a contained Dockerfile path. Build arguments, secrets, cache, named
 /// contexts, and exporters remain deliberately unsupported until their own
 /// contracts are tested.
-#[derive(Debug)]
+///
+/// The struct is `#[non_exhaustive]`: build it with [`SolveRequest::new`] so a
+/// later input field is additive. `Debug` reports the context length only,
+/// never its bytes.
+#[non_exhaustive]
 pub struct SolveRequest {
     /// Builder whose endpoint the adapter must match exactly.
     pub builder: BuilderSelection,
@@ -226,6 +250,17 @@ impl SolveRequest {
             context,
             dockerfile,
         }
+    }
+}
+
+impl fmt::Debug for SolveRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SolveRequest")
+            .field("builder", &self.builder)
+            .field("context", &self.context)
+            .field("dockerfile", &self.dockerfile)
+            .finish()
     }
 }
 
@@ -269,9 +304,24 @@ mod tests {
                 "{path}"
             );
         }
+        for path in ["C:Dockerfile", "C:\\Dockerfile", "c:/Dockerfile"] {
+            assert_eq!(
+                DockerfilePath::new(path).map(|_| ()),
+                Err(DockerfilePathError::DrivePrefix),
+                "{path}"
+            );
+        }
         assert_eq!(
             DockerfilePath::new("docker\\Dockerfile").map(|_| ()),
             Err(DockerfilePathError::InvalidSeparator)
+        );
+        assert_eq!(
+            DockerfilePath::new("docker/\u{0}").map(|_| ()),
+            Err(DockerfilePathError::InvalidCharacter)
+        );
+        assert_eq!(
+            DockerfilePath::new("docker//Dockerfile").map(|_| ()),
+            Err(DockerfilePathError::InvalidComponent)
         );
         assert_eq!(
             DockerfilePath::new("docker/demo.Dockerfile")

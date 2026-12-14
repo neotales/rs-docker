@@ -4,15 +4,19 @@ Define a BuildKit builder, solve request, status stream, and cancellation handle
 
 By [x0craft](https://github.com/x0craft).
 
-[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-docker)
-
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-docker-buildkit.svg)](https://crates.io/crates/neotales-docker-buildkit)
+[![docs.rs](https://docs.rs/neotales-docker-buildkit/badge.svg)](https://docs.rs/neotales-docker-buildkit)
+[![CI](https://github.com/neotales/rs-docker/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-docker/actions/workflows/ci.yml)
 
 ## Install
 
 ```sh
 cargo add neotales-docker-buildkit
 ```
+
+The default `fixture` feature carries the deterministic fixture adapter used by
+the tests and the examples below. `default-features = false` builds only the
+wire and contract types.
 
 ## What you can do
 
@@ -49,7 +53,7 @@ assert_eq!(request.context.as_bytes(), b"FROM scratch\n");
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-🔁 **Read status until one terminal state.** `SolveHandle` yields status updates and owns the end of the solve. Dropping the handle requests cancellation.
+🔁 **Read status until one terminal state.** `SolveHandle` yields status updates and owns the end of the solve. A terminal status is a clean end; a stream that closes without one reports `AdapterError::PrematureClosure`. Dropping a handle requests cancellation only while the solve is still running.
 
 ```rust,no_run
 use neotales_docker_buildkit::{
@@ -62,7 +66,13 @@ let builder = BuilderSelection::new(
     "contract-fixture",
     BuilderEndpoint::parse("https://builder.fixture:9443")?,
 )?;
-let fixture = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/solve-success.json"));
+let fixture = r#"{
+  "version": 1,
+  "statuses": [
+    {"phase": "queued"},
+    {"phase": "completed", "image_refs": ["registry.example/buildkit-fixture:latest"]}
+  ]
+}"#;
 let adapter = BuildKitAdapterFixture::from_json(builder.clone(), fixture)?;
 let request = SolveRequest::new(
     builder,
@@ -81,8 +91,10 @@ while let Some(status) = solve.next_status().await {
 
 ## Limits
 
-This release is a fixture adapter, not a transport. It replays versioned status JSON for one exact builder endpoint. It does not implement remote BuildKit sessions, cache import or export, h2c transport, local context walking, Dockerfile transfer, build arguments, secrets, credentials, SSH forwarding, named contexts, cache selectors, exporters, multi-platform solves, Buildx behavior, or the classic Engine `POST /build` route. Bollard's optional BuildKit support is not enabled. A solve cannot fall back to a different builder when its endpoint does not match.
+This release is a fixture adapter, not a transport. It replays versioned status JSON for one exact builder endpoint. It does not implement remote BuildKit sessions, cache import or export, h2c transport, local context walking, Dockerfile transfer, build arguments, secrets, credentials, SSH forwarding, named contexts, cache selectors, exporters, multi-platform solves, or Buildx behavior, or the classic Engine `POST /build` route. A solve cannot fall back to a different builder when its endpoint does not match.
+
+Diagnostics are metadata-only: `Debug` on every request, status, and payload type reports field names, counts, and byte lengths, never secret, log, file, or attribute bytes.
 
 ## Licence
 
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-docker/blob/dev/buildkit/LICENSE.md)

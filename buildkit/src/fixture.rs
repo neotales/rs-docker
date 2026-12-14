@@ -117,14 +117,10 @@ impl BuildKitAdapterFixture {
 
 impl BuildKitAdapter for BuildKitAdapterFixture {
     fn capabilities(&self) -> AdapterCapabilities {
-        AdapterCapabilities {
-            solve: true,
-            status: true,
-            cancellation: true,
-            sessions: false,
-            cache_import_export: false,
-            h2c: false,
-        }
+        AdapterCapabilities::none()
+            .with_solve(true)
+            .with_status(true)
+            .with_cancellation(true)
     }
 
     fn builder(&self) -> &BuilderSelection {
