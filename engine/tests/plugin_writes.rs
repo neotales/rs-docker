@@ -1750,6 +1750,21 @@ fn install_cancellation_fixture() -> (
                 {
                     break;
                 }
+                // macOS and the BSDs answer a close with unread response bytes
+                // still in the client's receive buffer with a reset rather than
+                // a FIN, so the peer going away can surface as an error instead
+                // of end of input. Both are the close this fixture waits for.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    let _ = closed_tx.send(());
+                    break;
+                }
                 Err(_) => break,
             }
         }
