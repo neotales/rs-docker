@@ -147,7 +147,7 @@ use neotales_ssh::channel::{
     SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
 };
 use neotales_ssh::client::ClientConfig;
-use neotales_ssh::ecdsa_hostkey::EcdsaSigner;
+use neotales_ssh::ecdsa_hostkey::{EcdsaP384Signer, EcdsaP521Signer, EcdsaSigner};
 use neotales_ssh::hostkey::{Ed25519PublicKey, Ed25519Signer};
 use neotales_ssh::known_hosts::{KnownHosts, KnownHostsStatus};
 use neotales_ssh::openssh_key::{OpenSshKeyError, OpenSshPrivateKey};
@@ -879,6 +879,13 @@ impl<T: Read + Write> SessionParts<T> {
                 Ok(Progress::Moved)
             }
             Err(error) => self.classify(&error, BlockedOn::Read),
+            // `OwnedChannelInbound` is `#[non_exhaustive]`. An inbound step
+            // this client does not understand cannot be ignored inside a
+            // one-packet-at-a-time pump: the next read would be issued with
+            // state the step may have changed. Fail closed instead.
+            Ok(_) => Err(Error::transport(
+                "the SSH driver returned an inbound step this client does not understand",
+            )),
         }
     }
 
@@ -922,6 +929,14 @@ impl<T: Read + Write> SessionParts<T> {
                     self.queue_reply(OwedReply::Pong)?;
                 }
                 Err(error) => return self.classify(&error, BlockedOn::Read),
+                // `OwnedChannelInbound` is `#[non_exhaustive]`: an unknown step
+                // leaves the driver in a state this loop cannot reason about,
+                // so it stops rather than reading again.
+                Ok(_) => {
+                    return Err(Error::transport(
+                        "the SSH driver returned an inbound step this client does not understand",
+                    ));
+                }
             }
         }
         Ok(Progress::Yield)
@@ -1275,6 +1290,12 @@ impl<T: Read + Write> SessionParts<T> {
             | ChannelEvent::Request { channel, .. } => Err(Error::transport(format!(
                 "the remote host addressed an SSH channel this session did not open: {channel}"
             ))),
+            // `ChannelEvent` is `#[non_exhaustive]`. An event this version does
+            // not know may carry an obligation the pump cannot discharge, so it
+            // fails closed rather than continuing with unknown connection state.
+            _ => Err(Error::transport(
+                "the remote host sent an SSH channel event this client does not understand",
+            )),
         }
     }
 
@@ -1548,6 +1569,12 @@ impl Setup {
             | ChannelEvent::RequestFailed { channel } => Err(Error::transport(format!(
                 "the remote host addressed an SSH channel this session did not open: {channel}"
             ))),
+            // `ChannelEvent` is `#[non_exhaustive]`. Setup expects an exact
+            // sequence, so an event this client does not understand is a
+            // protocol fault rather than something to skip.
+            _ => Err(Error::transport(
+                "the remote host sent an SSH channel event this client does not understand",
+            )),
         }
     }
 }
@@ -1718,9 +1745,6 @@ fn check_host_key(
     })?;
     match known_hosts.check_host_token(host_token, &blob) {
         KnownHostsStatus::Trusted => Ok(()),
-        KnownHostsStatus::NotFound => Err(Error::ssh_host_key_rejected(
-            crate::ManagedSshHostKeyRejection::Unknown,
-        )),
         KnownHostsStatus::Changed => Err(Error::ssh_host_key_rejected(
             crate::ManagedSshHostKeyRejection::Changed,
         )),
@@ -1729,6 +1753,13 @@ fn check_host_key(
         )),
         KnownHostsStatus::CertificateAuthority => Err(Error::ssh_host_key_rejected(
             crate::ManagedSshHostKeyRejection::CertificateAuthorityOnly,
+        )),
+        // `NotFound`, and any status this version does not know because
+        // `KnownHostsStatus` is `#[non_exhaustive]`, are both refused as an
+        // unknown host: `Trusted` is the only accepting variant, and the
+        // client cannot claim what a record it cannot interpret meant.
+        _ => Err(Error::ssh_host_key_rejected(
+            crate::ManagedSshHostKeyRejection::Unknown,
         )),
     }
 }
@@ -1891,27 +1922,36 @@ fn public_key_signer(
             })?;
             Ok(PublicKeySigner::ecdsa(signer))
         }
+        Ok(OpenSshPrivateKey::EcdsaP384 { secret, .. }) => {
+            let signer = EcdsaP384Signer::from_secret_scalar_bytes(&secret).map_err(|error| {
+                Error::invalid_input(format!(
+                    "the ECDSA P-384 SSH identity {} could not be used: {error}",
+                    path.display()
+                ))
+            })?;
+            Ok(PublicKeySigner::ecdsa_p384(signer))
+        }
+        Ok(OpenSshPrivateKey::EcdsaP521 { secret, .. }) => {
+            let signer = EcdsaP521Signer::from_secret_scalar_bytes(&secret).map_err(|error| {
+                Error::invalid_input(format!(
+                    "the ECDSA P-521 SSH identity {} could not be used: {error}",
+                    path.display()
+                ))
+            })?;
+            Ok(PublicKeySigner::ecdsa_p521(signer))
+        }
         Ok(OpenSshPrivateKey::Rsa { p, q, e, .. }) => {
-            let parse_uint = |bytes: &[u8]| {
-                let precision = u32::try_from(bytes.len().saturating_mul(8).max(8))
-                    .map_err(|_| Error::invalid_input("RSA component exceeds BoxedUint size"))?;
-                rsa::BoxedUint::from_be_slice(bytes, precision).map_err(|error| {
-                    Error::invalid_input(format!(
-                        "the RSA SSH identity {} could not be used: {error}",
-                        path.display()
-                    ))
-                })
-            };
-            let signer = RsaAuthSigner::from_p_q(parse_uint(&p)?, parse_uint(&q)?, parse_uint(&e)?)
-                .map_err(|error| {
-                    Error::invalid_input(format!(
-                        "the RSA SSH identity {} could not be used: {error}",
-                        path.display()
-                    ))
-                })?;
-            Ok(PublicKeySigner::rsa(signer))
+            rsa_auth_signer(path, p.as_slice(), q.as_slice(), e.as_slice())
         }
         Ok(OpenSshPrivateKey::Composite { signer, .. }) => Ok(PublicKeySigner::composite(*signer)),
+        // `OpenSshPrivateKey` is `#[non_exhaustive]`. A key type this client
+        // does not know how to sign with cannot be used at all, and guessing a
+        // signer for it would be worse than refusing: fail closed, naming the
+        // identity and not its contents.
+        Ok(_) => Err(Error::invalid_input(format!(
+            "the SSH identity {} uses a private-key type this client does not support",
+            path.display()
+        ))),
         // An encrypted key with no passphrase is a caller's mistake, and the
         // container parser's own words for it are about an unsupported algorithm
         // — true, and useless. `WrongPassphrase` reaches the same place, because
@@ -1948,6 +1988,33 @@ fn public_key_signer(
             path.display()
         ))),
     }
+}
+
+/// Builds the RSA auth signer from OpenSSH prime components.
+///
+/// [`RsaAuthSigner::from_p_q`] takes `rsa::BoxedUint`, so each component is
+/// widened to whole bytes before decoding; the direct `rsa` edge exists only
+/// for this conversion. Errors name the identity and never its contents.
+fn rsa_auth_signer(path: &Path, p: &[u8], q: &[u8], e: &[u8]) -> Result<PublicKeySigner, Error> {
+    let parse_uint = |bytes: &[u8]| {
+        let precision = u32::try_from(bytes.len().saturating_mul(8).max(8))
+            .map_err(|_| Error::invalid_input("RSA component exceeds BoxedUint size"))?;
+        rsa::BoxedUint::from_be_slice(bytes, precision).map_err(|error| {
+            Error::invalid_input(format!(
+                "the RSA SSH identity {} could not be used: {error}",
+                path.display()
+            ))
+        })
+    };
+    let signer = RsaAuthSigner::from_p_q(parse_uint(p)?, parse_uint(q)?, parse_uint(e)?).map_err(
+        |error| {
+            Error::invalid_input(format!(
+                "the RSA SSH identity {} could not be used: {error}",
+                path.display()
+            ))
+        },
+    )?;
+    Ok(PublicKeySigner::rsa(signer))
 }
 
 /// The `-----BEGIN OPENSSH PRIVATE KEY-----` armor lines.
@@ -3106,17 +3173,22 @@ mod tests {
     }
 
     impl neotales_ssh::channel::ChannelTransport for FakeSetupTransport {
-        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
+        fn write_channel_payload(
+            &mut self,
+            payload: &[u8],
+        ) -> Result<(), neotales_ssh::ChannelTransportError> {
             if self.block_next_write.swap(false, Ordering::SeqCst) {
                 self.would_block.store(2, Ordering::SeqCst);
-                return Err(());
+                return Err(neotales_ssh::ChannelTransportError::would_block());
             }
             self.writes.push(payload.to_vec());
             Ok(())
         }
 
-        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-            self.input.pop_front().ok_or(())
+        fn read_channel_payload(&mut self) -> Result<Vec<u8>, neotales_ssh::ChannelTransportError> {
+            self.input
+                .pop_front()
+                .ok_or_else(neotales_ssh::ChannelTransportError::closed)
         }
     }
 
@@ -5436,11 +5508,16 @@ mod tests {
     }
 
     impl neotales_ssh::channel::ChannelTransport for ObservedChannelTransport {
-        fn write_channel_payload(&mut self, payload: &[u8]) -> Result<(), ()> {
-            self.inner.write_payload(payload).map_err(|_error| ())
+        fn write_channel_payload(
+            &mut self,
+            payload: &[u8],
+        ) -> Result<(), neotales_ssh::ChannelTransportError> {
+            self.inner
+                .write_payload(payload)
+                .map_err(neotales_ssh::ChannelTransportError::from)
         }
 
-        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
+        fn read_channel_payload(&mut self) -> Result<Vec<u8>, neotales_ssh::ChannelTransportError> {
             let packets_before = self.inner.protected_packets_read();
             let sequence_before = self.inner.inbound_sequence();
             let result = self.inner.read_payload();
@@ -5465,7 +5542,7 @@ mod tests {
                 Err(error) => {
                     self.observer
                         .note_failure(transport_failure(&error), consumed, sequence_reset);
-                    Err(())
+                    Err(neotales_ssh::ChannelTransportError::from(error))
                 }
             }
         }
@@ -5574,7 +5651,7 @@ mod tests {
             Ok(other) => AfterEof::ProtocolViolation(format!(
                 "the client sent an unexpected event after its EOF: {other:?}"
             )),
-            Err(super::ChannelError::Transport) => {
+            Err(super::ChannelError::Transport(_)) => {
                 if observation.observed_timeout() {
                     AfterEof::ProtocolViolation(format!(
                         "the peer's read timed out instead of observing a clean EOF: \
@@ -10408,7 +10485,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(peer, ChannelError::Transport),
+            matches!(peer, ChannelError::Transport(_)),
             "the peer did not observe the closed socket: {peer:?}"
         );
         server.join().unwrap();
@@ -11218,7 +11295,13 @@ mod tests {
             ..TransportObservation::default()
         };
         assert!(matches!(
-            classify_after_eof(0, Err(super::ChannelError::Transport), &clean),
+            classify_after_eof(
+                0,
+                Err(super::ChannelError::Transport(
+                    neotales_ssh::ChannelTransportError::failed(),
+                )),
+                &clean
+            ),
             AfterEof::Clean(CleanEnd::TransportEof)
         ));
 
@@ -11230,7 +11313,13 @@ mod tests {
         };
         assert!(
             matches!(
-                classify_after_eof(0, Err(super::ChannelError::Transport), &timeout),
+                classify_after_eof(
+                    0,
+                    Err(super::ChannelError::Transport(
+                        neotales_ssh::ChannelTransportError::failed(),
+                    )),
+                    &timeout
+                ),
                 AfterEof::ProtocolViolation(_)
             ),
             "a read timeout was accepted as a clean end"
@@ -11245,7 +11334,13 @@ mod tests {
         };
         assert!(
             matches!(
-                classify_after_eof(0, Err(super::ChannelError::Transport), &truncated),
+                classify_after_eof(
+                    0,
+                    Err(super::ChannelError::Transport(
+                        neotales_ssh::ChannelTransportError::failed(),
+                    )),
+                    &truncated
+                ),
                 AfterEof::ProtocolViolation(_)
             ),
             "a truncated packet was accepted as a clean end"
@@ -11260,7 +11355,13 @@ mod tests {
         };
         assert!(
             matches!(
-                classify_after_eof(0, Err(super::ChannelError::Transport), &corrupted),
+                classify_after_eof(
+                    0,
+                    Err(super::ChannelError::Transport(
+                        neotales_ssh::ChannelTransportError::failed(),
+                    )),
+                    &corrupted
+                ),
                 AfterEof::ProtocolViolation(_)
             ),
             "a corrupted packet was accepted as a clean end"
@@ -11293,7 +11394,9 @@ mod tests {
         };
         assert!(
             matches!(
-                classify_after_eof(0, Err(super::ChannelError::Transport), &ambiguous),
+                classify_after_eof(0, Err(super::ChannelError::Transport(
+                    neotales_ssh::ChannelTransportError::failed(),
+                )), &ambiguous),
                 AfterEof::ProtocolViolation(message) if message.contains("inconclusive")
             ),
             "an ambiguous packet boundary was accepted as a clean end"
@@ -11309,7 +11412,9 @@ mod tests {
         };
         assert!(
             matches!(
-                classify_after_eof(0, Err(super::ChannelError::Transport), &overflowed),
+                classify_after_eof(0, Err(super::ChannelError::Transport(
+                    neotales_ssh::ChannelTransportError::failed(),
+                )), &overflowed),
                 AfterEof::ProtocolViolation(message) if message.contains("inconclusive")
             ),
             "an overflowed packet counter was accepted as a clean end"
@@ -11327,7 +11432,9 @@ mod tests {
         };
         assert!(
             matches!(
-                classify_after_eof(0, Err(super::ChannelError::Transport), &rekey_reset),
+                classify_after_eof(0, Err(super::ChannelError::Transport(
+                    neotales_ssh::ChannelTransportError::failed(),
+                )), &rekey_reset),
                 AfterEof::ProtocolViolation(message)
                     if message.contains("strict-rekey reset: true")
             ),

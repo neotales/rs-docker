@@ -16,6 +16,11 @@ include = ["/Cargo.toml", "/README.md", "/LICENSE.md", "/src/**", "/tests/**", "
 keywords = ["docker", "bake", "build", "hcl", "oci"]
 categories = ["config", "compilers"]
 
+[package.metadata.docs.rs]
+# Document the whole surface, including the opt-in template renderer, so a
+# doc.rs reader sees the same API a caller with `features = ["templates"]` gets.
+all-features = true
+
 [features]
 default = []
 templates = ["dep:neotales-gotmpl", "dep:neotales-sprig"]
@@ -28,13 +33,13 @@ serde_json.workspace = true
 # with their own repositories. Each is named by the version on crates.io: the
 # source checkout this crate was imported from resolved them by path, and a
 # path that leaves this repository cannot be published.
-neotales-dotenv = "0.0.0-alpha.1"
-neotales-env = "0.0.0-alpha.2"
+neotales-dotenv = "0.1"
+neotales-env = "0.1"
 # The `templates` feature is an optional edge, so the two template crates are
 # optional too. Off by default: a caller who does not render templates links
 # neither.
-neotales-gotmpl = { version = "0.0.0-alpha.2", optional = true }
-neotales-sprig = { version = "0.0.0-alpha.2", optional = true }
+neotales-gotmpl = { version = "0.1", optional = true }
+neotales-sprig = { version = "0.1", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

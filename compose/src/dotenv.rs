@@ -103,9 +103,6 @@ impl LoadedDotenv {
     }
 
     /// Returns the exact dotenv source text.
-    ///
-    /// A leading UTF-8 byte-order mark is not part of it: one is removed before
-    /// parsing, so the text returned here is the text that was parsed.
     #[must_use]
     pub fn source(&self) -> &str {
         self.document.source()
@@ -129,9 +126,8 @@ impl LoadedDotenv {
 /// The source-retaining document is parsed by `neotales-dotenv`. This function
 /// only applies Compose-owned key, invalid-node, interpolation, and precedence
 /// policy. It never opens a path or reads process state. A leading UTF-8
-/// byte-order mark is removed first, because the file a Windows editor saves
-/// carries one and it is an encoding signature rather than part of the first
-/// key.
+/// byte-order mark is an encoding signature rather than part of the first key,
+/// and the parser drops exactly one; the retained source text is unchanged.
 ///
 /// # Examples
 ///
@@ -204,10 +200,11 @@ pub fn load_dotenv_sources(
 /// Reads and parses one caller-selected dotenv path.
 ///
 /// This is the only dotenv file operation in this crate. There is no implicit
-/// `.env` lookup and no process-environment fallback. A UTF-8 byte-order mark is
-/// removed, because the file this most often reads was last saved by an editor
-/// on the same Windows host that runs the daemon, and Notepad has written one
-/// by default since Windows 10 1903.
+/// `.env` lookup and no process-environment fallback. A leading UTF-8
+/// byte-order mark is an encoding signature the parser drops, because the file
+/// this most often reads was last saved by an editor on the same Windows host
+/// that runs the daemon, and Notepad has written one by default since Windows
+/// 10 1903.
 ///
 /// # Errors
 ///
@@ -278,21 +275,11 @@ fn parse_dotenv_source(
     }
 
     // A leading byte-order mark is an encoding signature, not content.
-    // `str::from_utf8` accepts EF BB BF as the ordinary character U+FEFF and
-    // neither this crate nor `neotales-dotenv` treats it as whitespace, so it
-    // became the first character of the first key and
-    // `is_valid_environment_key` rejected the whole file with
-    // `compose_invalid_environment_name` — measured: a `.env` beginning
-    // `U+FEFFKEY=value` reported "invalid environment key 'U+FEFFKEY'". UTF-8
-    // with a BOM has been the Notepad default since Windows 10 1903, so that is
-    // what a `.env` saved on a Windows host arrives with, and it has to load.
-    // A *Compose* document with the same prefix already works, because libyaml
-    // skips it; the dotenv path is the only one that did not.
-    //
-    // Exactly one mark is dropped. A second one is a character in the first
-    // key's name, and quietly eating characters a key spells is how a
-    // `PASSWORD` becomes `ASSWORD` without a word.
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    // `neotales-dotenv 0.1` drops exactly one leading mark while parsing and
+    // retains the original bytes in `Document::source`, so the loader does not
+    // strip it a second time here: a `PASSWORD` re-spelled as `ASSWORD` by a
+    // double strip would be a missing secret rather than an error. A second
+    // mark stays content and still fails key validation.
     let document = neotales_dotenv::parse(source);
     let mut selected = values.clone();
     materialize_document(&document, path, &mut selected, protected, options)?;
@@ -312,81 +299,66 @@ fn materialize_document(
     for node in document.nodes() {
         check_cancelled(options.is_cancelled, path)?;
         let Node::Assignment(assignment) = node else {
-            if matches!(node, Node::Invalid { .. })
+            if let Node::Invalid(diagnostic) = node
                 && options.policy.invalid_nodes == InvalidDotenvNodePolicy::Reject
             {
-                let Node::Invalid { message, span, .. } = node else {
-                    unreachable!("matched invalid node")
-                };
                 return Err(ComposeError::new(
                     "compose_invalid_dotenv_node",
-                    message.clone(),
+                    diagnostic.kind().to_string(),
                     Some(path.to_owned()),
-                    format!("$.dotenv[{}]", span.line),
+                    format!("$.dotenv[{}]", diagnostic.span().start_line),
                 ));
             }
             continue;
         };
 
-        if !is_valid_environment_key(&assignment.key) {
+        if !is_valid_environment_key(assignment.key()) {
             if options.policy.invalid_keys == InvalidEnvironmentKeyPolicy::Reject {
                 return Err(ComposeError::new(
                     "compose_invalid_environment_name",
                     format!(
                         "invalid environment key '{}' in dotenv source",
-                        assignment.key
+                        assignment.key()
                     ),
                     Some(path.to_owned()),
-                    format!("$.dotenv[{}].key", assignment.span.line),
+                    format!("$.dotenv[{}].key", assignment.span().start_line),
                 ));
             }
             continue;
         }
 
         if options.policy.precedence == DotenvPrecedence::InjectedWins
-            && protected.get(&assignment.key).is_some()
+            && protected.get(assignment.key()).is_some()
         {
             continue;
         }
 
-        let source_value = match assignment.quote {
-            QuoteStyle::Single | QuoteStyle::Raw | QuoteStyle::Double => assignment.value.clone(),
-            QuoteStyle::Unquoted => strip_unquoted_comment(&assignment.value).to_owned(),
-        };
-        let value = if matches!(assignment.quote, QuoteStyle::Unquoted | QuoteStyle::Double) {
+        // `QuoteStyle` is `#[non_exhaustive]`. An unknown future style is
+        // treated as a literal: the exact decoded text, with no interpolation,
+        // which cannot invent a value from a syntax this crate does not know.
+        let quote = assignment.quote();
+        let interpolated = matches!(quote, QuoteStyle::Unquoted | QuoteStyle::Double);
+        let source_value = assignment.value().to_owned();
+        let value = if interpolated {
             resolver::interpolate(&source_value, values, options.policy.interpolation).map_err(
                 |error| {
                     ComposeError::new(
                         error.code(),
                         error.message(),
                         Some(path.to_owned()),
-                        format!("$.dotenv[{}].value", assignment.span.line),
+                        format!("$.dotenv[{}].value", assignment.span().start_line),
                     )
                 },
             )?
         } else {
             source_value
         };
-        let _ = values.insert(assignment.key.clone(), value);
+        let _ = values.insert(assignment.key().to_owned(), value);
     }
     Ok(())
 }
 
-fn strip_unquoted_comment(value: &str) -> &str {
-    let comment = value.char_indices().find_map(|(index, character)| {
-        (character == '#'
-            && value[..index]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace))
-        .then_some(index)
-    });
-    value
-        .get(..comment.unwrap_or(value.len()))
-        .unwrap_or(value)
-        .trim_end()
-}
-
+/// Rejects the load when the caller's cancellation flag is set.
 fn check_cancelled(
     is_cancelled: Option<&dyn Fn() -> bool>,
     path: &str,
@@ -424,9 +396,9 @@ mod tests {
         .expect("a BOM-prefixed .env loads");
         assert_eq!(loaded.values().get("KEY"), Some("value"));
         assert_eq!(loaded.values().get("SECOND"), Some("2"));
-        // The mark is an encoding signature, so it is not part of the retained
-        // source text either.
-        assert_eq!(loaded.source(), "KEY=value\nSECOND=2\n");
+        // The mark is an encoding signature and the parser drops it before the
+        // first key; the retained source text keeps the original bytes.
+        assert_eq!(loaded.source(), "\u{feff}KEY=value\nSECOND=2\n");
     }
 
     /// The same file read from disk, which is where the bytes actually arrive.

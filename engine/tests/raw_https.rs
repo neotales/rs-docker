@@ -21,7 +21,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,14 +31,14 @@ use neotales_docker::{
     ApiVersion, DockerClient, Endpoint, ErrorKind, ForwardProxy, ProxyError, ProxyPolicy,
     TlsConfigError, TlsMaterial, TlsMaterialRole, TlsMaterialSource, TlsServerTrust,
 };
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+use neotales_x509::{
+    CertificateBuilder, DistinguishedName, Issuer, PrivateKey, SubjectAltName, Validity,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig};
+use time::{Duration as TimeDuration, macros::datetime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -53,7 +53,7 @@ const EXPLICIT_VERSION: ApiVersion = ApiVersion {
 struct Ca {
     cert_der: CertificateDer<'static>,
     cert_pem: String,
-    issuer: Issuer<'static, KeyPair>,
+    issuer: Issuer,
 }
 
 /// A server identity signed by a [`Ca`].
@@ -116,22 +116,23 @@ impl TlsFixture {
 }
 
 fn generate_ca(common_name: &str) -> Result<Ca, Box<dyn StdError>> {
-    let key = KeyPair::generate()?;
-    let mut parameters = CertificateParams::new(Vec::<String>::new())?;
-    parameters
-        .distinguished_name
-        .push(DnType::CommonName, common_name);
-    parameters.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    parameters.key_usages = vec![
-        KeyUsagePurpose::KeyCertSign,
-        KeyUsagePurpose::CrlSign,
-        KeyUsagePurpose::DigitalSignature,
-    ];
-    let certificate = parameters.self_signed(&key)?;
+    // The CA window covers both the valid fixtures and the intentionally
+    // expired leaf (`2000..2001`); `Issuer::issue` refuses a child whose
+    // validity escapes the issuer's.
+    let validity = Validity::new(
+        datetime!(2000-01-01 00:00:00 UTC),
+        datetime!(2100-01-01 00:00:00 UTC),
+    )?;
+    let key = PrivateKey::generate_p256()?;
+    let certificate =
+        CertificateBuilder::root_ca(DistinguishedName::new().common_name(common_name), validity)
+            .self_sign(&key)?;
+    let cert_der = CertificateDer::from(certificate.as_der().to_vec());
+    let cert_pem = certificate.to_pem()?;
     Ok(Ca {
-        cert_der: certificate.der().clone(),
-        cert_pem: certificate.pem(),
-        issuer: Issuer::new(parameters, key),
+        cert_der,
+        cert_pem,
+        issuer: Issuer::new(certificate, key)?,
     })
 }
 
@@ -140,39 +141,48 @@ fn generate_server(
     names: &[&str],
     expired: bool,
 ) -> Result<ServerIdentity, Box<dyn StdError>> {
-    let key = KeyPair::generate()?;
-    let mut parameters = CertificateParams::new(
-        names
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>(),
+    let validity = if expired {
+        Validity::new(
+            datetime!(2000-01-01 00:00:00 UTC),
+            datetime!(2001-01-01 00:00:00 UTC),
+        )?
+    } else {
+        Validity::from_now(TimeDuration::days(30))?
+    };
+    let sans = names
+        .iter()
+        .map(|name| match name.parse::<IpAddr>() {
+            Ok(address) => SubjectAltName::Ip(address),
+            Err(_) => SubjectAltName::Dns((*name).to_owned()),
+        })
+        .collect::<Vec<_>>();
+    let key = PrivateKey::generate_p256()?;
+    let certificate = ca.issuer.issue(
+        &CertificateBuilder::tls_server(
+            DistinguishedName::new().common_name("raw TLS test server"),
+            sans,
+            validity,
+        ),
+        &key.public_key(),
     )?;
-    if expired {
-        parameters.not_before = rcgen::date_time_ymd(2000, 1, 1);
-        parameters.not_after = rcgen::date_time_ymd(2001, 1, 1);
-    }
-    parameters
-        .distinguished_name
-        .push(DnType::CommonName, "raw TLS test server");
-    parameters.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let certificate = parameters.signed_by(&key, &ca.issuer)?;
     Ok(ServerIdentity {
-        cert_der: certificate.der().clone(),
-        key_der: key.serialize_der(),
+        cert_der: CertificateDer::from(certificate.as_der().to_vec()),
+        key_der: key.to_pkcs8_der()?.to_vec(),
     })
 }
 
 fn generate_client(ca: &Ca) -> Result<ClientIdentity, Box<dyn StdError>> {
-    let key = KeyPair::generate()?;
-    let mut parameters = CertificateParams::new(Vec::<String>::new())?;
-    parameters
-        .distinguished_name
-        .push(DnType::CommonName, "raw TLS test client");
-    parameters.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let certificate = parameters.signed_by(&key, &ca.issuer)?;
+    let key = PrivateKey::generate_p256()?;
+    let certificate = ca.issuer.issue(
+        &CertificateBuilder::tls_client(
+            DistinguishedName::new().common_name("raw TLS test client"),
+            Validity::from_now(TimeDuration::days(30))?,
+        ),
+        &key.public_key(),
+    )?;
     Ok(ClientIdentity {
-        cert_pem: certificate.pem(),
-        key_pem: key.serialize_pem(),
+        cert_pem: certificate.to_pem()?,
+        key_pem: key.to_pkcs8_pem()?.to_string(),
     })
 }
 
@@ -775,7 +785,7 @@ async fn raw_https_explicit_trust_still_verifies_handshake_signature()
     let server = generate_server(&ca, &["localhost"], false)?;
     let client = generate_client(&ca)?;
     let material = write_material(&ca, &client)?;
-    let wrong_key = KeyPair::generate()?.serialize_der();
+    let wrong_key = PrivateKey::generate_p256()?.to_pkcs8_der()?.to_vec();
     let config = server_config(&server, &ca, &wrong_key, Arc::new(Mutex::new(Vec::new())))?;
     let fixture = start_tls_server(config, true);
 

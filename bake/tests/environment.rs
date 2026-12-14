@@ -100,7 +100,10 @@ fn invalid_node_and_key_policies_are_explicit() {
     .expect("selected policy ignores invalid nodes and keys");
     assert_eq!(loaded.values().get("GOOD"), Some("value"));
     assert_eq!(
-        loaded.document().first_invalid().map(|(_, span)| span.line),
+        loaded
+            .document()
+            .first_invalid()
+            .map(|diagnostic| diagnostic.span().start_line),
         Some(2)
     );
 }

@@ -1,8 +1,11 @@
 //! The ordered, platform-aware environment that dotenv and value resolution run
 //! against.
 //!
-//! `neotales-env` publishes the platform rules this module uses but no longer
-//! publishes an environment map, so the model lives here. Its twin is
+//! `neotales-env` publishes the platform rules this module uses and, since
+//! `0.1.0`, an environment map of its own. This module keeps a local map on
+//! purpose: `InterpolationValues` exposes infallible insertion, because the
+//! dotenv loader has already validated every key it inserts, and an `IndexMap`
+//! view that callers use for ordered iteration. Its twin is
 //! `neotales-docker-bake`'s `environment` module: the two crates must not
 //! depend on each other, and a shared crate holding this type would have to be
 //! published for either to be publishable. Keep the two copies in step.
@@ -93,7 +96,11 @@ impl Environment {
 /// documents: Windows folds ASCII case, every other platform compares bytes.
 fn keys_equal(platform: Platform, left: &str, right: &str) -> bool {
     match platform {
-        Platform::Unix => left == right,
         Platform::Windows => left.eq_ignore_ascii_case(right),
+        // Unix compares bytes. `Platform` is `#[non_exhaustive]`, so a future
+        // target also falls back to the stricter byte comparison, where two
+        // spellings are two keys. That can only under-merge, never silently
+        // conflate two distinct names.
+        _ => left == right,
     }
 }

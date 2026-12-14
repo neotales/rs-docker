@@ -23,6 +23,9 @@ keywords = ["oci", "registry", "container", "digest", "distribution"]
 # digests and credential policy are the cryptographic part.
 categories = ["network-programming", "parser-implementations", "cryptography"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 base64.workspace = true
 sha2.workspace = true

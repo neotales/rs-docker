@@ -31,11 +31,16 @@ mod sprig_helpers {
     use neotales_sprig::{Context, Value as HelperValue};
 
     /// Converts one caller value into the engine's value of the same shape.
+    ///
+    /// Both enums are `#[non_exhaustive]`. A future variant this adapter does
+    /// not know yet is carried as its rendered text: the value survives with
+    /// the meaning it displays, rather than being dropped or guessed at.
     pub(super) fn to_engine(value: &HelperValue) -> EngineValue {
         match value {
             HelperValue::String(value) => EngineValue::String(value.clone()),
             HelperValue::Bool(value) => EngineValue::Bool(*value),
-            HelperValue::Number(value) => EngineValue::Number(*value),
+            HelperValue::Int(value) => EngineValue::Int(*value),
+            HelperValue::Uint(value) => EngineValue::Uint(*value),
             HelperValue::Float(value) => EngineValue::Float(*value),
             HelperValue::Null => EngineValue::Null,
             HelperValue::List(values) => EngineValue::List(values.iter().map(to_engine).collect()),
@@ -56,15 +61,20 @@ mod sprig_helpers {
                 helper: helper.clone(),
                 receiver: Box::new(to_engine(receiver)),
             },
+            _ => EngineValue::String(value.render()),
         }
     }
 
     /// Converts one helper result back into the engine's value type.
+    ///
+    /// The unknown-variant rule is the one [`to_engine`] documents: rendered
+    /// text rather than a dropped value.
     pub(super) fn from_engine(value: EngineValue) -> HelperValue {
         match value {
             EngineValue::String(value) => HelperValue::String(value),
             EngineValue::Bool(value) => HelperValue::Bool(value),
-            EngineValue::Number(value) => HelperValue::Number(value),
+            EngineValue::Int(value) => HelperValue::Int(value),
+            EngineValue::Uint(value) => HelperValue::Uint(value),
             EngineValue::Float(value) => HelperValue::Float(value),
             EngineValue::Null => HelperValue::Null,
             EngineValue::List(values) => {
@@ -87,6 +97,7 @@ mod sprig_helpers {
                 helper,
                 receiver: Box::new(from_engine(*receiver)),
             },
+            _ => HelperValue::String(value.render()),
         }
     }
 

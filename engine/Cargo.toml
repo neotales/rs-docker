@@ -16,6 +16,11 @@ include = ["/Cargo.toml", "/README.md", "/LICENSE.md", "/src/**", "/tests/**", "
 keywords = ["docker", "engine-api", "containers", "oci", "api-client"]
 categories = ["api-bindings", "network-programming"]
 
+[package.metadata.docs.rs]
+# Document the whole surface, including the optional `tls` and `ssh` features,
+# so a doc.rs reader sees the same API a caller of either feature gets.
+all-features = true
+
 [features]
 default = []
 # Talk to a remote Docker daemon over an SSH connection rather than a socket.
@@ -77,7 +82,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # imported from named a later prerelease of the same code by path; a path that
 # leaves this repository cannot be published, and the registry is the only
 # honest edge.
-neotales-ssh = "0.0.0-alpha.6"
+neotales-ssh = "0.1"
 # Only for the RSA branch of `PublicKeySigner`, which takes `rsa::BigUint`
 # components. It is the same version `neotales-ssh` is built against, so the
 # types unify; declaring it here is cheaper than depending on the whole crypto
@@ -113,7 +118,7 @@ rustix = { version = "1.1.6", features = ["fs"] }
 # Cargo feature unification depends on resolver and dependency kind; a
 # dev-dependency is not a security boundary. Review the capability before
 # enabling it in production. It does not alter the runtime gate.
-neotales-ssh = { version = "0.0.0-alpha.6", features = ["test-support"] }
+neotales-ssh = { version = "0.1", features = ["test-support"] }
 # The wire-level suite in `tests/registry_credential_headers.rs` drives the
 # image-transfer operations, whose request bodies are streams. The crate already
 # depends on these three; they are named again here because an integration test
@@ -126,7 +131,13 @@ bytes.workspace = true
 url.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true
-rcgen = { workspace = true, features = ["zeroize"] }
+# The TLS fixtures used to be issued by `rcgen`; that crate pulled `ring` and
+# `x509-parser` into the graph for a certificate builder this workspace only
+# needs at test time. `neotales-x509` is the same PKI surface without those
+# transitive dependencies, and `time` supplies the validity instants the
+# expired-certificate cases need.
+neotales-x509 = { version = "0.1", default-features = false, features = ["pki", "pem"] }
+time = { version = "0.3", features = ["macros"] }
 # The local service-update and node-write tests install a TRACE capture to prove
 # the owned routes do not log the buffered service environment, registry
 # credential, node name, or labels.

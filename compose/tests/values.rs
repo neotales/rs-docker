@@ -22,12 +22,41 @@ fn a_json_values_file_keeps_numbers_booleans_and_nulls_distinct() {
         r#"{"replicas":3,"ratio":1.5,"enabled":true,"disabled":false,"unset":null,"name":"api"}"#,
         "values.json",
     );
-    assert_eq!(parsed.get("replicas"), Some(&Value::Number(3.0)));
-    assert_eq!(parsed.get("ratio"), Some(&Value::Number(1.5)));
+    assert_eq!(parsed.get("replicas"), Some(&Value::Int(3)));
+    assert_eq!(parsed.get("ratio"), Some(&Value::Float(1.5)));
     assert_eq!(parsed.get("enabled"), Some(&Value::Bool(true)));
     assert_eq!(parsed.get("disabled"), Some(&Value::Bool(false)));
     assert_eq!(parsed.get("unset"), Some(&Value::Null));
     assert_eq!(parsed.get("name"), Some(&Value::String("api".to_owned())));
+}
+
+/// Integers stay exact, including values a `f64` cannot represent.
+///
+/// A Compose values file routinely carries ids and byte counts past 2^53, and
+/// rounding one through a float would silently change what a template prints.
+/// This keeps the contract the reference implementation has: Go's `int` value,
+/// not a float spelling.
+#[test]
+fn integers_keep_their_exact_signed_and_unsigned_value() {
+    let parsed = values(
+        r#"{"big":9007199254740993,"largest":18446744073709551615,"negative":-42}"#,
+        "values.json",
+    );
+    assert_eq!(parsed.get("big"), Some(&Value::Int(9_007_199_254_740_993)));
+    assert_eq!(
+        parsed.get("largest"),
+        Some(&Value::Uint(18_446_744_073_709_551_615))
+    );
+    assert_eq!(parsed.get("negative"), Some(&Value::Int(-42)));
+
+    let root = template_root(parsed, &BTreeMap::new());
+    let rendered = render_template(
+        "{{ .values.big }} {{ .values.largest }} {{ .values.negative }}",
+        &root,
+        &TemplateOptions::default(),
+    )
+    .expect("renders");
+    assert_eq!(rendered, "9007199254740993 18446744073709551615 -42");
 }
 
 #[test]
@@ -36,7 +65,7 @@ fn a_yaml_values_file_reads_the_same_shapes() {
         "replicas: 3\nratio: 1.5\nenabled: true\nunset: null\nname: api\nnested:\n  a: 1\n  b: two\n",
         "values.yaml",
     );
-    assert_eq!(parsed.get("replicas"), Some(&Value::Number(3.0)));
+    assert_eq!(parsed.get("replicas"), Some(&Value::Int(3)));
     assert_eq!(parsed.get("enabled"), Some(&Value::Bool(true)));
     assert_eq!(parsed.get("unset"), Some(&Value::Null));
     let nested = parsed.get("nested").expect("nested map");
@@ -50,21 +79,21 @@ fn a_yaml_values_file_reads_the_same_shapes() {
 fn the_format_comes_from_the_extension_and_is_sniffed_otherwise() {
     // `.json` selects the JSON parser.
     let json = values(r#"{"a":1}"#, "values.json");
-    assert_eq!(json.get("a"), Some(&Value::Number(1.0)));
+    assert_eq!(json.get("a"), Some(&Value::Int(1)));
 
     // `.yml` selects the YAML parser. For a flow mapping the two agree, because
     // YAML is a superset of JSON — the extension still decides which parser
     // runs, and the visible difference shows up in a value that only one of them
     // can read.
     let yaml = values("{\"a\":1}\n", "values.yml");
-    assert_eq!(yaml.get("a"), Some(&Value::Number(1.0)));
+    assert_eq!(yaml.get("a"), Some(&Value::Int(1)));
     // A flow mapping with an unquoted key is legal YAML and illegal JSON, so the
     // same bytes read differently depending on the extension. That is the
     // clearest evidence the extension is honored rather than decorative.
     let unquoted_key = "{a: 1}";
     assert_eq!(
         values(unquoted_key, "values.yaml").get("a"),
-        Some(&Value::Number(1.0))
+        Some(&Value::Int(1))
     );
     assert!(
         parse_values(unquoted_key, "values.json").is_err(),
@@ -73,9 +102,9 @@ fn the_format_comes_from_the_extension_and_is_sniffed_otherwise() {
 
     // No usable extension, so the first non-whitespace character decides.
     let sniffed_json = values("\n  {\"a\": 1}", "values");
-    assert_eq!(sniffed_json.get("a"), Some(&Value::Number(1.0)));
+    assert_eq!(sniffed_json.get("a"), Some(&Value::Int(1)));
     let sniffed_yaml = values("a: 1\n", "values");
-    assert_eq!(sniffed_yaml.get("a"), Some(&Value::Number(1.0)));
+    assert_eq!(sniffed_yaml.get("a"), Some(&Value::Int(1)));
 }
 
 #[test]
@@ -125,7 +154,7 @@ fn a_merge_changes_the_leaves_it_names_and_keeps_the_rest() {
     assert_eq!(api.get("image"), Some(&Value::String("api:2".to_owned())));
     // The override did not name `replicas`, so the base value survives. This is
     // the whole point of merging recursively rather than replacing the map.
-    assert_eq!(api.get("replicas"), Some(&Value::Number(3.0)));
+    assert_eq!(api.get("replicas"), Some(&Value::Int(3)));
     // And a sibling service is untouched.
     assert!(services.contains_key("web"));
 }

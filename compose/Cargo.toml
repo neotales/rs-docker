@@ -16,6 +16,12 @@ include = ["/Cargo.toml", "/README.md", "/LICENSE.md", "/src/**", "/tests/**", "
 keywords = ["docker", "compose", "yaml", "oci", "config"]
 categories = ["config", "parser-implementations"]
 
+[package.metadata.docs.rs]
+# Document the whole surface, including the opt-in template and values
+# boundary, so a doc.rs reader sees the same API a caller with
+# `features = ["templates"]` gets.
+all-features = true
+
 [features]
 default = []
 templates = ["dep:neotales-gotmpl", "dep:neotales-sprig"]
@@ -25,10 +31,10 @@ templates = ["dep:neotales-gotmpl", "dep:neotales-sprig"]
 # with their own repositories. Each is named by the version on crates.io: the
 # source checkout this crate was imported from resolved them by path, and a
 # path that leaves this repository cannot be published.
-neotales-dotenv = "0.0.0-alpha.1"
-neotales-env = "0.0.0-alpha.2"
-neotales-gotmpl = { version = "0.0.0-alpha.2", optional = true }
-neotales-sprig = { version = "0.0.0-alpha.2", optional = true }
+neotales-dotenv = "0.1"
+neotales-env = "0.1"
+neotales-gotmpl = { version = "0.1", optional = true }
+neotales-sprig = { version = "0.1", optional = true }
 indexmap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,7 +42,7 @@ serde_yaml.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-neotales-sprig = "0.0.0-alpha.2"
+neotales-sprig = "0.1"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 

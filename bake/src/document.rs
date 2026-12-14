@@ -123,9 +123,9 @@ pub struct ResolvedTarget {
 
 /// Ordered, platform-aware values supplied for Bake normalization.
 ///
-/// The backing store is `neotales_env::Environment`. No constructor reads the
-/// process environment. On Windows, variable lookup is ASCII case-insensitive
-/// and the first selected key spelling is retained.
+/// The backing store is this crate's ordered [`Environment`]. No constructor
+/// reads the process environment. On Windows, variable lookup is ASCII
+/// case-insensitive and the first selected key spelling is retained.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VariableValues {
     environment: Environment,

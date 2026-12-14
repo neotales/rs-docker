@@ -373,74 +373,62 @@ fn materialize_document(
     for node in document.nodes() {
         check_cancelled(options.is_cancelled, path)?;
         let Node::Assignment(assignment) = node else {
-            if matches!(node, Node::Invalid { .. })
+            if let Node::Invalid(diagnostic) = node
                 && options.policy.invalid_nodes == InvalidDotenvNodePolicy::Reject
             {
-                let Node::Invalid { message, span, .. } = node else {
-                    unreachable!("matched invalid node")
-                };
                 return Err(BakeError::InvalidDotenvNode {
                     path: path.to_owned(),
-                    line: span.line,
-                    message: message.clone(),
+                    line: line_of(diagnostic.span()),
+                    message: diagnostic.kind().to_string(),
                 });
             }
             continue;
         };
 
-        if !valid_environment_key(&assignment.key) {
+        if !valid_environment_key(assignment.key()) {
             if options.policy.invalid_keys == InvalidEnvironmentKeyPolicy::Reject {
                 return Err(BakeError::InvalidEnvironmentKey {
                     path: path.to_owned(),
-                    line: assignment.span.line,
-                    key: assignment.key.clone(),
+                    line: line_of(assignment.span()),
+                    key: assignment.key().to_owned(),
                 });
             }
             continue;
         }
 
         if options.policy.precedence == DotenvPrecedence::InjectedWins
-            && protected.get(&assignment.key).is_some()
+            && protected.get(assignment.key()).is_some()
         {
             continue;
         }
 
-        let value = match assignment.quote {
-            QuoteStyle::Single | QuoteStyle::Raw => assignment.value.clone(),
-            QuoteStyle::Unquoted => match options.policy.interpolation {
-                DotenvInterpolationPolicy::Disabled => {
-                    strip_unquoted_comment(&assignment.value).to_owned()
-                }
-                DotenvInterpolationPolicy::ExplicitValues => interpolate(
-                    strip_unquoted_comment(&assignment.value),
-                    values.environment(),
-                ),
-            },
-            QuoteStyle::Double => match options.policy.interpolation {
-                DotenvInterpolationPolicy::Disabled => assignment.value.clone(),
+        // Quoted values are literal: single- and raw-quoted text is taken
+        // verbatim, and so is an unknown future `QuoteStyle`, because
+        // `QuoteStyle` is `#[non_exhaustive]` and interpolating a syntax we do
+        // not understand could invent a value. For an unquoted value,
+        // `Assignment::value` already excludes a trailing inline comment: the
+        // parser keeps it separately in `inline_comment()`.
+        let value = match assignment.quote() {
+            QuoteStyle::Unquoted | QuoteStyle::Double => match options.policy.interpolation {
+                DotenvInterpolationPolicy::Disabled => assignment.value().to_owned(),
                 DotenvInterpolationPolicy::ExplicitValues => {
-                    interpolate(&assignment.value, values.environment())
+                    interpolate(assignment.value(), values.environment())
                 }
             },
+            _ => assignment.value().to_owned(),
         };
-        values.insert(assignment.key.clone(), value);
+        values.insert(assignment.key().to_owned(), value);
     }
     Ok(())
 }
 
-fn strip_unquoted_comment(value: &str) -> &str {
-    let comment = value.char_indices().find_map(|(index, character)| {
-        (character == '#'
-            && value[..index]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace))
-        .then_some(index)
-    });
-    value
-        .get(..comment.unwrap_or(value.len()))
-        .unwrap_or(value)
-        .trim_end()
+/// Narrows a parser source line to the `u32` the error type carries.
+///
+/// A document that large cannot be produced here — the caller bounds the source
+/// at [`MAX_DOTENV_BYTES`] first — so the saturating fallback only keeps the
+/// conversion total.
+fn line_of(span: neotales_dotenv::Span) -> u32 {
+    u32::try_from(span.start_line).unwrap_or(u32::MAX)
 }
 
 fn valid_environment_key(value: &str) -> bool {

@@ -1602,56 +1602,65 @@ pub(crate) mod tests {
         directory: &std::path::Path,
         expired: bool,
     ) -> Result<(crate::TlsMaterial, Arc<rustls::ServerConfig>), Box<dyn std::error::Error>> {
-        use rcgen::{
-            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
-            KeyPair, KeyUsagePurpose,
+        use neotales_x509::{
+            CertificateBuilder, DistinguishedName, Issuer, PrivateKey, SubjectAltName, Validity,
         };
-        use rustls::{RootCertStore, pki_types::PrivateKeyDer};
+        use rustls::RootCertStore;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use std::fs;
+        use time::{Duration, macros::datetime};
 
-        let ca_key = KeyPair::generate()?;
-        let mut ca_parameters = CertificateParams::new(Vec::new())?;
-        ca_parameters
-            .distinguished_name
-            .push(DnType::CommonName, "neotales docker test CA");
-        ca_parameters.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_parameters.key_usages = vec![
-            KeyUsagePurpose::KeyCertSign,
-            KeyUsagePurpose::CrlSign,
-            KeyUsagePurpose::DigitalSignature,
-        ];
-        let ca_certificate = ca_parameters.self_signed(&ca_key)?;
-        let issuer = Issuer::new(ca_parameters, ca_key);
+        // One CA covers the whole fixture lifetime so the expired leaf
+        // (`2000..2001`) and the present both sit inside its validity window;
+        // `Issuer::issue` rejects a child whose window escapes the issuer's.
+        let ca_validity = Validity::new(
+            datetime!(2000-01-01 00:00:00 UTC),
+            datetime!(2100-01-01 00:00:00 UTC),
+        )?;
+        let ca_key = PrivateKey::generate_p256()?;
+        let ca_certificate = CertificateBuilder::root_ca(
+            DistinguishedName::new().common_name("neotales docker test CA"),
+            ca_validity,
+        )
+        .self_sign(&ca_key)?;
+        let issuer = Issuer::new(ca_certificate.clone(), ca_key)?;
 
-        let server_key = KeyPair::generate()?;
-        let mut server_parameters = CertificateParams::new(vec!["localhost".to_owned()])?;
-        if expired {
-            server_parameters.not_before = rcgen::date_time_ymd(2000, 1, 1);
-            server_parameters.not_after = rcgen::date_time_ymd(2001, 1, 1);
-        }
-        server_parameters
-            .distinguished_name
-            .push(DnType::CommonName, "localhost");
-        server_parameters.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let server_certificate = server_parameters.signed_by(&server_key, &issuer)?;
+        let server_validity = if expired {
+            Validity::new(
+                datetime!(2000-01-01 00:00:00 UTC),
+                datetime!(2001-01-01 00:00:00 UTC),
+            )?
+        } else {
+            Validity::from_now(Duration::days(30))?
+        };
+        let server_key = PrivateKey::generate_p256()?;
+        let server_certificate = issuer.issue(
+            &CertificateBuilder::tls_server(
+                DistinguishedName::new().common_name("localhost"),
+                vec![SubjectAltName::Dns("localhost".to_owned())],
+                server_validity,
+            ),
+            &server_key.public_key(),
+        )?;
 
-        let client_key = KeyPair::generate()?;
-        let mut client_parameters = CertificateParams::new(Vec::new())?;
-        client_parameters
-            .distinguished_name
-            .push(DnType::CommonName, "docker test client");
-        client_parameters.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        let client_certificate = client_parameters.signed_by(&client_key, &issuer)?;
+        let client_key = PrivateKey::generate_p256()?;
+        let client_certificate = issuer.issue(
+            &CertificateBuilder::tls_client(
+                DistinguishedName::new().common_name("docker test client"),
+                Validity::from_now(Duration::days(30))?,
+            ),
+            &client_key.public_key(),
+        )?;
 
         let ca_path = directory.join("ca.pem");
         let cert_path = directory.join("cert.pem");
         let key_path = directory.join("key.pem");
-        fs::write(&ca_path, ca_certificate.pem())?;
-        fs::write(&cert_path, client_certificate.pem())?;
-        fs::write(&key_path, client_key.serialize_pem())?;
+        fs::write(&ca_path, ca_certificate.to_pem()?)?;
+        fs::write(&cert_path, client_certificate.to_pem()?)?;
+        fs::write(&key_path, client_key.to_pkcs8_pem()?.as_str())?;
 
         let mut roots = RootCertStore::empty();
-        roots.add(ca_certificate.der().clone())?;
+        roots.add(CertificateDer::from(ca_certificate.as_der().to_vec()))?;
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -1663,8 +1672,8 @@ pub(crate) mod tests {
             .with_safe_default_protocol_versions()?
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(
-                vec![server_certificate.der().clone()],
-                PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
+                vec![CertificateDer::from(server_certificate.as_der().to_vec())],
+                PrivateKeyDer::Pkcs8(server_key.to_pkcs8_der()?.to_vec().into()),
             )?;
 
         Ok((

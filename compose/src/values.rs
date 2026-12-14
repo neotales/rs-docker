@@ -126,15 +126,25 @@ fn json_kind(value: &serde_json::Value) -> &'static str {
 
 /// Converts a decoded document into the template value model.
 ///
-/// Numbers become `Value::Number` and null becomes `Value::Null` so a template
-/// distinguishes them from the string `"3"` and from an absent member. Every
-/// JSON number round-trips through `f64`, which is what `serde_json` decodes and
-/// what Go's `text/template` then prints.
+/// Numbers become an exact `Value::Int` or `Value::Uint` where the decoded
+/// number is one, and `Value::Float` only for a value with a fractional part or
+/// an exponent that leaves the integer range. Keeping integers exact is what
+/// stops a 64-bit id in a values file from being rounded through `f64`, and
+/// null becomes `Value::Null` so a template distinguishes it from the string
+/// `"3"` and from an absent member.
 fn json_to_value(value: serde_json::Value) -> Value {
     match value {
         serde_json::Value::Null => Value::Null,
         serde_json::Value::Bool(value) => Value::Bool(value),
-        serde_json::Value::Number(value) => Value::Number(value.as_f64().unwrap_or_default()),
+        serde_json::Value::Number(value) => {
+            if let Some(value) = value.as_i64() {
+                Value::Int(value)
+            } else if let Some(value) = value.as_u64() {
+                Value::Uint(value)
+            } else {
+                Value::Float(value.as_f64().unwrap_or_default())
+            }
+        }
         serde_json::Value::String(value) => Value::String(value),
         serde_json::Value::Array(values) => {
             Value::List(values.into_iter().map(json_to_value).collect())

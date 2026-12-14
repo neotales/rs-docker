@@ -224,9 +224,9 @@ pub struct ComposePolicy {
 
 /// Ordered, platform-aware values injected into Compose interpolation.
 ///
-/// The backing store is `neotales_env::Environment`. On Windows, key identity
-/// is ASCII case-insensitive and the first selected spelling is retained. No
-/// constructor reads the process environment.
+/// The backing store is this crate's ordered [`Environment`]. On Windows, key
+/// identity is ASCII case-insensitive and the first selected spelling is
+/// retained. No constructor reads the process environment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InterpolationValues {
     environment: Environment,

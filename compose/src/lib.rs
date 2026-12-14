@@ -38,7 +38,7 @@ let services = values.get("services").expect("services");
 let Value::Map(services) = services else { unreachable!() };
 let Value::Map(api) = services.get("api").expect("api") else { unreachable!() };
 assert_eq!(api.get("image"), Some(&Value::String("api:2".into())));
-assert_eq!(api.get("replicas"), Some(&Value::Number(3.0)));
+assert_eq!(api.get("replicas"), Some(&Value::Int(3)));
 # Ok(())
 # }
 ```

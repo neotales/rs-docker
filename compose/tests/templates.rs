@@ -179,10 +179,8 @@ fn a_missing_variable_is_an_error_by_default_and_a_null_on_request() {
     );
 
     let lenient = TemplateOptions {
-        render: TemplateRenderOptions {
-            missing_value: neotales_docker_compose::MissingValueBehavior::Null,
-            ..TemplateRenderOptions::default()
-        },
+        render: TemplateRenderOptions::new()
+            .with_missing_value(neotales_docker_compose::MissingValueBehavior::Null),
         ..TemplateOptions::default()
     };
     let rendered = render_template(source, &values(), &lenient)
@@ -203,10 +201,7 @@ fn a_present_value_is_unaffected_by_the_missing_value_behavior() {
         neotales_docker_compose::MissingValueBehavior::Null,
     ] {
         let options = TemplateOptions {
-            render: TemplateRenderOptions {
-                missing_value,
-                ..TemplateRenderOptions::default()
-            },
+            render: TemplateRenderOptions::new().with_missing_value(missing_value),
             ..TemplateOptions::default()
         };
         let rendered = render_template(source, &values, &options).expect("a set value renders");
@@ -222,10 +217,8 @@ fn a_present_value_is_unaffected_by_the_missing_value_behavior() {
 fn null_does_not_forgive_walking_through_a_missing_variable() {
     let source = "image: alpine:{{ .MISSING.TAG }}";
     let options = TemplateOptions {
-        render: TemplateRenderOptions {
-            missing_value: neotales_docker_compose::MissingValueBehavior::Null,
-            ..TemplateRenderOptions::default()
-        },
+        render: TemplateRenderOptions::new()
+            .with_missing_value(neotales_docker_compose::MissingValueBehavior::Null),
         ..TemplateOptions::default()
     };
     assert!(
