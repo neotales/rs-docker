@@ -145,7 +145,7 @@ impl ComposeMountKind {
 /// The first and the third differ only in the spelling, so a model that keeps
 /// only the kind, source, target, and read-only flag cannot tell them apart and
 /// has to pick one rendering for both.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ComposeMount {
     /// Mount kind.
     pub kind: ComposeMountKind,
@@ -171,6 +171,25 @@ pub struct ComposeMount {
     /// print.
     #[serde(default)]
     pub short_form: bool,
+}
+
+/// Metadata-only `Debug`: a bind mount's `source` is a concrete host path and is
+/// not printed. The container target and kind are safe.
+impl std::fmt::Debug for ComposeMount {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeMount")
+            .field("kind", &self.kind)
+            .field("has_source", &self.source.is_some())
+            .field("target", &self.target)
+            .field("read_only", &self.read_only)
+            .field(
+                "subtree",
+                &self.subtree.as_ref().map(ComposeMountSubtree::key),
+            )
+            .field("short_form", &self.short_form)
+            .finish()
+    }
 }
 
 /// The sub-mapping that matches a mount's kind.
@@ -274,7 +293,7 @@ pub struct ComposeServiceNetwork {
 /// The file is never opened by this crate; reading it is the caller's
 /// decision, so a document can be loaded, rendered, and digested with no host
 /// access at all.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ComposeProjectConfig {
     /// Engine config name.
     pub name: String,
@@ -292,6 +311,21 @@ pub struct ComposeProjectConfig {
     pub labels: BTreeMap<String, String>,
 }
 
+/// Metadata-only `Debug`: the backing file is a host path and the labels are
+/// caller text. The engine name is a reference, not a payload.
+impl std::fmt::Debug for ComposeProjectConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeProjectConfig")
+            .field("name", &self.name)
+            .field("external", &self.external)
+            .field("has_file", &self.file.is_some())
+            .field("has_environment", &self.environment.is_some())
+            .field("labels", &self.labels.len())
+            .finish()
+    }
+}
+
 /// A normalized top-level `secrets` declaration.
 ///
 /// The declared *sources* are recorded and no secret material is ever retained in
@@ -299,7 +333,7 @@ pub struct ComposeProjectConfig {
 /// knows the project directory and the host-path policy — and the value of an
 /// `environment:` source is read at the moment it is written into a container, so
 /// nothing sensitive is held here or in a rendered plan.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ComposeProjectSecret {
     /// Engine secret name.
     pub name: String,
@@ -320,6 +354,22 @@ pub struct ComposeProjectSecret {
     /// Secret labels.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+}
+
+/// Metadata-only `Debug`: the backing file is a host path and the environment
+/// entry names a variable whose value is the secret. Neither the path nor the
+/// value is printed.
+impl std::fmt::Debug for ComposeProjectSecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeProjectSecret")
+            .field("name", &self.name)
+            .field("external", &self.external)
+            .field("has_file", &self.file.is_some())
+            .field("has_environment", &self.environment.is_some())
+            .field("labels", &self.labels.len())
+            .finish()
+    }
 }
 
 /// A service's reference to a top-level `configs` entry.
@@ -440,7 +490,7 @@ impl ComposeBuildKitField {
 ///
 /// Every field is the normalized, daemon-free declaration. The model never
 /// opens the context, reads a Dockerfile, or contacts a builder.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ComposeBuild {
     /// Build context path. It is never opened by the model.
     pub context: String,
@@ -502,6 +552,35 @@ pub struct ComposeBuild {
     #[serde(skip)]
     #[doc(hidden)]
     pub declared: BTreeSet<String>,
+}
+
+/// Metadata-only `Debug`: the context is a host path and the arguments and
+/// labels are caller text that may carry credentials. Only lengths and the
+/// declared-field names are printed.
+impl std::fmt::Debug for ComposeBuild {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeBuild")
+            .field("context", &"<redacted>")
+            .field("dockerfile", &self.dockerfile.is_some())
+            .field("target", &self.target)
+            .field("platform", &self.platform)
+            .field("no_cache", &self.no_cache)
+            .field("pull", &self.pull)
+            .field("arguments", &self.arguments.len())
+            .field("labels", &self.labels.len())
+            .field("cache_from", &self.cache_from.len())
+            .field("cache_to", &self.cache_to.len())
+            .field("ssh", &self.ssh.len())
+            .field("network", &self.network)
+            .field("shm_size", &self.shm_size)
+            .field("extra_hosts", &self.extra_hosts.len())
+            .field("ulimits", &self.ulimits.len())
+            .field("secrets", &self.secrets.len())
+            .field("buildkit", &self.buildkit.len())
+            .field("declared", &self.declared.len())
+            .finish()
+    }
 }
 
 /// One host device made available to a service's containers.
@@ -639,7 +718,8 @@ pub struct ComposeDevelop {
 /// the document, and grouping them behind a wrapper would make every caller reach
 /// through it to say something as simple as `service.tty`.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct ComposeProjectService {
     /// Development configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -649,9 +729,22 @@ pub struct ComposeProjectService {
     /// Explicit command argv. An empty vector means the service default.
     #[serde(default)]
     pub command: Vec<String>,
+    /// Whether the document wrote `command: null`.
+    ///
+    /// `null` resets the command to the image's default, while `command: []`
+    /// overrides it with an empty argv. Both leave [`Self::command`] empty, so
+    /// this is the one bit that keeps them apart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_reset: bool,
     /// Optional entrypoint argv.
     #[serde(default)]
     pub entrypoint: Vec<String>,
+    /// Whether the document wrote `entrypoint: null`.
+    ///
+    /// `null` resets the entrypoint to the image's default; `entrypoint: []`
+    /// overrides it with an empty argv.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub entrypoint_reset: bool,
     /// Resolved environment values.
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
@@ -996,6 +1089,104 @@ pub struct ComposeProjectService {
     pub declared: BTreeSet<String>,
 }
 
+/// Metadata-only `Debug`: the service holds concrete environment values, labels,
+/// build arguments, mount sources, and secret/config references. None of those
+/// may reach a log line, so this prints every field *name* with a count, a flag,
+/// or a redaction marker rather than a value. Keeping every name means the
+/// render-coverage test still sees a field the day it is added.
+impl std::fmt::Debug for ComposeProjectService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeProjectService")
+            .field("develop", &self.develop.is_some())
+            .field("image", &"<redacted>")
+            .field("command", &self.command.len())
+            .field("command_reset", &self.command_reset)
+            .field("entrypoint", &self.entrypoint.len())
+            .field("entrypoint_reset", &self.entrypoint_reset)
+            .field("environment", &self.environment.len())
+            .field("ports", &self.ports.len())
+            .field("volumes", &self.volumes.len())
+            .field("depends_on", &self.depends_on.len())
+            .field("networks", &self.networks.len())
+            .field("labels", &self.labels.len())
+            .field("profiles", &self.profiles.len())
+            .field("replicas", &self.replicas)
+            .field("container_name", &self.container_name.is_some())
+            .field("pull_policy", &self.pull_policy)
+            .field("build", &self.build.is_some())
+            .field("working_dir", &self.working_dir.is_some())
+            .field("user", &self.user.is_some())
+            .field("hostname", &self.hostname.is_some())
+            .field("tty", &self.tty)
+            .field("stdin_open", &self.stdin_open)
+            .field("privileged", &self.privileged)
+            .field("configs", &self.configs.len())
+            .field("secrets", &self.secrets.len())
+            .field("env_file", &self.env_file.len())
+            .field("label_file", &self.label_file.len())
+            .field("restart", &self.restart.is_some())
+            .field("healthcheck", &self.healthcheck.is_some())
+            .field("expose", &self.expose.len())
+            .field("extra_hosts", &self.extra_hosts.len())
+            .field("cap_add", &self.cap_add.len())
+            .field("cap_drop", &self.cap_drop.len())
+            .field("read_only", &self.read_only)
+            .field("init", &self.init)
+            .field("stop_grace_period", &self.stop_grace_period)
+            .field("stop_signal", &self.stop_signal)
+            .field("platform", &self.platform)
+            .field("logging", &self.logging.is_some())
+            .field("shm_size", &self.shm_size)
+            .field("dns", &self.dns.len())
+            .field("dns_search", &self.dns_search.len())
+            .field("dns_opt", &self.dns_opt.len())
+            .field("group_add", &self.group_add.len())
+            .field("sysctls", &self.sysctls.len())
+            .field("ulimits", &self.ulimits.len())
+            .field("security_opt", &self.security_opt.len())
+            .field("isolation", &self.isolation)
+            .field("runtime", &self.runtime)
+            .field("pid", &self.pid)
+            .field("userns_mode", &self.userns_mode)
+            .field("annotations", &self.annotations.len())
+            .field("network_mode", &self.network_mode)
+            .field("tmpfs", &self.tmpfs.len())
+            .field("domainname", &self.domainname)
+            .field("deploy", &self.deploy.is_some())
+            .field("devices", &self.devices.len())
+            .field("mem_limit", &self.mem_limit)
+            .field("mem_reservation", &self.mem_reservation)
+            .field("mem_swappiness", &self.mem_swappiness)
+            .field("memswap_limit", &self.memswap_limit)
+            .field("memswap_reservation", &self.memswap_reservation)
+            .field("cpus", &self.cpus)
+            .field("cpu_shares", &self.cpu_shares)
+            .field("cpu_period", &self.cpu_period)
+            .field("cpu_quota", &self.cpu_quota)
+            .field("cpuset", &self.cpuset)
+            .field("cpu_count", &self.cpu_count)
+            .field("cpu_percent", &self.cpu_percent)
+            .field("cpu_rt_period", &self.cpu_rt_period)
+            .field("cpu_rt_runtime", &self.cpu_rt_runtime)
+            .field("pids_limit", &self.pids_limit)
+            .field("oom_kill_disable", &self.oom_kill_disable)
+            .field("oom_score_adj", &self.oom_score_adj)
+            .field("blkio_config", &self.blkio_config.is_some())
+            .field("cgroup_parent", &self.cgroup_parent)
+            .field("credential_spec", &self.credential_spec.is_some())
+            .field("device_cgroup_rules", &self.device_cgroup_rules.len())
+            .field("external_links", &self.external_links.len())
+            .field("ipc", &self.ipc)
+            .field("mac_address", &self.mac_address)
+            .field("storage_opt", &self.storage_opt.len())
+            .field("uts", &self.uts)
+            .field("volumes_from", &self.volumes_from.len())
+            .field("declared", &self.declared.len())
+            .finish()
+    }
+}
+
 impl ComposeProjectService {
     /// Creates a service with Compose's default single replica.
     ///
@@ -1009,7 +1200,9 @@ impl ComposeProjectService {
             develop: None,
             image: image.into(),
             command: Vec::new(),
+            command_reset: false,
             entrypoint: Vec::new(),
+            entrypoint_reset: false,
             environment: BTreeMap::new(),
             ports: Vec::new(),
             volumes: Vec::new(),
@@ -1113,7 +1306,7 @@ impl ComposeProjectService {
 }
 
 /// A named Compose network or volume.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ComposeProjectResource {
     /// Engine resource name override.
     pub name: String,
@@ -1132,6 +1325,22 @@ pub struct ComposeProjectResource {
     /// Resource labels.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+}
+
+/// Metadata-only `Debug`: resource labels are caller text and the file is a host
+/// path, so neither value is printed.
+impl std::fmt::Debug for ComposeProjectResource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeProjectResource")
+            .field("name", &self.name)
+            .field("external", &self.external)
+            .field("driver", &self.driver)
+            .field("has_file", &self.file.is_some())
+            .field("has_environment", &self.environment.is_some())
+            .field("labels", &self.labels.len())
+            .finish()
+    }
 }
 
 /// A normalized restart policy.
@@ -1330,7 +1539,14 @@ pub struct ComposeUpdateConfig {
 }
 
 /// A fully normalized, daemon-free Compose project.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+///
+/// `#[non_exhaustive]`: services and resources gain Compose fields across
+/// `0.1.x`, and a downstream struct literal or exhaustive destructure would make
+/// each addition a semver break. The named constructors
+/// (`parse_yaml`, `parse_json`, `parse_yaml_with_*`, `from_resolved`) and the
+/// public fields are the stable surface.
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct ComposeProject {
     /// Project name used in Engine names and ownership labels.
     pub name: String,
@@ -1363,6 +1579,26 @@ pub struct ComposeProject {
     pub profiles: BTreeSet<String>,
     /// Deterministic dependency order.
     pub dependency_order: Vec<String>,
+}
+
+/// Metadata-only `Debug`: the project owns every service's concrete values, so
+/// printing it verbatim would leak the whole document. Names, counts, and the
+/// dependency order are safe; values are not printed.
+impl std::fmt::Debug for ComposeProject {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeProject")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("services", &self.services.len())
+            .field("networks", &self.networks.keys().collect::<Vec<_>>())
+            .field("volumes", &self.volumes.keys().collect::<Vec<_>>())
+            .field("configs", &self.configs.keys().collect::<Vec<_>>())
+            .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
+            .field("profiles", &self.profiles.len())
+            .field("dependency_order", &self.dependency_order.len())
+            .finish()
+    }
 }
 
 impl ComposeProject {
@@ -1534,7 +1770,7 @@ impl ComposeProject {
             if let Some(traversal) = traversal.as_deref_mut() {
                 traversal.resolve_env_files(&mut parsed, path)?;
             } else {
-                resolve_env_files(&mut parsed.project, path, &options)?;
+                resolve_env_files(&mut parsed.project, path, &options, values)?;
             }
             for (name, service) in &parsed.project.services {
                 if let Some(pending) = parsed.services.get_mut(name) {
@@ -2054,26 +2290,13 @@ impl Origin {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
-        // A relative directory is made absolute against the process working
-        // directory *only* so two source paths can be compared for rebasing.
-        // It never authorizes a read: every document-directed read still goes
-        // through the caller's resolver or its supplied-contents map.
-        let absolute = if directory.has_root() {
-            directory.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|error| {
-                    compose_error(
-                        "compose_working_directory_unavailable",
-                        format!("could not resolve relative source directory: {error}"),
-                        Some(diagnostic.0),
-                        "$",
-                    )
-                })?
-                .join(directory)
-        };
+        // The directory is compared lexically for rebasing only. It is never
+        // made absolute against the process working directory: a relative source
+        // keeps the directory the document gave it, so resolving the same
+        // document produces the same paths in every process. A caller that needs
+        // an absolute base passes an absolute path or a directory override.
         let mut normalized = std::path::PathBuf::new();
-        for part in components(&absolute) {
+        for part in components(directory) {
             normalized.push(part);
         }
         Ok(Self {
@@ -2350,8 +2573,22 @@ fn merge_included_projects(
         source,
     )?;
     for (key, value) in right.services {
-        left.services.entry(key).or_insert(value);
+        // Later files in one include group layer over earlier ones, the same
+        // way multiple top-level sources do. First-wins silently dropped the
+        // later declaration; merging keeps the fields the earlier file set and
+        // lets the later one override the ones it did set.
+        match left.services.get_mut(&key) {
+            Some(base) => merge_service(base, value),
+            None => {
+                left.services.insert(key, value);
+            }
+        }
     }
+    left.project.services = left
+        .services
+        .iter()
+        .map(|(name, pending)| (name.clone(), pending.service.clone()))
+        .collect();
     for (key, value) in right.project.services {
         left.project.services.entry(key).or_insert(value);
     }
@@ -2386,11 +2623,27 @@ fn assemble_included_project(
     root: &str,
 ) -> Result<PendingProject, ComposeError> {
     validate_include_pending(&parent, &child, root)?;
-    // Root entries and earlier includes win in every namespace. Apply the
-    // same rule to both public values and their pending origin metadata.
+    // A child service the parent also declares merges under the parent, which is
+    // the precedence the root has over its includes. First-wins replaced the
+    // whole declaration and dropped fields only the include set; merging keeps
+    // them while the parent's own fields still win.
     for (key, value) in child.services {
-        parent.services.entry(key).or_insert(value);
+        match parent.services.remove(&key) {
+            Some(parent_service) => {
+                let mut merged = value;
+                merge_service(&mut merged, parent_service);
+                parent.services.insert(key, merged);
+            }
+            None => {
+                parent.services.insert(key, value);
+            }
+        }
     }
+    parent.project.services = parent
+        .services
+        .iter()
+        .map(|(name, pending)| (name.clone(), pending.service.clone()))
+        .collect();
     for (key, value) in child.project.services {
         parent.project.services.entry(key).or_insert(value);
     }
@@ -2571,12 +2824,20 @@ fn rebase(value: &mut String, origin: &Origin, root: &Origin) -> Result<(), Comp
         .take_while(|(index, (a, b))| same_component(*index, a, b))
         .count();
     if common == 0 {
-        return Err(compose_error(
-            "compose_path_different_root",
-            "cannot express a source on a different filesystem root as a relative path",
-            Some(&origin.diagnostic),
-            "$",
-        ));
+        // Two relative directories share the same implicit base, so an empty
+        // common prefix is expected for `compose.yaml` beside `sub/compose.yaml`.
+        // A mix of absolute and relative, or two different absolute roots, has no
+        // common base and cannot be expressed.
+        let root_absolute = root.directory.has_root();
+        let origin_absolute = origin.directory.has_root();
+        if root_absolute || origin_absolute {
+            return Err(compose_error(
+                "compose_path_different_root",
+                "cannot express a source on a different filesystem root as a relative path",
+                Some(&origin.diagnostic),
+                "$",
+            ));
+        }
     }
     let mut result = std::path::PathBuf::new();
     for _ in common..root_parts.len() {
@@ -2897,9 +3158,13 @@ fn parse_source_with_processing(
                             )
                         })?;
                     traversal.remember(&file.path, &file.contents, path, "$.include.env_file")?;
-                    for (key, value) in
-                        parse_env_file(&file.contents, &file.path, "$.include.env_file")?
-                    {
+                    for (key, value) in parse_env_file(
+                        &file.contents,
+                        &file.path,
+                        "$.include.env_file",
+                        values,
+                        options.interpolation,
+                    )? {
                         child_values.insert(key, value);
                     }
                 }
@@ -2946,7 +3211,9 @@ fn parse_source_with_processing(
                         traversal.charge_include_edge(path, &location)?;
                     }
                     let files = if is_glob {
-                        traversal.resolver.glob(declaring, &reference)
+                        traversal
+                            .resolver
+                            .glob(declaring, &reference, crate::MAX_GLOB_MATCHES)
                     } else {
                         traversal
                             .resolver
@@ -2959,6 +3226,7 @@ fn parse_source_with_processing(
                             crate::ComposeFileReadError::OutsideRoot => "compose_file_outside_root",
                             crate::ComposeFileReadError::Refused => "compose_file_refused",
                             crate::ComposeFileReadError::Ambiguous => "compose_file_ambiguous",
+                            crate::ComposeFileReadError::TooMany => "compose_load_limit",
                         };
                         compose_error(
                             code,
@@ -2966,11 +3234,15 @@ fn parse_source_with_processing(
                             Some(path),
                             &location,
                         )
+                        .with_cause(error)
                     })?;
-                    if is_glob && files.len() > 256 {
+                    if is_glob && files.len() > crate::MAX_GLOB_MATCHES {
                         return Err(compose_error(
                             "compose_load_limit",
-                            "include glob match limit (256) exceeded",
+                            format!(
+                                "include glob match limit ({} files) exceeded",
+                                crate::MAX_GLOB_MATCHES
+                            ),
                             Some(path),
                             &location,
                         ));
@@ -3279,13 +3551,14 @@ impl<'a> ExtendsTraversal<'a> {
                         let file = self
                             .resolver
                             .read_auxiliary(&declaring, &entry.value)
-                            .map_err(|_| {
+                            .map_err(|error| {
                                 compose_error(
                                     "compose_env_file_missing",
                                     "referenced env or label file could not be read",
                                     Some(source),
                                     &format!("$.services.{name}.{field}"),
                                 )
+                                .with_cause(error)
                             })?;
                         (file.contents, file.path)
                     };
@@ -3308,15 +3581,21 @@ impl<'a> ExtendsTraversal<'a> {
                         ));
                     }
                     loaded.extend(
-                        parse_env_file(&contents, &key, &format!("$.services.{name}.{field}"))
-                            .map_err(|error| {
-                                compose_error(
-                                    error.code(),
-                                    "invalid referenced env or label file",
-                                    Some(source),
-                                    error.path(),
-                                )
-                            })?,
+                        parse_env_file(
+                            &contents,
+                            &key,
+                            &format!("$.services.{name}.{field}"),
+                            &self.values,
+                            self.options.interpolation,
+                        )
+                        .map_err(|error| {
+                            compose_error(
+                                error.code(),
+                                "invalid referenced env or label file",
+                                Some(source),
+                                error.path(),
+                            )
+                        })?,
                     );
                 }
                 if !loaded.is_empty() {
@@ -3572,6 +3851,7 @@ impl<'a> ExtendsTraversal<'a> {
                         crate::ComposeFileReadError::OutsideRoot => "compose_file_outside_root",
                         crate::ComposeFileReadError::Refused => "compose_file_refused",
                         crate::ComposeFileReadError::Ambiguous => "compose_file_ambiguous",
+                        crate::ComposeFileReadError::TooMany => "compose_load_limit",
                     };
                     compose_error(
                         code,
@@ -3579,6 +3859,7 @@ impl<'a> ExtendsTraversal<'a> {
                         Some(&display_source),
                         &file_field,
                     )
+                    .with_cause(error)
                 })?;
                 self.remember(&file.path, &file.contents, &display_source, &file_field)?;
                 if let Some(cached) = self.documents.get(&file.path) {
@@ -3747,6 +4028,7 @@ fn parse_named_service(
                     )?);
                 }
                 "command" => {
+                    parsed.command_reset = matches!(value, Value::Null);
                     parsed.command = parse_argv(
                         value,
                         path,
@@ -3756,6 +4038,7 @@ fn parse_named_service(
                     )?;
                 }
                 "entrypoint" => {
+                    parsed.entrypoint_reset = matches!(value, Value::Null);
                     parsed.entrypoint = parse_argv(
                         value,
                         path,
@@ -5404,26 +5687,71 @@ fn parse_ports(
                         ));
                     }
                 }
-                let target = required_map_scalar(mapping, "target", path, &item_path)?;
+                let target = mapping
+                    .get(Value::String("target".to_owned()))
+                    .map(|value| {
+                        resolved_scalar(value, path, &format!("{item_path}.target"), values, policy)
+                    })
+                    .transpose()?
+                    .ok_or_else(|| {
+                        compose_error(
+                            "compose_missing_field",
+                            "'target' is required",
+                            Some(path),
+                            &item_path,
+                        )
+                    })?;
                 let published = mapping
                     .get(Value::String("published".to_owned()))
-                    .map(|value| scalar(value, path, &format!("{item_path}.published")))
+                    .map(|value| {
+                        resolved_scalar(
+                            value,
+                            path,
+                            &format!("{item_path}.published"),
+                            values,
+                            policy,
+                        )
+                    })
                     .transpose()?;
                 let protocol = mapping
                     .get(Value::String("protocol".to_owned()))
-                    .map(|value| scalar(value, path, &format!("{item_path}.protocol")))
+                    .map(|value| {
+                        resolved_scalar(
+                            value,
+                            path,
+                            &format!("{item_path}.protocol"),
+                            values,
+                            policy,
+                        )
+                    })
                     .transpose()?
                     .unwrap_or_else(|| "tcp".to_owned());
                 let host_ip = mapping
                     .get(Value::String("host_ip".to_owned()))
-                    .map(|value| scalar(value, path, &format!("{item_path}.host_ip")))
+                    .map(|value| {
+                        resolved_scalar(
+                            value,
+                            path,
+                            &format!("{item_path}.host_ip"),
+                            values,
+                            policy,
+                        )
+                    })
                     .transpose()?;
                 // `mode` is read from the long form only. The short form has no
                 // spelling for it, and Compose's default is `ingress`, which is
                 // what a short form means.
                 let mode = match mapping.get(Value::String("mode".to_owned())) {
                     Some(value) => {
-                        match scalar(value, path, &format!("{item_path}.mode"))?.as_str() {
+                        match resolved_scalar(
+                            value,
+                            path,
+                            &format!("{item_path}.mode"),
+                            values,
+                            policy,
+                        )?
+                        .as_str()
+                        {
                             "host" => ComposePortMode::Host,
                             "ingress" => ComposePortMode::Ingress,
                             other => {
@@ -7642,6 +7970,7 @@ fn resolve_extends(
         services,
         declarations: &declarations,
         resolved: BTreeMap::new(),
+        depths: BTreeMap::new(),
         active: Vec::new(),
         steps: 0,
         path,
@@ -7663,6 +7992,9 @@ struct LocalExtends<'a> {
     services: &'a BTreeMap<String, PendingService>,
     declarations: &'a BTreeMap<String, ComposeExtends>,
     resolved: BTreeMap<String, PendingService>,
+    /// Memoized chain depth per declaration, so a later service that extends a
+    /// link already measured does not re-walk the whole chain.
+    depths: BTreeMap<String, usize>,
     active: Vec<String>,
     steps: usize,
     path: &'a str,
@@ -7700,6 +8032,30 @@ impl LocalExtends<'_> {
         let Some(extends) = self.declarations.get(name).cloned() else {
             return Ok(self.services.get(name).cloned());
         };
+        // Measure the local chain iteratively before descending it. The memoized
+        // depth is what makes a long chain fail on the declaration that would
+        // exceed the limit, not after the recursive resolution has already run.
+        self.check_declaration_depth(name)?;
+        // Both limits are charged *before* the edge is descended. Counting the
+        // step after the recursive resolution, as this did, let an arbitrarily
+        // deep chain run to completion and only then report a limit.
+        if self.active.len() >= MAX_EXTENDS_DEPTH {
+            return Err(compose_error(
+                "compose_load_limit",
+                format!("extends nesting is deeper than {MAX_EXTENDS_DEPTH}"),
+                Some(self.diagnostic.0),
+                &format!("$.services.{name}.extends"),
+            ));
+        }
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > MAX_EXTENDS_STEPS {
+            return Err(compose_error(
+                "compose_load_limit",
+                "extends work limit exceeded",
+                Some(self.diagnostic.0),
+                &format!("$.services.{name}.extends"),
+            ));
+        }
         self.active.push(name.to_owned());
         let result = self.resolve_declaration(name, &extends);
         self.active.pop();
@@ -7708,6 +8064,66 @@ impl LocalExtends<'_> {
             self.resolved.insert(name.to_owned(), service.clone());
         }
         Ok(service)
+    }
+
+    /// Walks the local `extends` chain iteratively and memoizes each link's
+    /// depth.
+    ///
+    /// A recursive resolver that caches a resolved service cannot tell how deep
+    /// the cached value was, so a long chain made of already-cached links never
+    /// grew the active stack. This walk measures the declaration graph itself,
+    /// stops at an inline or file base (that boundary is depth one), and reports
+    /// a cycle before a depth limit would mislabel it.
+    fn check_declaration_depth(&mut self, name: &str) -> Result<(), ComposeError> {
+        let mut stack = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut current = name.to_owned();
+        let base_depth;
+        loop {
+            if let Some(depth) = self.depths.get(&current).copied() {
+                base_depth = depth;
+                break;
+            }
+            let Some(extends) = self.declarations.get(&current) else {
+                base_depth = 0;
+                break;
+            };
+            if extends.file.is_some() || extends.inline.is_some() {
+                // An inline or file base is the boundary of the local chain.
+                base_depth = 1;
+                break;
+            }
+            if !seen.insert(current.clone()) {
+                // Let the recursive resolver report the cycle: it builds the
+                // full hop chain and its diagnostic identity. This walk only
+                // needs a finite traversal.
+                return Ok(());
+            }
+            stack.push(current.clone());
+            if stack.len() > MAX_EXTENDS_DEPTH {
+                return Err(compose_error(
+                    "compose_load_limit",
+                    format!("extends nesting is deeper than {MAX_EXTENDS_DEPTH}"),
+                    Some(self.diagnostic.0),
+                    &format!("$.services.{name}.extends"),
+                ));
+            }
+            current.clone_from(&extends.service);
+        }
+        let mut depth = base_depth;
+        for name in stack.iter().rev() {
+            depth = depth.saturating_add(1);
+            if depth > MAX_EXTENDS_DEPTH {
+                return Err(compose_error(
+                    "compose_load_limit",
+                    format!("extends nesting is deeper than {MAX_EXTENDS_DEPTH}"),
+                    Some(self.diagnostic.0),
+                    &format!("$.services.{name}.extends"),
+                ));
+            }
+            self.depths.insert(name.clone(), depth);
+        }
+        Ok(())
     }
 
     fn resolve_declaration(
@@ -7753,15 +8169,6 @@ impl LocalExtends<'_> {
         let Some(current) = self.services.get(name).cloned() else {
             return Ok(None);
         };
-        self.steps += 1;
-        if self.steps > MAX_EXTENDS_STEPS {
-            return Err(compose_error(
-                "compose_load_limit",
-                "extends work limit exceeded",
-                Some(self.diagnostic.0),
-                &service_path,
-            ));
-        }
         // The base is the thing being merged *over*: the extending service's own
         // fields win, which is the rule Docker applies and the reason an override
         // can narrow what it inherits. Measured on 29.8, a service that extends a
@@ -8633,7 +9040,7 @@ fn string_map_values_interpolated(
 
 fn parse_bool(
     value: &Value,
-    _path: &str,
+    path: &str,
     field_path: &str,
     _name: &str,
 ) -> Result<bool, ComposeError> {
@@ -8650,7 +9057,7 @@ fn parse_bool(
             compose_error(
                 "compose_invalid_boolean",
                 "expected a boolean value",
-                None,
+                Some(path),
                 field_path,
             )
         })
@@ -8999,6 +9406,7 @@ fn resolve_env_files(
     project: &mut ComposeProject,
     source_path: &str,
     options: &ComposeProjectOptions,
+    values: &InterpolationValues,
 ) -> Result<(), ComposeError> {
     let declares_anything = project
         .services
@@ -9067,7 +9475,13 @@ fn resolve_env_files(
                     &format!("$.services.{name}.env_file"),
                 ));
             }
-            let loaded = parse_env_file(contents, &key, &format!("$.services.{name}.env_file"))?;
+            let loaded = parse_env_file(
+                contents,
+                &key,
+                &format!("$.services.{name}.env_file"),
+                values,
+                options.interpolation,
+            )?;
             for (key, value) in loaded {
                 environment.insert(key, value);
             }
@@ -9078,7 +9492,13 @@ fn resolve_env_files(
             let Some(contents) = supplied.get(key.as_str()) else {
                 return Err(missing_env_file(name, "label_file", &key, source_path));
             };
-            let loaded = parse_env_file(contents, &key, &format!("$.services.{name}.label_file"))?;
+            let loaded = parse_env_file(
+                contents,
+                &key,
+                &format!("$.services.{name}.label_file"),
+                values,
+                options.interpolation,
+            )?;
             for (key, value) in loaded {
                 labels.insert(key, value);
             }
@@ -9196,13 +9616,24 @@ fn parse_env_file(
     contents: &str,
     key: &str,
     field_path: &str,
+    values: &InterpolationValues,
+    interpolation: InterpolationPolicy,
 ) -> Result<BTreeMap<String, String>, ComposeError> {
     let label = key.to_owned();
     let source = crate::dotenv::DotenvSource::new(label.clone(), contents.to_owned());
+    // The file's own assignments win over the caller's injected values, because
+    // an env or label file is part of the document. The *interpolation* policy,
+    // though, is the caller's: a fresh default silently ignored a caller that
+    // disabled interpolation or chose a different missing-variable rule.
+    let policy = crate::DotenvPolicy {
+        interpolation,
+        precedence: crate::DotenvPrecedence::LastWins,
+        ..crate::DotenvPolicy::default()
+    };
     let loaded = crate::dotenv::load_dotenv_sources(
         std::slice::from_ref(&source),
-        &crate::InterpolationValues::new(),
-        crate::DotenvOptions::default(),
+        values,
+        crate::DotenvOptions::default().with_policy(policy),
     )
     .map_err(|error| {
         compose_error(
@@ -9284,7 +9715,10 @@ fn merge_projects(
         .iter()
         .map(|(name, pending)| (name.clone(), pending.service.clone()))
         .collect();
-    left.project.dependency_order = dependency_order(&left.project.services)?;
+    // The dependency order is deliberately *not* recomputed here. A later source
+    // may define a service an earlier one depends on, so validating an
+    // intermediate merge rejected a document that is valid once all files are
+    // in. The order is computed once, after every source has merged.
     Ok(left)
 }
 
@@ -9423,9 +9857,11 @@ fn merge_service(base: &mut PendingService, mut incoming: PendingService) {
     // override that mentions neither leaves the base argv intact.
     if sets("command") {
         base.command = incoming.command.clone();
+        base.command_reset = incoming.command_reset;
     }
     if sets("entrypoint") {
         base.entrypoint = incoming.entrypoint.clone();
+        base.entrypoint_reset = incoming.entrypoint_reset;
     }
     // The remaining lists merge with Compose's uniqueness rules, so a repeated
     // declaration replaces the earlier one instead of appending a duplicate the
@@ -9441,10 +9877,22 @@ fn merge_service(base: &mut PendingService, mut incoming: PendingService) {
         network.name.clone()
     });
     merge_unique(&mut base.configs, incoming.configs, |config| {
-        config.source.clone()
+        // Compose keys a service's configs by where they land in the container.
+        // A short form mounts at `/<source>`; two declarations that land at the
+        // same path are one mount, even if they reference different top-level
+        // keys. Keying by `source` kept both and produced two files at one path.
+        config
+            .target
+            .clone()
+            .unwrap_or_else(|| format!("/{}", config.source))
     });
     merge_unique(&mut base.secrets, incoming.secrets, |secret| {
-        secret.source.clone()
+        // The secret default target is `/run/secrets/<source>`, so the same
+        // rule applies to secrets.
+        secret
+            .target
+            .clone()
+            .unwrap_or_else(|| format!("/run/secrets/{}", secret.source))
     });
     base.profiles.extend(incoming.profiles);
     base.devices.extend(incoming.devices);
@@ -10201,6 +10649,7 @@ mod tests {
             &self,
             declaring: &str,
             pattern: &str,
+            _max_matches: usize,
         ) -> Result<Vec<crate::ComposeResolvedFile>, crate::ComposeFileReadError> {
             let prefix = std::path::Path::new(declaring)
                 .parent()
@@ -10259,6 +10708,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
+            _max_matches: usize,
         ) -> Result<Vec<crate::ComposeResolvedFile>, crate::ComposeFileReadError> {
             Err(crate::ComposeFileReadError::Refused)
         }
@@ -10445,6 +10895,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: &str,
+                _max_matches: usize,
             ) -> Result<Vec<crate::ComposeResolvedFile>, crate::ComposeFileReadError> {
                 panic!("unexpected glob")
             }
@@ -10639,6 +11090,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: &str,
+                _max_matches: usize,
             ) -> Result<Vec<crate::ComposeResolvedFile>, crate::ComposeFileReadError> {
                 Err(crate::ComposeFileReadError::Refused)
             }
@@ -10766,7 +11218,7 @@ mod tests {
     }
 
     #[test]
-    fn include_path_list_preserves_order() {
+    fn include_path_list_layers_later_files_over_earlier_ones() {
         let files = TestFiles(std::collections::BTreeMap::from([
             (
                 "/p/a.yaml".into(),
@@ -10784,7 +11236,8 @@ mod tests {
             &files,
         )
         .unwrap();
-        assert_eq!(project.services["app"].image, "second");
+        // Later entries layer over earlier ones, matching multiple Compose files.
+        assert_eq!(project.services["app"].image, "first");
     }
 
     #[test]
@@ -10812,7 +11265,9 @@ mod tests {
             &[("include: {path: [first.yaml, 'group-*.yaml', 'other-*.yaml'], env_file: vars.env}\n", "/p/main.yaml")],
             &InterpolationValues::new(), ComposeProjectOptions::default(), &files,
         ).unwrap();
-        assert_eq!(project.services["app"].image, "first:scoped");
+        // `first.yaml` loads first, then the `group-*` glob layers over it, so
+        // the later group's `app` declaration wins.
+        assert_eq!(project.services["app"].image, "later");
         assert_eq!(project.services["other"].image, "scoped");
         assert_eq!(project.services["nested"].image, "scoped");
         let error = ComposeProject::parse_sources_with_resolver(
@@ -10986,6 +11441,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: &str,
+                _max_matches: usize,
             ) -> Result<Vec<crate::ComposeResolvedFile>, crate::ComposeFileReadError> {
                 Err(crate::ComposeFileReadError::Refused)
             }
@@ -11227,6 +11683,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
+            _max_matches: usize,
         ) -> Result<Vec<crate::ComposeResolvedFile>, crate::ComposeFileReadError> {
             Err(crate::ComposeFileReadError::Refused)
         }
@@ -11417,7 +11874,7 @@ mod tests {
         let root = super::Origin {
             identity: "main.yaml".into(),
             diagnostic: "main.yaml".into(),
-            directory: "root".into(),
+            directory: "/p/root".into(),
         };
         let error = super::rebase(&mut "relative".to_owned(), &origin, &root).unwrap_err();
         assert_eq!(
@@ -11579,6 +12036,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: &str,
+                _max_matches: usize,
             ) -> Result<Vec<crate::ComposeResolvedFile>, crate::ComposeFileReadError> {
                 Err(crate::ComposeFileReadError::Refused)
             }
@@ -13092,12 +13550,15 @@ mod provenance_tests {
         assert_eq!(project.secrets["key"].file.as_deref(), Some("sub/key.txt"));
     }
     #[test]
-    fn mixed_absolute_root_and_relative_subdirectory() {
-        let cwd = std::env::current_dir().unwrap();
-        let root = cwd.join("compose.yaml").to_string_lossy().into_owned();
-        let project = ComposeProject::parse_sources(
+    fn mixed_absolute_root_and_relative_subdirectory_is_a_deterministic_error() {
+        // Resolution never consults the process working directory. An absolute
+        // root and a relative subdirectory therefore have no common lexical
+        // root, and saying so is deterministic: the answer does not depend on
+        // the directory the process happened to start in.
+        let root = "/definitely/absolute/compose.yaml";
+        let error = ComposeProject::parse_sources(
             &[
-                ("services: {}", root.as_str()),
+                ("services: {}", root),
                 (
                     "services:\n  app:\n    image: alpine\n    build: app\n",
                     "sub/compose.yaml",
@@ -13106,25 +13567,33 @@ mod provenance_tests {
             &InterpolationValues::new(),
             options(),
         )
-        .unwrap();
-        assert_eq!(
-            project.services["app"].build.as_ref().unwrap().context,
-            "sub/app"
-        );
+        .unwrap_err();
+        assert_eq!(error.code(), "compose_path_different_root");
     }
     #[test]
-    fn mixed_relative_root_and_absolute_subdirectory() {
-        let sub = std::env::current_dir()
-            .unwrap()
-            .join("sub/compose.yaml")
-            .to_string_lossy()
-            .into_owned();
+    fn mixed_relative_root_and_absolute_subdirectory_is_a_deterministic_error() {
+        let error = ComposeProject::parse_sources(
+            &[
+                ("services: {}", "compose.yaml"),
+                (
+                    "services:\n  app:\n    image: alpine\n    build: app\n",
+                    "/definitely/absolute/sub/compose.yaml",
+                ),
+            ],
+            &InterpolationValues::new(),
+            options(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "compose_path_different_root");
+    }
+    #[test]
+    fn relative_root_and_relative_subdirectory_rebase_without_a_process_cwd() {
         let project = ComposeProject::parse_sources(
             &[
                 ("services: {}", "compose.yaml"),
                 (
                     "services:\n  app:\n    image: alpine\n    build: app\n",
-                    sub.as_str(),
+                    "sub/compose.yaml",
                 ),
             ],
             &InterpolationValues::new(),

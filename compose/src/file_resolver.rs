@@ -39,6 +39,13 @@ impl fmt::Debug for ComposeResolvedFile {
     }
 }
 
+/// Maximum number of files one glob expansion may return.
+///
+/// The limit is passed to the resolver so it can stop enumerating a directory
+/// rather than materializing an unbounded vector and having it rejected
+/// afterwards.
+pub const MAX_GLOB_MATCHES: usize = 256;
+
 /// Why a document-directed read was not performed.
 ///
 /// `#[non_exhaustive]`: a caller matches with a wildcard arm so a future reason
@@ -54,6 +61,8 @@ pub enum ComposeFileReadError {
     Refused,
     /// The caller cannot determine a unique, stable file identity.
     Ambiguous,
+    /// A glob matched more files than the caller permitted.
+    TooMany,
 }
 
 impl fmt::Display for ComposeFileReadError {
@@ -63,6 +72,7 @@ impl fmt::Display for ComposeFileReadError {
             Self::OutsideRoot => "the path is outside the caller's permitted root",
             Self::Refused => "the caller's policy refuses this read",
             Self::Ambiguous => "the caller cannot determine a unique, stable file identity",
+            Self::TooMany => "a glob matched more files than the caller permitted",
         })
     }
 }
@@ -134,7 +144,11 @@ pub trait ComposeFileResolver {
     ///
     /// Each returned file must obey the same policy as [`Self::read`] and have
     /// the same stable identity as an exact read. Return files in deterministic
-    /// path order and return [`ComposeFileReadError::NotFound`] for no matches.
+    /// path order. `max_matches` is a hard ceiling: an implementation must stop
+    /// enumerating and return [`ComposeFileReadError::TooMany`] as soon as the
+    /// next match would exceed it, rather than collecting an unbounded list and
+    /// trusting the caller to reject it. [`ComposeFileReadError::NotFound`]
+    /// means no match at all.
     ///
     /// # Errors
     ///
@@ -143,5 +157,6 @@ pub trait ComposeFileResolver {
         &self,
         declaring_file: &str,
         pattern: &str,
+        max_matches: usize,
     ) -> Result<Vec<ComposeResolvedFile>, ComposeFileReadError>;
 }

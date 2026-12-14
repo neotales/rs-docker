@@ -266,6 +266,7 @@ impl ComposeFileResolver for Files {
         &self,
         _declaring: &str,
         _pattern: &str,
+        _max_matches: usize,
     ) -> Result<Vec<ComposeResolvedFile>, ComposeFileReadError> {
         Err(ComposeFileReadError::Refused)
     }
@@ -455,6 +456,16 @@ fn command_and_entrypoint_distinguish_absent_cleared_and_quoted_empty() {
     let container = cleared
         .container(&container_operation_id("demo-app-1"))
         .expect("app");
+    // `command: null` resets to the image's default, so no command is sent.
+    assert!(!container.command_declared);
+    assert_eq!(container.command, Vec::<String>::new());
+
+    let emptied =
+        bind("name: demo\nservices:\n  app:\n    image: alpine\n    command: []\n").expect("bind");
+    let container = emptied
+        .container(&container_operation_id("demo-app-1"))
+        .expect("app");
+    // `command: []` is an explicit empty argv and must be sent.
     assert!(container.command_declared);
     assert_eq!(container.command, Vec::<String>::new());
 

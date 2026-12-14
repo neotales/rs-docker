@@ -14,6 +14,14 @@ use crate::policy::{
 
 const MAX_EXPANSION_DEPTH: usize = 32;
 
+/// Maximum bytes one interpolation may materialize, including nested fallback
+/// expansions.
+///
+/// The source size cap bounds the input; this bounds the output. A nested
+/// `${A:-${B:-...}}` chain or a fallback repeated across a large source could
+/// otherwise expand into a much larger string than the bytes it came from.
+pub(crate) const MAX_INTERPOLATED_BYTES: usize = 16 * 1024 * 1024;
+
 /// Maximum include nesting the lightweight resolver will follow.
 const MAX_INCLUDE_DEPTH: usize = 64;
 
@@ -143,7 +151,7 @@ impl ComposeResolver {
             )
         })?;
 
-        resolve_model(document, values, policy)
+        Ok(build_resolved(document))
     }
 }
 
@@ -186,7 +194,27 @@ pub fn interpolate(
         }
         return Ok(value.to_owned());
     }
-    expand_explicit(value, values, policy, path, 0)
+    let mut budget = MAX_INTERPOLATED_BYTES;
+    expand_explicit(value, values, policy, path, 0, &mut budget)
+}
+
+/// Charges `amount` bytes against the interpolation budget.
+fn charge_interpolated(budget: &mut usize, amount: usize, path: &str) -> Result<(), ComposeError> {
+    *budget = budget.checked_sub(amount).ok_or_else(|| {
+        ComposeError::new(
+            "compose_interpolation_limit",
+            "interpolated output exceeds the byte limit",
+            None,
+            path,
+        )
+    })?;
+    Ok(())
+}
+
+/// Charges and clones an injected value.
+fn take_interpolated(value: &str, budget: &mut usize, path: &str) -> Result<String, ComposeError> {
+    charge_interpolated(budget, value.len(), path)?;
+    Ok(value.to_owned())
 }
 
 /// Whether a value carries a Go-template delimiter outside a balanced
@@ -304,12 +332,18 @@ fn resolve_document(
 
     let mut own = document.clone();
     own.include.clear();
+    // Interpolate this source before it is merged, not after the merge. That is
+    // the order the project loader uses, and it means a value an override file
+    // supplies is resolved against the same values as the base without a second
+    // pass that could expand a literal `$` the first pass produced.
+    let own = interpolate_document(own, values, policy)?;
     merged = Some(merge_documents(merged, own, policy.merge)?);
     Ok(merged.unwrap_or_else(|| ComposeDocument {
         name: None,
         version: None,
         services: BTreeMap::new(),
         include: Vec::new(),
+        extensions: BTreeMap::new(),
     }))
 }
 
@@ -318,6 +352,10 @@ fn include_path(
     values: &InterpolationValues,
     policy: ComposePolicy,
 ) -> Result<String, ComposeError> {
+    // The result is the caller-supplied identity key, not a filesystem path this
+    // crate resolved: `included_documents` is keyed by what the caller chose to
+    // call the file. Diagnostics therefore name that identity and never a host
+    // path the crate never saw.
     let path = interpolate(include.path.as_str(), values, policy.interpolation).map_err(|_| {
         ComposeError::new(
             "compose_invalid_include",
@@ -360,10 +398,12 @@ fn merge_documents(
     if right.version.is_some() {
         left.version = right.version;
     }
+    left.extensions.extend(right.extensions);
     for (name, service) in right.services {
         if policy == MergePolicy::MergeServices {
             if let Some(previous) = left.services.get_mut(&name) {
                 previous.environment.extend(service.environment);
+                previous.extensions.extend(service.extensions);
                 previous.image = service.image;
             } else {
                 left.services.insert(name, service);
@@ -375,11 +415,15 @@ fn merge_documents(
     Ok(left)
 }
 
-fn resolve_model(
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass over name, version, and every service field keeps the ordering explicit"
+)]
+fn interpolate_document(
     document: ComposeDocument,
     values: &InterpolationValues,
     policy: ComposePolicy,
-) -> Result<ResolvedComposeDocument, ComposeError> {
+) -> Result<ComposeDocument, ComposeError> {
     let name = document
         .name
         .as_deref()
@@ -460,7 +504,7 @@ fn resolve_model(
                 },
             };
             if environment
-                .insert(resolved_key.clone(), resolved_value)
+                .insert(resolved_key.clone(), Some(resolved_value))
                 .is_some()
             {
                 return Err(ComposeError::new(
@@ -471,14 +515,49 @@ fn resolve_model(
                 ));
             }
         }
-        services.insert(service_name, ResolvedComposeService { image, environment });
+        services.insert(
+            service_name,
+            crate::ComposeService {
+                image,
+                environment,
+                extensions: service.extensions,
+            },
+        );
     }
 
-    Ok(ResolvedComposeDocument {
+    Ok(ComposeDocument {
         name,
         version,
         services,
+        include: Vec::new(),
+        extensions: document.extensions,
     })
+}
+
+fn build_resolved(document: ComposeDocument) -> ResolvedComposeDocument {
+    let services = document
+        .services
+        .into_iter()
+        .map(|(name, service)| {
+            let environment = service
+                .environment
+                .into_iter()
+                .map(|(key, value)| (key, value.unwrap_or_default()))
+                .collect();
+            (
+                name,
+                ResolvedComposeService {
+                    image: service.image,
+                    environment,
+                },
+            )
+        })
+        .collect();
+    ResolvedComposeDocument {
+        name: document.name,
+        version: document.version,
+        services,
+    }
 }
 
 fn rebase_error(error: &ComposeError, path: &str) -> ComposeError {
@@ -496,6 +575,7 @@ fn expand_explicit(
     policy: InterpolationPolicy,
     path: &str,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<String, ComposeError> {
     if depth > MAX_EXPANSION_DEPTH {
         return Err(ComposeError::new(
@@ -511,16 +591,19 @@ fn expand_explicit(
     let mut index = 0;
     while index < characters.len() {
         if characters[index] != '$' {
+            charge_interpolated(budget, 1, path)?;
             output.push(characters[index]);
             index += 1;
             continue;
         }
 
         let Some(next) = characters.get(index + 1).copied() else {
+            charge_interpolated(budget, 1, path)?;
             output.push('$');
             break;
         };
         if next == '$' {
+            charge_interpolated(budget, 1, path)?;
             output.push('$');
             index += 2;
             continue;
@@ -554,7 +637,12 @@ fn expand_explicit(
                 policy,
                 path,
                 depth,
+                budget,
             )?;
+            // Charge before appending: the replacement's bytes have already been
+            // materialized by `resolve_expression`, so the check must precede the
+            // append rather than follow it.
+            charge_interpolated(budget, replacement.len(), path)?;
             output.push_str(&replacement);
             index = end + 1;
             continue;
@@ -569,10 +657,13 @@ fn expand_explicit(
                 end += 1;
             }
             let name: String = characters[start..end].iter().collect();
-            let replacement = resolve_expression(&name, "", None, values, policy, path, depth)?;
+            let replacement =
+                resolve_expression(&name, "", None, values, policy, path, depth, budget)?;
+            charge_interpolated(budget, replacement.len(), path)?;
             output.push_str(&replacement);
             index = end;
         } else {
+            charge_interpolated(budget, 1, path)?;
             output.push('$');
             index += 1;
         }
@@ -620,6 +711,10 @@ fn parse_expression(expression: &str) -> Result<(String, String, Option<String>)
     Ok((name, operator, fallback))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the expression, its policy, its diagnostic path, and its shared budget are all distinct"
+)]
 fn resolve_expression(
     name: &str,
     operator: &str,
@@ -628,14 +723,15 @@ fn resolve_expression(
     policy: InterpolationPolicy,
     path: &str,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<String, ComposeError> {
     let value = values.get(name);
     let is_set = value.is_some();
     let is_nonempty = value.is_some_and(|value| !value.is_empty());
-    let use_fallback = || -> Result<String, ComposeError> {
+    let use_fallback = |budget: &mut usize| -> Result<String, ComposeError> {
         fallback.map_or_else(
             || Ok(String::new()),
-            |value| expand_explicit(value, values, policy, path, depth + 1),
+            |value| expand_explicit(value, values, policy, path, depth + 1, budget),
         )
     };
 
@@ -653,10 +749,10 @@ fn resolve_expression(
                     Ok(String::new())
                 }
             },
-            |value| Ok(value.to_owned()),
+            |value| take_interpolated(value, budget, path),
         ),
-        "-" if !is_set => use_fallback(),
-        ":-" if !is_nonempty => use_fallback(),
+        "-" if !is_set => use_fallback(budget),
+        ":-" if !is_nonempty => use_fallback(budget),
         "?" if !is_set => Err(ComposeError::new(
             "compose_missing_interpolation",
             format!("required variable '{name}' is not injected"),
@@ -669,8 +765,11 @@ fn resolve_expression(
             None,
             path,
         )),
-        "+" if is_set => use_fallback(),
-        ":+" if is_nonempty => use_fallback(),
-        _ => value.map_or_else(|| Ok(String::new()), |value| Ok(value.to_owned())),
+        "+" if is_set => use_fallback(budget),
+        ":+" if is_nonempty => use_fallback(budget),
+        _ => value.map_or_else(
+            || Ok(String::new()),
+            |value| take_interpolated(value, budget, path),
+        ),
     }
 }

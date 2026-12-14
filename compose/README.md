@@ -78,16 +78,18 @@ assert_eq!(runtime.project_name, "demo");
 
 🧮 **Merge values files for templates.** With `templates`, `parse_values` decodes JSON or YAML into the structured map a template ranges over, and `merge_values` recurses into nested mappings instead of replacing them. Numbers, booleans, and nulls stay distinct from strings.
 
-```rust,ignore
+```rust
 use neotales_docker_compose::{merge_values, parse_values};
 use neotales_sprig::Value;
 
 # fn example() -> Result<(), Box<dyn std::error::Error>> {
-let mut values =
-    parse_values(r#"{"services":{"api":{"image":"api:1","replicas":3}}}"#, "values.json")?;
+let mut values = parse_values(
+    "services:\n  api:\n    image: api:1\n    replicas: 3\n",
+    "values.yaml",
+)?;
 merge_values(
     &mut values,
-    parse_values(r#"{"services":{"api":{"image":"api:2"}}}"#, "override.json")?,
+    parse_values("services:\n  api:\n    image: api:2\n", "override.yaml")?,
 );
 let services = values.get("services").expect("services");
 let Value::Map(services) = services else { unreachable!() };
@@ -100,7 +102,7 @@ assert_eq!(api.get("replicas"), Some(&Value::Int(3)));
 # }
 ```
 
-A doctest cannot enable a feature of the crate under test, so this sample is marked `ignore` for the default docs pass. It is compiled and run by `tests/readme_example.rs` under `--all-features`.
+The sample is compiled and run by the `--all-features` documentation pass and by `tests/readme_example.rs`, because `parse_values` and `merge_values` only exist with the `templates` feature.
 
 ## Redaction contract
 
@@ -110,11 +112,11 @@ The two `config` projections in this crate are deliberately different, and the d
 - `ComposeConfigRenderer::render` (and therefore `ComposePlan::config_json` and the configuration digest) is the secret-safe projection. Environment values, build arguments, user labels, and bind sources are `<redacted>` **by field role** — every value of a field that can carry caller text — not by guessing from key names.
 - `ComposeRuntime::bind` carries the concrete, unredacted values, because that is where they are actually used to build an Engine request.
 
-`Debug` is metadata-only on the types that hold caller values (`InterpolationValues`, `Environment`, `LoadedDotenv`, `ComposeResolvedFile`, `ComposeContainerSpec`, `ComposeProjectOptions`, `ComposeExecutionError`), so a log line cannot print a secret, and `ComposeExecutionError`'s `raw` text is reported only by the caller that chooses to print it.
+`Debug` is metadata-only on the types that hold caller values (`InterpolationValues`, `Environment`, `LoadedDotenv`, `ComposeResolvedFile`, `ComposeProject`, `ComposeProjectService`, `ComposeBuild`, `ComposeMount`, the config and secret declaration types, `ComposeContainerSpec`, `ComposeProjectOptions`, `ComposeExecutionError`), so a log line cannot print a secret, and `ComposeExecutionError`'s `raw` text is reported only by the caller that chooses to print it.
 
 ## Limits
 
-The default schema is bounded and strict. Unsupported fields are diagnosed rather than applied. The crate does not contact a Docker daemon, shell out to `docker compose`, or read ambient Docker configuration. Profiles, external network and volume attachment, build execution, Swarm `deploy` semantics, config and secret materialization, and the full container host configuration surface are outside this slice. The detailed planner, executor, binding, digest, and redaction model is in [`docs/compose-runtime.md`](https://github.com/neotales/rs-docker/blob/dev/compose/docs/compose-runtime.md).
+The default schema is bounded and strict. Unsupported fields are diagnosed rather than applied. The crate does not contact a Docker daemon, shell out to `docker compose`, or read ambient Docker configuration. External network and volume attachment, build execution, Swarm `deploy` semantics, config and secret materialization, and the full container host configuration surface are outside this slice; profiles and profile-based service selection are supported. The detailed planner, executor, binding, digest, and redaction model is in [`docs/compose-runtime.md`](https://github.com/neotales/rs-docker/blob/dev/compose/docs/compose-runtime.md).
 
 ## Licence
 

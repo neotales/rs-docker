@@ -208,13 +208,14 @@ fn values_parse_error(path: &str, error: &ComposeError) -> ComposeError {
 }
 
 /// Wraps a decode failure with the file it came from.
-fn values_error(path: &str, error: impl std::fmt::Display) -> ComposeError {
+fn values_error(path: &str, error: serde_json::Error) -> ComposeError {
     ComposeError::new(
         "compose_values_invalid",
         format!("failed to read Compose values file '{path}': {error}"),
         Some(path.to_owned()),
         "$",
     )
+    .with_cause(error)
 }
 
 /// Builds the root value a Compose template is rendered against.

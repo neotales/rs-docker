@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -42,14 +43,47 @@ pub struct ComposeDiagnostic {
 ///
 /// The type is `#[non_exhaustive]`: accessors are the stable surface, and a
 /// future structured cause does not become a semver break.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ComposeError {
     code: String,
     message: String,
     source: Option<String>,
     path: String,
+    /// The typed lower-layer cause, when one was attached.
+    ///
+    /// `Arc` rather than `Box` so the error stays `Clone`; the cause is never
+    /// compared, printed, or serialized, so a lower layer's text cannot leak
+    /// through a diagnostic that is meant to be safe to log.
+    cause: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>,
 }
+
+impl fmt::Debug for ComposeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ComposeError")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("source", &self.source)
+            .field("path", &self.path)
+            .field("has_cause", &self.cause.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for ComposeError {
+    fn eq(&self, other: &Self) -> bool {
+        // The cause is deliberately not part of identity: it is lower-layer
+        // detail, and two errors with the same safe description are the same
+        // failure to a caller matching on the public fields.
+        self.code == other.code
+            && self.message == other.message
+            && self.source == other.source
+            && self.path == other.path
+    }
+}
+
+impl Eq for ComposeError {}
 
 impl ComposeError {
     pub(crate) fn new(
@@ -63,7 +97,20 @@ impl ComposeError {
             message: message.into(),
             source,
             path: path.into(),
+            cause: None,
         }
+    }
+
+    /// Attaches a typed lower-layer cause.
+    ///
+    /// The cause is exposed only through [`std::error::Error::source`]; it is
+    /// never folded into [`Self::message`] and never printed by `Debug`.
+    pub(crate) fn with_cause(
+        mut self,
+        cause: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        self.cause = Some(Arc::new(cause));
+        self
     }
 
     /// Returns the stable machine-readable code.
@@ -121,7 +168,13 @@ impl fmt::Display for ComposeError {
     }
 }
 
-impl std::error::Error for ComposeError {}
+impl std::error::Error for ComposeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause
+            .as_ref()
+            .map(|cause| cause.as_ref() as &(dyn std::error::Error + 'static))
+    }
+}
 
 const _: fn() = || {
     /// Compile-time proof that the public error type travels through the usual

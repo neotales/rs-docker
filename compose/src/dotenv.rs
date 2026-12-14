@@ -21,6 +21,13 @@ use crate::{
 /// Maximum size accepted for one explicit dotenv source.
 pub const MAX_DOTENV_BYTES: usize = 1024 * 1024;
 
+/// Maximum aggregate expanded bytes one dotenv source may materialize.
+///
+/// A source under [`MAX_DOTENV_BYTES`] can still expand each assignment into a
+/// much larger value through interpolation, so the bytes actually selected are
+/// bounded separately and charged before an assignment is inserted.
+pub const MAX_DOTENV_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
+
 /// One caller-supplied dotenv document and its diagnostic name.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DotenvSource {
@@ -324,6 +331,7 @@ fn materialize_document(
     protected: &InterpolationValues,
     options: DotenvOptions<'_>,
 ) -> Result<(), ComposeError> {
+    let mut expanded_bytes = 0_usize;
     for node in document.nodes() {
         check_cancelled(options.is_cancelled, path)?;
         let Node::Assignment(assignment) = node else {
@@ -381,6 +389,23 @@ fn materialize_document(
         } else {
             source_value
         };
+        // Charge the expanded entry before inserting it. The interpolation
+        // itself is bounded, but a source of many assignments would still
+        // materialize their sum; the aggregate check happens before the value is
+        // cloned into the map.
+        expanded_bytes = expanded_bytes
+            .checked_add(assignment.key().len() + value.len())
+            .filter(|bytes| *bytes <= MAX_DOTENV_EXPANDED_BYTES)
+            .ok_or_else(|| {
+                ComposeError::new(
+                    "compose_dotenv_too_large",
+                    format!(
+                        "dotenv source expands beyond the {MAX_DOTENV_EXPANDED_BYTES}-byte limit"
+                    ),
+                    Some(path.to_owned()),
+                    "$.dotenv",
+                )
+            })?;
         let _ = values.insert(assignment.key().to_owned(), value);
     }
     Ok(())

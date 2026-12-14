@@ -17,6 +17,73 @@ use crate::yaml::{YamlMapping as Mapping, YamlValue as Value};
 /// crate never reads the host process environment.
 pub type Environment = BTreeMap<String, Option<String>>;
 
+/// The value of one `x-*` extension field.
+///
+/// Extension fields are caller metadata the Compose schema reserves for tools.
+/// The bounded model cannot interpret them, but it must not silently drop a
+/// field the caller wrote: the value is kept as its JSON shape so a renderer or a
+/// downstream tool can read it back. `Eq` is implemented because a JSON float
+/// that is NaN cannot occur in a value decoded from YAML core-schema parsing.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct ComposeExtensionValue(serde_json::Value);
+
+impl ComposeExtensionValue {
+    /// Wraps a JSON value.
+    #[must_use]
+    pub fn from_json(value: serde_json::Value) -> Self {
+        Self(value)
+    }
+
+    /// Returns the wrapped JSON value.
+    #[must_use]
+    pub fn as_json(&self) -> &serde_json::Value {
+        &self.0
+    }
+
+    /// Converts one parsed YAML node into its JSON shape.
+    fn from_yaml(value: &Value) -> Self {
+        Self(match value {
+            Value::Null => serde_json::Value::Null,
+            Value::Bool(value) => serde_json::Value::Bool(*value),
+            Value::Number(value) => match value {
+                crate::yaml::YamlNumber::Integer(value) => {
+                    serde_json::Value::Number((*value).into())
+                }
+                crate::yaml::YamlNumber::Unsigned(value) => {
+                    serde_json::Value::Number((*value).into())
+                }
+                crate::yaml::YamlNumber::Float(value) => serde_json::Number::from_f64(*value)
+                    .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            },
+            Value::String(value) => serde_json::Value::String(value.clone()),
+            Value::Sequence(values) => serde_json::Value::Array(
+                values
+                    .iter()
+                    .map(|value| Self::from_yaml(value).0)
+                    .collect(),
+            ),
+            Value::Mapping(mapping) => serde_json::Value::Object(
+                mapping
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        key.as_str()
+                            .map(|key| (key.to_owned(), Self::from_yaml(value).0))
+                    })
+                    .collect(),
+            ),
+        })
+    }
+}
+
+impl PartialEq for ComposeExtensionValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for ComposeExtensionValue {}
+
 /// An error returned when a value is not a usable image reference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidImageReference;
@@ -156,6 +223,9 @@ pub struct ComposeService {
     /// Explicit and pass-through environment entries.
     #[serde(default)]
     pub environment: Environment,
+    /// `x-*` extension fields, preserved by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, ComposeExtensionValue>,
 }
 
 impl ComposeService {
@@ -165,6 +235,7 @@ impl ComposeService {
         Self {
             image,
             environment: Environment::new(),
+            extensions: BTreeMap::new(),
         }
     }
 
@@ -213,6 +284,9 @@ pub struct ComposeDocument {
     /// Caller-supplied include paths, if the source contains includes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<ComposeInclude>,
+    /// Top-level `x-*` extension fields, preserved by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, ComposeExtensionValue>,
 }
 
 impl ComposeDocument {
@@ -366,7 +440,11 @@ impl ComposeDocument {
                     document.services = parse_services(value, path, validation)?;
                 }
                 "include" => document.include = parse_includes(value, path)?,
-                _ if key.starts_with("x-") => {}
+                _ if key.starts_with("x-") => {
+                    document
+                        .extensions
+                        .insert(key, ComposeExtensionValue::from_yaml(value));
+                }
                 _ if validation == ComposeValidationMode::Loose => {}
                 _ => {
                     return Err(ComposeError::new(
@@ -427,6 +505,7 @@ fn parse_service(
     reject_duplicate_keys(service, source, &service_path)?;
     let mut image = None;
     let mut environment = Environment::new();
+    let mut extensions = BTreeMap::new();
 
     for (key, value) in service {
         let key = scalar_key(key, source, &service_path)?;
@@ -445,7 +524,9 @@ fn parse_service(
             "environment" => {
                 environment = parse_environment(value, source, &service_path)?;
             }
-            _ if key.starts_with("x-") => {}
+            _ if key.starts_with("x-") => {
+                extensions.insert(key, ComposeExtensionValue::from_yaml(value));
+            }
             _ if validation == ComposeValidationMode::Loose => {}
             _ => {
                 return Err(ComposeError::new(
@@ -466,7 +547,11 @@ fn parse_service(
             service_path,
         )
     })?;
-    Ok(ComposeService { image, environment })
+    Ok(ComposeService {
+        image,
+        environment,
+        extensions,
+    })
 }
 
 fn parse_environment(

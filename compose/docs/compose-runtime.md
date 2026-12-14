@@ -112,9 +112,11 @@ against a daemon enables it. `ComposePlanOptions::applied_create` and
 `ComposeProject::select_services_with_dependencies` selects services together
 with everything they require, in dependency order.
 `ComposeProject::narrow` returns a project limited to those services and the
-resources they reference, so an applied plan never creates an orphan. Neither
-changes the project name, so ownership labels, Engine names, and the
-configuration digest are unaffected.
+resources they reference, so an applied plan never creates an orphan. Narrowing
+is a real change to the document: the rendered configuration and both the public
+and concrete configuration digests are recomputed over the narrowed project, so a
+narrowed plan's digest describes exactly the services and resources it will
+create rather than the parent document.
 
 `depends_on` conditions are normalized at parse time, and a condition outside
 `service_started`, `service_healthy`, and `service_completed_successfully` is
@@ -151,7 +153,6 @@ them in the normalized output.
 The project intentionally diagnoses rather than silently applies areas outside
 this local slice:
 
-- profiles and profile-based service selection;
 - attaching external networks or external volumes;
 - build execution, so a `build` declaration only ever becomes plan intent here.
   The declaration is normalized in full (`context`, `dockerfile`, `target`,

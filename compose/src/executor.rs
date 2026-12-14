@@ -77,6 +77,7 @@ pub struct ComposeExecutionError {
     raw: Option<String>,
     completed: Vec<ComposeOperationResult>,
     rollback: Vec<ComposeRollbackOutcome>,
+    remaining_operations: Vec<String>,
 }
 
 impl ComposeExecutionError {
@@ -89,6 +90,7 @@ impl ComposeExecutionError {
             raw: None,
             completed: Vec::new(),
             rollback: Vec::new(),
+            remaining_operations: Vec::new(),
         }
     }
 
@@ -115,6 +117,13 @@ impl ComposeExecutionError {
     #[must_use]
     pub fn with_rollback(mut self, rollback: Vec<ComposeRollbackOutcome>) -> Self {
         self.rollback = rollback;
+        self
+    }
+
+    /// Attaches the identifiers of selected operations that never ran.
+    #[must_use]
+    pub fn with_remaining_operations(mut self, remaining: Vec<String>) -> Self {
+        self.remaining_operations = remaining;
         self
     }
 
@@ -151,6 +160,18 @@ impl ComposeExecutionError {
     pub fn rollback_outcomes(&self) -> &[ComposeRollbackOutcome] {
         &self.rollback
     }
+
+    /// Returns the identifiers of selected operations that never executed.
+    ///
+    /// On a cancellation this includes the operation the executor stopped
+    /// before; on a failure it starts at the operation after the one that
+    /// failed. Together with [`Self::completed`] and [`Self::rollback_outcomes`],
+    /// a caller can reconcile exactly what succeeded, what was undone, what
+    /// failed, and what never ran.
+    #[must_use]
+    pub fn remaining_operations(&self) -> &[String] {
+        &self.remaining_operations
+    }
 }
 
 /// Metadata-only `Debug`: `raw` is lower-layer text that may echo a secret, so
@@ -164,6 +185,7 @@ impl std::fmt::Debug for ComposeExecutionError {
             .field("has_raw", &self.raw.is_some())
             .field("completed", &self.completed.len())
             .field("rollback", &self.rollback)
+            .field("remaining", &self.remaining_operations.len())
             .finish()
     }
 }
@@ -291,6 +313,10 @@ impl ComposeExecutor {
     /// Returns a sink error or cancellation. If rollback is enabled, only
     /// resources successfully created by this invocation are removed in
     /// reverse order.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the structured failure record is the result a caller reconciles"
+    )]
     pub async fn apply<S>(
         sink: &S,
         plan: &ComposePlan,
@@ -308,6 +334,10 @@ impl ComposeExecutor {
     ///
     /// Returns a sink error or cancellation with the same rollback guarantee
     /// as [`Self::apply`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "the structured failure record is the result a caller reconciles"
+    )]
     pub async fn create<S>(
         sink: &S,
         plan: &ComposePlan,
@@ -327,6 +357,10 @@ impl ComposeExecutor {
     /// # Errors
     ///
     /// Returns a sink error or cancellation.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the structured failure record is the result a caller reconciles"
+    )]
     pub async fn down<S>(
         sink: &S,
         plan: &ComposePlan,
@@ -339,6 +373,10 @@ impl ComposeExecutor {
     }
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the structured failure record is the result a caller reconciles"
+)]
 async fn execute_selected<S, F>(
     sink: &S,
     plan: &ComposePlan,
@@ -351,11 +389,12 @@ where
 {
     let mut completed = Vec::new();
     let mut created = Vec::new();
-    for operation in plan
+    let selected = plan
         .operations
         .iter()
         .filter(|operation| include(operation))
-    {
+        .collect::<Vec<_>>();
+    for (index, operation) in selected.iter().enumerate() {
         if cancelled(options) {
             let rollback = rollback(sink, &created, options).await;
             return Err(ComposeExecutionError::new(
@@ -363,7 +402,13 @@ where
                 "Compose operation was cancelled",
             )
             .with_completed(completed)
-            .with_rollback(rollback));
+            .with_rollback(rollback)
+            .with_remaining_operations(
+                selected[index..]
+                    .iter()
+                    .map(|operation| operation.id.clone())
+                    .collect(),
+            ));
         }
         match sink.execute(operation).await {
             Ok(result) => {
@@ -376,7 +421,13 @@ where
                 let rollback = rollback(sink, &created, options).await;
                 return Err(error
                     .with_completed(std::mem::take(&mut completed))
-                    .with_rollback(rollback));
+                    .with_rollback(rollback)
+                    .with_remaining_operations(
+                        selected[index + 1..]
+                            .iter()
+                            .map(|operation| operation.id.clone())
+                            .collect(),
+                    ));
             }
         }
     }
@@ -536,6 +587,33 @@ mod tests {
         );
         let calls = sink.calls.lock().expect("calls lock");
         assert!(calls.iter().any(|call| call.starts_with("rollback:")));
+    }
+
+    #[tokio::test]
+    async fn a_failure_reports_the_operations_that_never_ran() {
+        struct FailingContainer;
+        impl ComposeOperationSink for FailingContainer {
+            fn execute<'a>(
+                &'a self,
+                operation: &'a crate::ComposePlanOperation,
+            ) -> super::ComposeOperationFuture<'a, ComposeOperationResult> {
+                let id = operation.kind;
+                Box::pin(async move {
+                    if id == ComposePlanOperationKind::CreateContainer {
+                        Err(ComposeExecutionError::new("fixture", "create failed"))
+                    } else {
+                        Ok(ComposeOperationResult::new(operation, true))
+                    }
+                })
+            }
+        }
+        let error =
+            ComposeExecutor::apply(&FailingContainer, &plan(), &ComposeExecutionOptions::new())
+                .await
+                .expect_err("create failure");
+        assert_eq!(error.code(), "fixture");
+        assert_ne!(error.completed(), []);
+        assert_eq!(error.remaining_operations(), ["start:demo-app-1"]);
     }
 
     #[tokio::test]

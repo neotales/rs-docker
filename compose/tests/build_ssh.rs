@@ -13,7 +13,12 @@ impl ComposeFileResolver for NoExternalFiles {
     fn read(&self, _: &str, _: &str) -> Result<ComposeResolvedFile, ComposeFileReadError> {
         Err(ComposeFileReadError::Refused)
     }
-    fn glob(&self, _: &str, _: &str) -> Result<Vec<ComposeResolvedFile>, ComposeFileReadError> {
+    fn glob(
+        &self,
+        _: &str,
+        _: &str,
+        _max_matches: usize,
+    ) -> Result<Vec<ComposeResolvedFile>, ComposeFileReadError> {
         Err(ComposeFileReadError::Refused)
     }
 }

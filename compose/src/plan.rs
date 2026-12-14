@@ -119,7 +119,7 @@ pub struct ComposePolicyViolation {
 /// `#[non_exhaustive]` because a new host-impacting surface — a device rule, a
 /// namespace mode — adds a gate, and a caller must opt in to it rather than
 /// inherit a default that permits something new.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ComposePlanPolicy {
     /// Permit bind mounts from the host.
@@ -136,6 +136,17 @@ pub struct ComposePlanPolicy {
     pub allow_build_contexts: bool,
     /// Permit mounts of a Docker socket.
     pub allow_docker_socket_mounts: bool,
+}
+
+/// The default is [`ComposePlanPolicy::strict`]: every host-impacting gate,
+/// including `allow_image_pulls`, is closed until the caller opens it. The pull
+/// operations [`ComposePlanOptions::default`] asks for are enabled only by that
+/// options value explicitly calling [`ComposePlanPolicy::with_image_pulls`], so
+/// there is no path where a default policy authorizes a pull on its own.
+impl Default for ComposePlanPolicy {
+    fn default() -> Self {
+        Self::strict()
+    }
 }
 
 impl ComposePlanPolicy {
@@ -393,6 +404,14 @@ pub struct ComposePlan {
     pub configuration_digest: String,
     /// Canonical redacted JSON configuration.
     pub config_json: String,
+    /// SHA-256 digest of the canonical *unredacted* configuration.
+    ///
+    /// Deliberately crate-private and skipped by serde: it is the binder's
+    /// proof that the hidden values a plan was made from are still the hidden
+    /// values in the project it is bound against, without putting a value or a
+    /// second public digest into a rendered plan.
+    #[serde(skip)]
+    pub(crate) concrete_config_digest: String,
     /// Ordered operations.
     pub operations: Vec<ComposePlanOperation>,
 }
@@ -427,7 +446,19 @@ impl ComposePlanner {
     ) -> Result<ComposePlan, ComposeError> {
         let config_json = render_config(project, true, &ComposeRenderOptions::default());
         let configuration_digest = digest(&config_json);
+        // The public digest covers the *redacted* document, so a caller can
+        // print and diff it without leaking a value. That also means a caller
+        // who mutates a redacted value cannot be caught by it. The concrete
+        // digest covers the unredacted projection and is crate-private, so the
+        // binder can reject a plan whose hidden values changed while the public
+        // document stayed byte-identical.
+        let concrete_config_digest = digest(&render_config(
+            project,
+            false,
+            &ComposeRenderOptions::default(),
+        ));
         let mut operations = Vec::new();
+        let mut plan_bytes = 0_usize;
         // The order is recomputed rather than trusted: `ComposeProject` is
         // deserializable and its `dependency_order` is public, so a stale order
         // must become an error here rather than a panic or a mis-ordered plan.
@@ -480,6 +511,7 @@ impl ComposePlanner {
                             BTreeMap::new(),
                         ),
                         options.policy,
+                        &mut plan_bytes,
                     )?;
                 }
             }
@@ -497,6 +529,7 @@ impl ComposePlanner {
                         BTreeMap::new(),
                     ),
                     options.policy,
+                    &mut plan_bytes,
                 )?;
             }
             if options.default_network
@@ -513,6 +546,7 @@ impl ComposePlanner {
                         BTreeMap::new(),
                     ),
                     options.policy,
+                    &mut plan_bytes,
                 )?;
             }
             if options.remove_volumes {
@@ -530,6 +564,7 @@ impl ComposePlanner {
                             BTreeMap::new(),
                         ),
                         options.policy,
+                        &mut plan_bytes,
                     )?;
                 }
             }
@@ -551,6 +586,7 @@ impl ComposePlanner {
                         BTreeMap::new(),
                     ),
                     options.policy,
+                    &mut plan_bytes,
                 )?;
             }
             for (key, resource) in &project.networks {
@@ -575,6 +611,7 @@ impl ComposePlanner {
                         intent,
                     ),
                     options.policy,
+                    &mut plan_bytes,
                 )?;
             }
             for (key, resource) in &project.volumes {
@@ -595,6 +632,7 @@ impl ComposePlanner {
                         intent,
                     ),
                     options.policy,
+                    &mut plan_bytes,
                 )?;
             }
 
@@ -636,6 +674,7 @@ impl ComposePlanner {
                                 intent,
                             ),
                             options.policy,
+                            &mut plan_bytes,
                         )?;
                     }
                 }
@@ -652,6 +691,7 @@ impl ComposePlanner {
                             intent,
                         ),
                         options.policy,
+                        &mut plan_bytes,
                     )?;
                 }
                 for replica in 1..=service.replicas {
@@ -667,6 +707,7 @@ impl ComposePlanner {
                             intent,
                         ),
                         options.policy,
+                        &mut plan_bytes,
                     )?;
                     if options.start_services {
                         add_operation(
@@ -679,6 +720,7 @@ impl ComposePlanner {
                                 BTreeMap::new(),
                             ),
                             options.policy,
+                            &mut plan_bytes,
                         )?;
                     }
                 }
@@ -703,6 +745,7 @@ impl ComposePlanner {
             project_name: project.name.clone(),
             configuration_digest,
             config_json,
+            concrete_config_digest,
             operations,
         })
     }
@@ -715,10 +758,20 @@ impl ComposePlanner {
 /// count fails before the vector grows without bound.
 pub(crate) const MAX_COMPOSE_PLAN_OPERATIONS: usize = 100_000;
 
+/// Maximum aggregate bytes of the operations one plan may materialize.
+///
+/// Operation count alone is not a bound: a plan of a thousand containers, each
+/// carrying a service's environment, labels, mount list, and namespace intent,
+/// is small in count and large in memory. The budget is charged before an
+/// operation is cloned into the vector, so a document whose operations would be
+/// enormous fails without ever materializing them.
+pub(crate) const MAX_COMPOSE_PLAN_BYTES: usize = 16 * 1024 * 1024;
+
 fn add_operation(
     operations: &mut Vec<ComposePlanOperation>,
     operation: ComposePlanOperation,
     policy: ComposePlanPolicy,
+    plan_bytes: &mut usize,
 ) -> Result<(), ComposeError> {
     if operations.len() >= MAX_COMPOSE_PLAN_OPERATIONS {
         return Err(ComposeError::new(
@@ -736,8 +789,41 @@ fn add_operation(
             "$.plan",
         ));
     }
+    // Charge the operation before pushing it: the check must happen before the
+    // clone, not after, or the budget is a report rather than a limit.
+    *plan_bytes = plan_bytes
+        .checked_add(estimate_operation_bytes(&operation))
+        .filter(|bytes| *bytes <= MAX_COMPOSE_PLAN_BYTES)
+        .ok_or_else(|| {
+            ComposeError::new(
+                "compose_plan_limit",
+                "the plan operation memory budget is exceeded",
+                None,
+                "$.plan",
+            )
+        })?;
     operations.push(operation);
     Ok(())
+}
+
+/// Estimates the bytes one operation materializes.
+///
+/// Every variable-length member is counted: the identifier, the resource name,
+/// each label key and value, and each intent key and value. The intent map is
+/// where a service's mount, namespace, port, and device markers live, so a
+/// service that widens an operation is charged for what it widened.
+fn estimate_operation_bytes(operation: &ComposePlanOperation) -> usize {
+    let mut total = operation
+        .id
+        .len()
+        .saturating_add(operation.resource_name.len());
+    for (key, value) in &operation.labels {
+        total = total.saturating_add(key.len() + value.len() + 2);
+    }
+    for (key, value) in &operation.intent {
+        total = total.saturating_add(key.len() + value.len() + 2);
+    }
+    total.saturating_add(64)
 }
 
 fn operation(
@@ -821,7 +907,12 @@ fn build_intent(build: &ComposeBuild) -> BTreeMap<String, String> {
 
 fn service_intent(service: &crate::ComposeProjectService) -> BTreeMap<String, String> {
     let mut intent = BTreeMap::new();
-    if service.ports.iter().any(|port| port.published.is_some()) {
+    // Every `ports` entry is a publication, including a target-only entry such
+    // as `ports: ["80"]`: Docker auto-allocates a host port for it, so the
+    // service still reaches the host and `allow_published_ports: false` has to
+    // see it. Checking `published.is_some()` let an ephemeral publication slip
+    // through the gate.
+    if !service.ports.is_empty() {
         intent.insert("publishedPort".to_owned(), "true".to_owned());
     }
     if service.has_bind_mount() {
@@ -853,9 +944,13 @@ fn service_intent(service: &crate::ComposeProjectService) -> BTreeMap<String, St
         || !service.cap_add.is_empty()
         || !service.security_opt.is_empty()
         || is_host_namespace(service.pid.as_deref())
+        || is_container_namespace(service.pid.as_deref())
         || is_host_namespace(service.network_mode.as_deref())
+        || is_container_namespace(service.network_mode.as_deref())
         || is_host_namespace(service.ipc.as_deref())
+        || is_container_namespace(service.ipc.as_deref())
         || is_host_namespace(service.uts.as_deref())
+        || is_container_namespace(service.uts.as_deref())
         || service
             .userns_mode
             .as_deref()
@@ -883,6 +978,17 @@ fn service_intent(service: &crate::ComposeProjectService) -> BTreeMap<String, St
 
 fn is_host_namespace(value: Option<&str>) -> bool {
     value == Some("host")
+}
+
+/// Whether a namespace mode joins another container's namespace.
+///
+/// `container:<id>` shares the named container's IPC, PID, network, or UTS
+/// namespace, which is the same authority `host` grants over that namespace and
+/// is equally a reason `allow_privileged_services` must be opened. The previous
+/// check only recognized `host`, so a service could share another container's
+/// namespace under the strict policy.
+fn is_container_namespace(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.starts_with("container:"))
 }
 
 /// Container-runtime sockets a bind mount could expose to the service.
@@ -1591,14 +1697,11 @@ fn render_document(
             item.insert("networks", plan_yaml::OrderedValue::Mapping(entries));
         }
         insert_if_present(&mut item, "labels", redacted_map(&service.labels, redact));
-        // `replicas: 1` is the default and Docker omits it, so a rendered
-        // document of a single-replica service says nothing about scaling.
-        if service.replicas != 1 {
-            item.insert(
-                "replicas",
-                plan_yaml::OrderedValue::from(serde_json::Value::from(service.replicas)),
-            );
-        }
+        // The folded replica count is rendered under `deploy.replicas`, the one
+        // spelling both schemas accept. A service-level `replicas` is not part of
+        // the Compose schema, so a document that only wrote `scale` would
+        // otherwise either lose its count (v3) or emit a key the reader ignores
+        // (spec). The count is omitted at the default of one, matching Docker.
         // Only the reference is rendered. No config or secret material ever
         // enters the model, so there is nothing here to leak.
         //
@@ -2063,8 +2166,27 @@ fn render_document(
         if !service.annotations.is_empty() {
             item.insert("annotations", redacted_map(&service.annotations, redact));
         }
-        if let Some(deploy) = &service.deploy {
-            item.insert("deploy", render_deploy(deploy, redact, dialect));
+        let deploy_fallback = (service.replicas != 1).then_some(service.replicas);
+        let rendered_deploy = service
+            .deploy
+            .as_ref()
+            .map(|deploy| render_deploy(deploy, redact, dialect, deploy_fallback));
+        let rendered_deploy = match (rendered_deploy, deploy_fallback) {
+            (Some(deploy), _) => Some(deploy),
+            (None, Some(replicas)) => {
+                // A source that only wrote `scale` has no `deploy` block to
+                // attach the count to, so synthesize the minimum one.
+                let mut entry = plan_yaml::OrderedMap::new();
+                entry.insert(
+                    "replicas",
+                    plan_yaml::OrderedValue::from(serde_json::Value::from(replicas)),
+                );
+                Some(plan_yaml::OrderedValue::Mapping(entry))
+            }
+            (None, None) => None,
+        };
+        if let Some(deploy) = rendered_deploy {
+            item.insert("deploy", deploy);
         }
         services.insert(
             name.clone(),
@@ -2806,10 +2928,18 @@ fn fraction(value: u64, scale: u64) -> String {
 }
 
 /// Renders a `deploy:` block.
+///
+/// `fallback_replicas` is the service's folded replica count when it is not
+/// already present as `deploy.replicas`. The model accepts `scale`, a
+/// service-level `replicas`, and `deploy.replicas`, and a rendered document
+/// must express the count in one of the forms Compose accepts. `deploy.replicas`
+/// is that form; a bare service-level `replicas` is not part of the schema, so
+/// the count is rendered here whether or not the source wrote a `deploy` block.
 fn render_deploy(
     deploy: &crate::project::ComposeDeploy,
     redact: bool,
     dialect: ComposeDialect,
+    fallback_replicas: Option<u32>,
 ) -> plan_yaml::OrderedValue {
     let mut entry = crate::plan_yaml::OrderedMap::new();
     // The order here is Compose's own, measured against `docker stack config` on a
@@ -2825,7 +2955,7 @@ fn render_deploy(
             }),
         );
     }
-    if let Some(count) = deploy.replicas {
+    if let Some(count) = deploy.replicas.or(fallback_replicas) {
         entry.insert(
             "replicas",
             plan_yaml::OrderedValue::from(serde_json::Value::from(count)),
@@ -3263,6 +3393,19 @@ pub(crate) fn digest(value: &str) -> String {
         .collect()
 }
 
+/// Returns the digest of the canonical *unredacted* configuration.
+///
+/// This is the value the plan carries in its crate-private field and the binder
+/// recomputes, so a redacted value that changed between planning and binding is
+/// caught even though the public document is unchanged.
+pub(crate) fn concrete_digest(project: &ComposeProject) -> String {
+    digest(&render_config(
+        project,
+        false,
+        &ComposeRenderOptions::default(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3639,6 +3782,11 @@ networks:
         // The set the loader uses to tell an absent field from an explicit
         // default. It is never serialized and must never be rendered.
         ("declared", "merge bookkeeping, never part of a document"),
+        // State that separates `command: null` (reset to the image default) from
+        // `command: []` (override with an empty argv). The argv itself is
+        // rendered under `command`; these bits only choose whether to render it.
+        ("command_reset", "null-vs-empty command state"),
+        ("entrypoint_reset", "null-vs-empty entrypoint state"),
     ];
 
     #[test]
@@ -3698,6 +3846,69 @@ networks:
                 "a_field_the_order_list_does_not_name: true\n",
             )
         );
+    }
+
+    #[test]
+    fn the_default_policy_requires_explicit_image_pull_opt_in() {
+        assert_eq!(ComposePlanPolicy::default(), ComposePlanPolicy::strict());
+        assert!(!ComposePlanPolicy::default().allow_image_pulls);
+    }
+
+    #[test]
+    fn an_ephemeral_port_is_a_publication_under_the_port_gate() {
+        // `ports: ['80']` asks the daemon for an ephemeral host port; the host
+        // still gains a listener, so `allow_published_ports: false` must reject
+        // it just as it rejects a fixed `8080:80`.
+        let project =
+            project("name: demo\nservices:\n  app:\n    image: alpine\n    ports: ['80']\n");
+        let error = ComposePlanner::create(&project, ComposePlanOptions::default())
+            .expect_err("ephemeral publication rejected");
+        assert_eq!(error.code(), "CP4001");
+    }
+
+    #[test]
+    fn another_containers_namespace_is_gated_as_a_privileged_escape() {
+        let project = project(
+            "name: demo\nservices:\n  app:\n    image: alpine\n    pid: 'container:other'\n",
+        );
+        let error = ComposePlanner::create(&project, ComposePlanOptions::default())
+            .expect_err("shared namespace rejected");
+        assert_eq!(error.code(), "CP4001");
+    }
+
+    #[test]
+    fn a_plan_whose_operations_would_be_enormous_fails_before_materializing_them() {
+        let mut source = String::from(
+            "name: demo\nservices:\n  app:\n    image: alpine\n    scale: 10000\n    labels:\n",
+        );
+        for index in 0..200 {
+            use std::fmt::Write as _;
+            let _ = writeln!(source, "      label{index}: value{index}");
+        }
+        let project = project(&source);
+        let error = ComposePlanner::create(
+            &project,
+            ComposePlanOptions::default().with_policy(ComposePlanPolicy::permissive()),
+        )
+        .expect_err("plan byte budget");
+        assert_eq!(error.code(), "compose_plan_limit");
+        assert!(error.message().contains("memory budget"));
+    }
+
+    #[test]
+    fn a_folded_scale_is_rendered_under_deploy_replicas() {
+        let project = project("name: demo\nservices:\n  app:\n    image: alpine\n    scale: 3\n");
+        let rendered = ComposeConfigRenderer::render_yaml(&project);
+        assert!(
+            rendered.contains("    deploy:\n      replicas: 3\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("\n    replicas:"), "{rendered}");
+        let stack = ComposeConfigRenderer::render_stack_yaml_with(
+            &project,
+            &ComposeRenderOptions::default(),
+        );
+        assert!(stack.contains("deploy:\n      replicas: 3\n"), "{stack}");
     }
 
     #[test]

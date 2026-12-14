@@ -71,18 +71,21 @@ pub use bridge::{
     ComposeBridgePort, ComposeBridgeService, ComposeBridgeVolume,
 };
 pub use dotenv::{
-    DotenvDocument, DotenvOptions, DotenvSource, LoadedDotenv, MAX_DOTENV_BYTES, load_dotenv,
-    load_dotenv_path, load_dotenv_sources, load_dotenv_with_values,
+    DotenvDocument, DotenvOptions, DotenvSource, LoadedDotenv, MAX_DOTENV_BYTES,
+    MAX_DOTENV_EXPANDED_BYTES, load_dotenv, load_dotenv_path, load_dotenv_sources,
+    load_dotenv_with_values,
 };
 pub use error::{ComposeDiagnostic, ComposeError, DiagnosticSeverity};
 pub use executor::{
     ComposeExecutionError, ComposeExecutionOptions, ComposeExecutor, ComposeOperationFuture,
     ComposeOperationResult, ComposeOperationSink,
 };
-pub use file_resolver::{ComposeFileReadError, ComposeFileResolver, ComposeResolvedFile};
+pub use file_resolver::{
+    ComposeFileReadError, ComposeFileResolver, ComposeResolvedFile, MAX_GLOB_MATCHES,
+};
 pub use model::{
-    ComposeDocument, ComposeInclude, ComposeService, Environment, ImageReference,
-    InvalidImageReference, ParseOptions,
+    ComposeDocument, ComposeExtensionValue, ComposeInclude, ComposeService, Environment,
+    ImageReference, InvalidImageReference, ParseOptions,
 };
 // Every type reachable from a public field is nameable at the crate root, so a
 // downstream crate never has to reach a model through a module path that is not

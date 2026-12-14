@@ -58,10 +58,17 @@ impl Environment {
     /// an entry stored as `Path`.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.values
-            .iter()
-            .find(|(existing, _)| keys_equal(self.platform, existing, key))
-            .map(|(_, value)| value.as_str())
+        match self.platform {
+            Platform::Windows => self
+                .values
+                .iter()
+                .find(|(existing, _)| keys_equal(self.platform, existing, key))
+                .map(|(_, value)| value.as_str()),
+            // Unix keys compare bytes, so the ordered map's own O(1) lookup is
+            // exactly the documented rule; only case-insensitive key identity
+            // needs the scan.
+            _ => self.values.get(key).map(String::as_str),
+        }
     }
 
     /// Sets `key` to `value`, returning whatever it held before.
@@ -72,6 +79,9 @@ impl Environment {
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) -> Option<String> {
         let key = key.into();
         let value = value.into();
+        if self.platform != Platform::Windows {
+            return self.values.insert(key, value);
+        }
         if let Some(existing) = self
             .values
             .keys()
@@ -88,6 +98,9 @@ impl Environment {
     /// This is `shift_remove` rather than `swap_remove`, so the order of the
     /// remaining entries is preserved.
     pub fn remove(&mut self, key: &str) -> Option<String> {
+        if self.platform != Platform::Windows {
+            return self.values.shift_remove(key);
+        }
         let existing = self
             .values
             .keys()

@@ -8,7 +8,7 @@ use neotales_docker_compose::{
 fn parse(source: &str) -> Result<ComposeProject, neotales_docker_compose::ComposeError> {
     ComposeProject::parse_yaml(
         source,
-        "compose.yaml",
+        "/project/compose.yaml",
         &InterpolationValues::from_pairs([("SRC", "source"), ("DEST", "/app")]),
         ComposeProjectOptions::default(),
     )
@@ -99,7 +99,7 @@ fn develop_survives_overrides_and_extends() {
     .unwrap();
     assert_eq!(
         project.services["web"].develop.as_ref().unwrap().watch[0].path,
-        model_path(&std::env::current_dir().unwrap().join("src"))
+        "src"
     );
     let project = parse("services:\n  base:\n    image: alpine\n    develop:\n      watch:\n        - path: src\n          action: rebuild\n  child:\n    extends: {service: base}\n").unwrap();
     assert_eq!(
@@ -124,9 +124,9 @@ fn sync_actions_require_target_but_rebuild_does_not() {
 fn watch_paths_render_absolute_and_exec_string_as_argv() {
     let project = parse("services:\n  web:\n    image: alpine\n    develop:\n      watch:\n        - path: src\n          action: sync+exec\n          target: /app\n          exec:\n            command: echo hello\n").unwrap();
     let rendered = ComposeConfigRenderer::render_yaml(&project);
-    let path = std::env::current_dir().unwrap().join("src");
+    let path = std::path::Path::new("/project/src");
     assert!(
-        rendered.contains(&format!("path: {}", model_path(&path))),
+        rendered.contains(&format!("path: {}", model_path(path))),
         "{rendered}"
     );
     assert!(

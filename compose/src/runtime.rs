@@ -20,12 +20,11 @@ use std::collections::BTreeMap;
 const MAX_RUNTIME_CONTAINERS: usize = 100_000;
 
 /// Maximum aggregate bytes of materialized container specs.
-const MAX_RUNTIME_SPEC_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RUNTIME_SPEC_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::{
     COMPOSE_CONFIG_DIGEST_LABEL,
     COMPOSE_CONTAINER_NUMBER_LABEL,
-    COMPOSE_DEFAULT_NETWORK_KEY,
     COMPOSE_DEPENDS_ON_LABEL,
     COMPOSE_NETWORK_LABEL,
     COMPOSE_ONEOFF_LABEL,
@@ -38,8 +37,10 @@ use crate::{
     ComposeHealthcheck,
     ComposeLogging,
     ComposeMountKind,
+    ComposeMountSubtree,
     ComposePlan,
     ComposePlanOperationKind,
+    ComposePort,
     ComposeProject,
     ComposeProjectService,
     ComposeRestart,
@@ -130,19 +131,27 @@ pub struct ComposeContainerSpec {
     pub replica: u32,
     /// Image reference.
     pub image: String,
-    /// Literal command argv. Empty uses the image default unless
-    /// [`Self::command_declared`] is set, which means the document cleared it.
-    pub command: Vec<String>,
-    /// Whether the document declared `command`.
+    /// Literal command argv.
     ///
-    /// An empty argv is two different requests: "use the image's command" when
-    /// the field was absent, and "run nothing" when the document wrote
-    /// `command: []` or `command: null`. A caller cannot tell them apart from the
-    /// vector alone.
+    /// An empty vector uses the image's default unless
+    /// [`Self::command_declared`] is set, which means the document wrote
+    /// `command: []` and the caller must send an empty argv. `command: null`
+    /// resets to the image default and therefore leaves this empty and
+    /// `command_declared` false.
+    pub command: Vec<String>,
+    /// Whether the caller must send `command`, including an empty one.
+    ///
+    /// Absent and `command: null` both mean "use the image's command";
+    /// `command: []` means "run nothing". The vector alone cannot distinguish
+    /// them, so this bit is the one the request builder reads.
     pub command_declared: bool,
     /// Entrypoint override. `None` uses the image default.
     pub entrypoint: Option<Vec<String>>,
-    /// Whether the document declared `entrypoint`.
+    /// Whether the caller must send `entrypoint`.
+    ///
+    /// `Some(empty)` and `entrypoint_declared` are what an explicit
+    /// `entrypoint: []` produces; `entrypoint: null` and an absent field both
+    /// produce `None` and leave this false.
     pub entrypoint_declared: bool,
     /// Environment entries in `NAME=value` form, in deterministic order.
     pub environment: Vec<String>,
@@ -422,6 +431,20 @@ impl ComposeRuntime {
                 "$.plan",
             ));
         }
+        // The public digest covers the redacted document, so two projects that
+        // differ only in an environment value, label, build argument, or bind
+        // source produce the same public digest. The concrete digest covers the
+        // unredacted projection and is what catches that mutation; without it a
+        // plan made before an edit would bind the edited values under a digest
+        // that still described the originals.
+        if plan.concrete_config_digest != crate::plan::concrete_digest(project) {
+            return Err(runtime_error(
+                "compose_runtime_digest_mismatch",
+                "the plan's concrete configuration digest does not describe the normalized project"
+                    .to_owned(),
+                "$.plan",
+            ));
+        }
         // Recompute the order instead of trusting the public field: a project
         // deserialized from an untrusted artifact can carry a stale or unknown
         // order, which must be an error rather than a panic or a missing spec.
@@ -501,9 +524,11 @@ impl ComposeRuntime {
             if resource.external {
                 continue;
             }
-            if key == COMPOSE_DEFAULT_NETWORK_KEY && !project.uses_default_network() {
-                continue;
-            }
+            // Every non-external declared network is bound, including a
+            // declared `default`: the planner creates a declared `default`
+            // whether or not any service implicitly attached to it, so skipping
+            // it here left a planned operation with no spec. Only the
+            // *synthesized* default below depends on `uses_default_network`.
             let name = project.resource_name(key, true);
             let operation_id = network_operation_id(&name);
             self.networks.insert(
@@ -581,15 +606,10 @@ impl ComposeRuntime {
                     "$.plan",
                 )
             })?;
-            let attachments = network_attachments(project, service_name, service)?;
-            let mounts = mounts(project, service_name, service)?;
-            let resources = deploy_resources(service_name, service)?;
-            let depends_on = service
-                .depends_on
-                .iter()
-                .map(|dependency| dependency.service.clone())
-                .collect::<Vec<_>>()
-                .join(",");
+            // Charge the service's aggregate spec budget before any of its
+            // resource vectors are materialized. The estimate only reads model
+            // fields, so moving it ahead of `mounts`/`network_attachments`
+            // means an oversized project is refused before the first clone.
             let per_replica = estimate_spec_bytes(service);
             if self.containers.len() + usize::try_from(service.replicas).unwrap_or(usize::MAX)
                 > MAX_RUNTIME_CONTAINERS
@@ -614,6 +634,15 @@ impl ComposeRuntime {
                     )
                 })?;
             spec_bytes = total;
+            let attachments = network_attachments(project, service_name, service)?;
+            let mounts = mounts(project, service_name, service)?;
+            let resources = deploy_resources(service_name, service)?;
+            let depends_on = service
+                .depends_on
+                .iter()
+                .map(|dependency| dependency.service.clone())
+                .collect::<Vec<_>>()
+                .join(",");
             for replica in 1..=service.replicas {
                 let name = project.container_name(service_name, replica);
                 let mut labels =
@@ -638,11 +667,26 @@ impl ComposeRuntime {
                     service: service_name.clone(),
                     replica,
                     image: service.image.clone(),
-                    command: service.command.clone(),
-                    command_declared: service.declared_field("command"),
-                    entrypoint: (!service.entrypoint.is_empty())
-                        .then(|| service.entrypoint.clone()),
-                    entrypoint_declared: service.declared_field("entrypoint"),
+                    // Three states collapse to two fields. An absent command
+                    // uses the image's default; `command: null` resets to that
+                    // default too; `command: []` is the one that *declares* an
+                    // empty argv. `command_declared` therefore means "send the
+                    // field", not "the document mentioned it".
+                    command: if service.command_reset {
+                        Vec::new()
+                    } else {
+                        service.command.clone()
+                    },
+                    command_declared: service.declared_field("command") && !service.command_reset,
+                    entrypoint: if service.entrypoint_reset {
+                        None
+                    } else if service.declared_field("entrypoint") {
+                        Some(service.entrypoint.clone())
+                    } else {
+                        None
+                    },
+                    entrypoint_declared: service.declared_field("entrypoint")
+                        && !service.entrypoint_reset,
                     environment: service
                         .environment
                         .iter()
@@ -875,31 +919,233 @@ impl ComposeRuntime {
 ///
 /// This is deliberately a cheap upper-bound-ish count of the strings the spec
 /// copies, not an exact allocator measurement: the point is to reject a project
-/// whose aggregate specs would be enormous before the first one is built.
+/// whose aggregate specs would be enormous before the first one is built. Every
+/// variable-length member of the service is counted, because omitting one lets a
+/// document with a huge value in that field bypass the budget while the fields
+/// that were counted stay small.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one flat enumeration of every service field is the clearest way to prove none is omitted"
+)]
 fn estimate_spec_bytes(service: &ComposeProjectService) -> usize {
-    let mut total = service.image.len();
-    for value in service.command.iter().chain(&service.entrypoint) {
-        total = total.saturating_add(value.len());
+    fn text(total: &mut usize, value: &str) {
+        *total = total.saturating_add(value.len());
     }
-    for (key, value) in &service.environment {
-        total = total.saturating_add(key.len() + value.len() + 2);
-    }
-    for (key, value) in &service.labels {
-        total = total.saturating_add(key.len() + value.len() + 2);
-    }
-    for mount in &service.volumes {
-        total = total.saturating_add(mount.target.len() + 32);
-        if let Some(source) = &mount.source {
-            total = total.saturating_add(source.len());
+    #[allow(
+        clippy::ref_option,
+        reason = "call sites hold `&Option<String>` fields and this only reads them"
+    )]
+    fn optional(total: &mut usize, value: &Option<String>) {
+        if let Some(value) = value {
+            text(total, value);
         }
+    }
+    fn list(total: &mut usize, values: &[String]) {
+        for value in values {
+            text(total, value);
+            *total = total.saturating_add(1);
+        }
+    }
+    fn map(total: &mut usize, values: &BTreeMap<String, String>) {
+        for (key, value) in values {
+            text(total, key);
+            text(total, value);
+            *total = total.saturating_add(2);
+        }
+    }
+
+    let mut total = 0_usize;
+    text(&mut total, &service.image);
+    list(&mut total, &service.command);
+    list(&mut total, &service.entrypoint);
+    map(&mut total, &service.environment);
+    map(&mut total, &service.labels);
+    map(&mut total, &service.sysctls);
+    map(&mut total, &service.annotations);
+    map(&mut total, &service.storage_opt);
+    map(&mut total, &service.tmpfs);
+    list(&mut total, &service.profiles);
+    list(&mut total, &service.env_file);
+    list(&mut total, &service.label_file);
+    list(&mut total, &service.expose);
+    list(&mut total, &service.extra_hosts);
+    list(&mut total, &service.cap_add);
+    list(&mut total, &service.cap_drop);
+    list(&mut total, &service.dns);
+    list(&mut total, &service.dns_search);
+    list(&mut total, &service.dns_opt);
+    list(&mut total, &service.group_add);
+    list(&mut total, &service.security_opt);
+    list(&mut total, &service.device_cgroup_rules);
+    list(&mut total, &service.external_links);
+    list(&mut total, &service.volumes_from);
+    for value in [
+        &service.container_name,
+        &service.pull_policy,
+        &service.working_dir,
+        &service.user,
+        &service.hostname,
+        &service.stop_signal,
+        &service.platform,
+        &service.isolation,
+        &service.runtime,
+        &service.pid,
+        &service.userns_mode,
+        &service.network_mode,
+        &service.domainname,
+        &service.cpuset,
+        &service.cgroup_parent,
+        &service.ipc,
+        &service.mac_address,
+        &service.uts,
+    ] {
+        optional(&mut total, value);
     }
     for port in &service.ports {
-        total = total.saturating_add(16);
-        if let Some(host) = &port.host_ip {
-            total = total.saturating_add(host.len());
+        estimate_port_bytes(port, &mut total);
+    }
+    for mount in &service.volumes {
+        text(&mut total, &mount.target);
+        optional(&mut total, &mount.source);
+        total = total.saturating_add(32);
+        if let Some(subtree) = &mount.subtree {
+            match subtree {
+                ComposeMountSubtree::Bind(bind) => {
+                    optional(&mut total, &bind.propagation);
+                    optional(&mut total, &bind.selinux);
+                }
+                ComposeMountSubtree::Volume(volume) => {
+                    optional(&mut total, &volume.subpath);
+                }
+                ComposeMountSubtree::Tmpfs(_) => {}
+            }
         }
     }
-    total.saturating_add(512)
+    for dependency in &service.depends_on {
+        text(&mut total, &dependency.service);
+        text(&mut total, &dependency.condition);
+    }
+    for network in &service.networks {
+        text(&mut total, &network.name);
+        list(&mut total, &network.aliases);
+    }
+    for config in &service.configs {
+        text(&mut total, &config.source);
+        optional(&mut total, &config.target);
+    }
+    for secret in &service.secrets {
+        text(&mut total, &secret.source);
+        optional(&mut total, &secret.target);
+    }
+    for device in &service.devices {
+        text(&mut total, &device.source);
+        text(&mut total, &device.target);
+        text(&mut total, &device.permissions);
+    }
+    for limit in &service.ulimits {
+        text(&mut total, &limit.name);
+    }
+    for rule in service.develop.iter().flat_map(|develop| &develop.watch) {
+        text(&mut total, &rule.path);
+        optional(&mut total, &rule.target);
+        if let Some(exec) = &rule.exec {
+            list(&mut total, exec);
+        }
+        list(&mut total, &rule.ignore);
+    }
+    if let Some(build) = &service.build {
+        text(&mut total, &build.context);
+        optional(&mut total, &build.dockerfile);
+        optional(&mut total, &build.target);
+        optional(&mut total, &build.platform);
+        optional(&mut total, &build.network);
+        map(&mut total, &build.arguments);
+        map(&mut total, &build.labels);
+        list(&mut total, &build.cache_from);
+        list(&mut total, &build.cache_to);
+        list(&mut total, &build.ssh);
+        list(&mut total, &build.extra_hosts);
+        for secret in &build.secrets {
+            text(&mut total, &secret.source);
+            for value in [&secret.target, &secret.uid, &secret.gid, &secret.mode] {
+                optional(&mut total, value);
+            }
+        }
+    }
+    if let Some(restart) = &service.restart {
+        text(&mut total, &restart.name);
+    }
+    if let Some(healthcheck) = &service.healthcheck {
+        list(&mut total, &healthcheck.test);
+        for value in [
+            &healthcheck.interval,
+            &healthcheck.timeout,
+            &healthcheck.start_period,
+            &healthcheck.start_interval,
+        ] {
+            optional(&mut total, value);
+        }
+    }
+    if let Some(logging) = &service.logging {
+        text(&mut total, &logging.driver);
+        map(&mut total, &logging.options);
+    }
+    if let Some(blkio) = &service.blkio_config {
+        for device in blkio
+            .weight_device
+            .iter()
+            .chain(&blkio.device_read_bps)
+            .chain(&blkio.device_read_iops)
+            .chain(&blkio.device_write_bps)
+            .chain(&blkio.device_write_iops)
+        {
+            text(&mut total, &device.path);
+        }
+    }
+    if let Some(credential) = &service.credential_spec {
+        for value in [&credential.file, &credential.config, &credential.registry] {
+            optional(&mut total, value);
+        }
+    }
+    if let Some(deploy) = &service.deploy {
+        map(&mut total, &deploy.limits);
+        map(&mut total, &deploy.reservations);
+        map(&mut total, &deploy.labels);
+        optional(&mut total, &deploy.restart_failure_action);
+        optional(&mut total, &deploy.endpoint_mode);
+        if let Some(placement) = &deploy.placement {
+            list(&mut total, &placement.constraints);
+            list(&mut total, &placement.preferences);
+        }
+        for update in [&deploy.update_config, &deploy.rollback_config]
+            .into_iter()
+            .flatten()
+        {
+            for value in [
+                &update.failure_action,
+                &update.max_failure_ratio,
+                &update.order,
+            ] {
+                optional(&mut total, value);
+            }
+        }
+        if let Some(restart) = &deploy.restart_policy {
+            text(&mut total, &restart.name);
+        }
+    }
+    total.saturating_add(1024)
+}
+
+/// Adds a port's string members to a size counter.
+///
+/// A port has more strings on the model side than the current spec copies
+/// (a protocol and a mode are enums), so this counts the host address and a
+/// fixed allowance for the rest rather than pretending the numbers cost nothing.
+fn estimate_port_bytes(port: &ComposePort, total: &mut usize) {
+    if let Some(host) = &port.host_ip {
+        *total = total.saturating_add(host.len());
+    }
+    *total = total.saturating_add(32);
 }
 
 /// Container-create resource values after reconciling both Compose spellings.
@@ -1515,6 +1761,88 @@ mod tests {
             !runtime
                 .networks
                 .contains_key(&network_operation_id("demo_default"))
+        );
+    }
+
+    #[test]
+    fn a_declared_default_network_is_bound_even_when_no_service_implicitly_uses_it() {
+        // The planner creates a declared `default` network because the project
+        // owns it, whether or not any service attaches implicitly. The binder
+        // used to skip it whenever `uses_default_network()` was false, leaving a
+        // planned operation with no spec.
+        let runtime = bind(
+            "name: demo\nservices:\n  app:\n    image: alpine\n    networks: [front]\nnetworks:\n  default: {driver: bridge}\n  front: {}\n",
+        )
+        .expect("binding");
+        assert!(
+            runtime
+                .network(&network_operation_id("demo_default"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_redacted_value_mutated_between_plan_and_bind_is_rejected() {
+        let project = project(
+            "name: demo\nservices:\n  app:\n    image: alpine\n    environment:\n      TOKEN: original\n",
+        );
+        let plan = ComposePlanner::create(
+            &project,
+            ComposePlanOptions::default()
+                .with_policy(ComposePlanPolicy::permissive())
+                .with_default_network(true),
+        )
+        .expect("plan");
+        ComposeRuntime::bind(&project, &plan).expect("binding");
+        let mut mutated = project.clone();
+        mutated
+            .services
+            .get_mut("app")
+            .expect("app")
+            .environment
+            .insert("TOKEN".to_owned(), "changed".to_owned());
+        // The public digest covers the redacted document, so it is unchanged.
+        assert_eq!(
+            crate::ComposeConfigRenderer::digest(&mutated),
+            plan.configuration_digest
+        );
+        let error = ComposeRuntime::bind(&mutated, &plan).expect_err("mutated value");
+        assert_eq!(error.code(), "compose_runtime_digest_mismatch");
+    }
+
+    #[test]
+    fn a_spec_larger_than_the_byte_budget_fails_before_materializing_replicas() {
+        let mut source = String::from(
+            "name: demo\nservices:\n  app:\n    image: alpine\n    scale: 6\n    environment:\n      BLOB: \"",
+        );
+        source.push_str(&"x".repeat(3 * 1024 * 1024));
+        source.push_str("\"\n");
+        let project = project(&source);
+        let plan = ComposePlanner::create(
+            &project,
+            ComposePlanOptions::default()
+                .with_policy(ComposePlanPolicy::permissive())
+                .with_default_network(true),
+        )
+        .expect("plan");
+        let error = ComposeRuntime::bind(&project, &plan).expect_err("oversized specs");
+        assert_eq!(error.code(), "compose_runtime_limit");
+    }
+
+    #[test]
+    fn a_tmpfs_octal_mode_is_emitted_as_the_parsed_decimal_value() {
+        let runtime = bind(
+            "name: demo\nservices:\n  app:\n    image: alpine\n    volumes:\n      - type: tmpfs\n        target: /x\n        tmpfs:\n          mode: 01777\n",
+        )
+        .expect("binding");
+        let container = runtime
+            .container(&container_operation_id("demo-app-1"))
+            .expect("app");
+        // 01777 is octal for 1023. It is parsed once and emitted once as the
+        // number the request field carries, never re-read as octal.
+        assert_eq!(
+            container.tmpfs.get("/x").map(String::as_str),
+            Some("mode=1023")
         );
     }
 
