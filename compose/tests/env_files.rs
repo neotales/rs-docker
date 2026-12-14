@@ -15,16 +15,11 @@ use neotales_docker_compose::{
 };
 
 fn options(policy: EnvFilePolicy, files: &[(&str, &str)]) -> ComposeProjectOptions {
-    ComposeProjectOptions {
-        merge: neotales_docker_compose::MergePolicy::Reject,
-        interpolation: InterpolationPolicy::explicit_values(),
-        env_file: policy,
-        env_files: files
-            .iter()
-            .map(|(path, contents)| ((*path).to_owned(), (*contents).to_owned()))
-            .collect::<BTreeMap<String, String>>(),
-        ..ComposeProjectOptions::default()
-    }
+    ComposeProjectOptions::default()
+        .with_merge(neotales_docker_compose::MergePolicy::Reject)
+        .with_interpolation(InterpolationPolicy::explicit_values())
+        .with_env_file_policy(policy)
+        .with_env_files(files.iter().map(|(path, contents)| (*path, *contents)))
 }
 
 fn load(sources: &[(&str, &str)], options: &ComposeProjectOptions) -> ComposeProject {
@@ -175,19 +170,17 @@ fn a_relative_path_resolves_against_the_declaring_file_not_the_working_directory
                 "/two/compose.yaml",
             ),
         ],
-        &ComposeProjectOptions {
-            // Two sources for the same project, so a merge policy is required;
-            // the point of the case is that each source resolved `app.env`
-            // against its own directory rather than the process's.
-            merge: neotales_docker_compose::MergePolicy::MergeServices,
-            interpolation: InterpolationPolicy::explicit_values(),
-            env_file: EnvFilePolicy::CallerSupplied,
-            env_files: BTreeMap::from([
-                ("/one/app.env".to_owned(), "WHICH=one\n".to_owned()),
-                ("/two/app.env".to_owned(), "WHICH=two\n".to_owned()),
+        // Two sources for the same project, so a merge policy is required; the
+        // point of the case is that each source resolved `app.env` against its
+        // own directory rather than the process's.
+        &ComposeProjectOptions::default()
+            .with_merge(neotales_docker_compose::MergePolicy::MergeServices)
+            .with_interpolation(InterpolationPolicy::explicit_values())
+            .with_env_file_policy(EnvFilePolicy::CallerSupplied)
+            .with_env_files([
+                ("/one/app.env", "WHICH=one\n"),
+                ("/two/app.env", "WHICH=two\n"),
             ]),
-            ..ComposeProjectOptions::default()
-        },
     );
     // Later source wins the whole service, and the resolved path is the later
     // file's, so the value is `two`.
@@ -277,13 +270,14 @@ fn file_values_survive_a_merge_without_the_override_erasing_them() {
                 "/p/compose.override.yaml",
             ),
         ],
-        &ComposeProjectOptions {
-            merge: neotales_docker_compose::MergePolicy::MergeServices,
-            interpolation: InterpolationPolicy::explicit_values(),
-            env_file: EnvFilePolicy::CallerSupplied,
-            env_files: BTreeMap::from([("/p/app.env".to_owned(), "SECRET=s\n".to_owned())]),
-            ..ComposeProjectOptions::default()
-        },
+        &ComposeProjectOptions::default()
+            .with_merge(neotales_docker_compose::MergePolicy::MergeServices)
+            .with_interpolation(InterpolationPolicy::explicit_values())
+            .with_env_file_policy(EnvFilePolicy::CallerSupplied)
+            .with_env_files(BTreeMap::from([(
+                "/p/app.env".to_owned(),
+                "SECRET=s\n".to_owned(),
+            )])),
     );
     let app = &project.services["app"];
     assert_eq!(app.environment.get("SECRET").map(String::as_str), Some("s"));

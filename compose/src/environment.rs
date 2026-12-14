@@ -18,10 +18,22 @@ pub use neotales_env::Platform;
 /// On Windows, keys are compared ASCII case-insensitively and the spelling first
 /// inserted wins, so `Path` and `PATH` are one entry. No constructor reads the
 /// process environment: the values are the caller's.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Environment {
     platform: Platform,
     values: IndexMap<String, String>,
+}
+
+/// Metadata-only `Debug`: the values are a caller's injected secrets, so only
+/// the platform and the entry count are printed.
+impl std::fmt::Debug for Environment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Environment")
+            .field("platform", &self.platform)
+            .field("entries", &self.values.len())
+            .finish()
+    }
 }
 
 impl Environment {

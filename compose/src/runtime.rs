@@ -118,7 +118,7 @@ pub struct ComposeNetworkAttachment {
 /// refusable by name, and silently dropping it is the failure this projection
 /// exists to prevent.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct ComposeContainerSpec {
     /// Plan operation identifier that creates this container.
     pub operation_id: String,
@@ -130,10 +130,20 @@ pub struct ComposeContainerSpec {
     pub replica: u32,
     /// Image reference.
     pub image: String,
-    /// Literal command argv. Empty uses the image default.
+    /// Literal command argv. Empty uses the image default unless
+    /// [`Self::command_declared`] is set, which means the document cleared it.
     pub command: Vec<String>,
+    /// Whether the document declared `command`.
+    ///
+    /// An empty argv is two different requests: "use the image's command" when
+    /// the field was absent, and "run nothing" when the document wrote
+    /// `command: []` or `command: null`. A caller cannot tell them apart from the
+    /// vector alone.
+    pub command_declared: bool,
     /// Entrypoint override. `None` uses the image default.
     pub entrypoint: Option<Vec<String>>,
+    /// Whether the document declared `entrypoint`.
+    pub entrypoint_declared: bool,
     /// Environment entries in `NAME=value` form, in deterministic order.
     pub environment: Vec<String>,
     /// Ownership and user labels written to the Engine request.
@@ -289,6 +299,27 @@ pub struct ComposeContainerSpec {
     pub uts_mode: Option<String>,
     /// Containers whose volumes are inherited, in the Engine's own spelling.
     pub volumes_from: Vec<String>,
+}
+
+/// Metadata-only `Debug`: the spec carries unredacted environment values,
+/// labels, and bind sources, any of which may be a secret.
+impl std::fmt::Debug for ComposeContainerSpec {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeContainerSpec")
+            .field("operation_id", &self.operation_id)
+            .field("name", &self.name)
+            .field("service", &self.service)
+            .field("replica", &self.replica)
+            .field("environment", &self.environment.len())
+            .field("labels", &self.labels.len())
+            .field("ports", &self.ports.len())
+            .field("binds", &self.binds.len())
+            .field("networks", &self.networks.len())
+            .field("secrets", &self.secrets.len())
+            .field("configs", &self.configs.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ComposeContainerSpec {
@@ -608,8 +639,10 @@ impl ComposeRuntime {
                     replica,
                     image: service.image.clone(),
                     command: service.command.clone(),
+                    command_declared: service.declared_field("command"),
                     entrypoint: (!service.entrypoint.is_empty())
                         .then(|| service.entrypoint.clone()),
+                    entrypoint_declared: service.declared_field("entrypoint"),
                     environment: service
                         .environment
                         .iter()
@@ -1035,21 +1068,14 @@ fn port_specs(service: &ComposeProjectService) -> Vec<ComposePortSpec> {
     let mut specs: Vec<ComposePortSpec> = Vec::new();
     for port in &service.ports {
         let container_port = format!("{}/{}", port.target, port.protocol.as_str());
-        let Some(published) = port.published else {
-            if !specs
-                .iter()
-                .any(|spec| spec.container_port == container_port)
-            {
-                specs.push(ComposePortSpec {
-                    container_port,
-                    publications: Vec::new(),
-                });
-            }
-            continue;
-        };
+        // Every `ports:` entry asks for a host publication. When the document
+        // names no host port, the daemon chooses an ephemeral one — that is what
+        // `ports: ["80"]` means, and it is *not* `expose: ["80"]`, which only
+        // documents that the container listens and publishes nothing. The old
+        // shape collapsed the two by emitting a port spec with no publication.
         let publication = ComposePortPublication {
             host_ip: port.host_ip.clone(),
-            host_port: Some(published),
+            host_port: port.published,
         };
         match specs
             .iter_mut()
@@ -1118,6 +1144,7 @@ fn mounts(
         } else {
             format!("/{target}")
         };
+        validate_container_target(&target, service_name, "config", "$.configs")?;
         values.configs.push(ComposeSecretDelivery {
             target,
             source: ComposeSecretSource::File(file.clone()),
@@ -1153,6 +1180,7 @@ fn mounts(
         // A short-form reference mounts under the referenced key, which is what
         // `docker compose config` prints as `/run/secrets/<source>`.
         let target = secret_target(secret.target.as_deref(), &secret.source);
+        validate_container_target(&target, service_name, "secret", "$.secrets")?;
         let source = match (resource.environment.as_deref(), resource.file.as_deref()) {
             (Some(variable), _) => ComposeSecretSource::Environment(variable.to_owned()),
             (None, Some(file)) => ComposeSecretSource::File(file.to_owned()),
@@ -1176,7 +1204,21 @@ fn mounts(
     for mount in &service.volumes {
         match mount.kind {
             ComposeMountKind::Tmpfs => {
-                values.tmpfs.insert(mount.target.clone(), String::new());
+                // A tmpfs mount is the one kind whose options the request carries
+                // verbatim, so the size and mode the document declared are kept
+                // instead of being replaced by an empty option set.
+                let mut options = String::new();
+                if let Some(crate::project::ComposeMountSubtree::Tmpfs(tmpfs)) = &mount.subtree {
+                    let mut parts = Vec::new();
+                    if let Some(size) = tmpfs.size {
+                        parts.push(format!("size={size}"));
+                    }
+                    if let Some(mode) = tmpfs.mode {
+                        parts.push(format!("mode={mode}"));
+                    }
+                    options = parts.join(",");
+                }
+                values.tmpfs.insert(mount.target.clone(), options);
             }
             ComposeMountKind::Bind => {
                 let Some(source) = mount.source.as_deref() else {
@@ -1186,36 +1228,98 @@ fn mounts(
                         "$.services",
                     ));
                 };
-                values
-                    .binds
-                    .push(bind_entry(source, &mount.target, mount.read_only));
+                // Propagation and SELinux relabelling are mount *options* on the
+                // Engine's bind string. Dropping them silently changed how the
+                // host subtree was mounted, so they are carried.
+                let mut extra = Vec::new();
+                if let Some(crate::project::ComposeMountSubtree::Bind(bind)) = &mount.subtree {
+                    if let Some(selinux) = &bind.selinux {
+                        extra.push(selinux.as_str());
+                    }
+                    if let Some(propagation) = &bind.propagation {
+                        extra.push(propagation.as_str());
+                    }
+                }
+                values.binds.push(bind_entry(
+                    source,
+                    &mount.target,
+                    mount.read_only,
+                    &extra,
+                    service_name,
+                )?);
             }
-            ComposeMountKind::Volume => match mount.source.as_deref() {
-                None => values.binds.push(mount.target.clone()),
-                Some(source) => {
-                    let Some(resource) = project.volumes.get(source) else {
+            ComposeMountKind::Volume => {
+                // A volume's `nocopy` and `subpath` have no spelling in the
+                // Engine's bind-string mount, and inventing one would silently
+                // change which bytes the container sees. Refusing names the knob.
+                if let Some(crate::project::ComposeMountSubtree::Volume(volume)) = &mount.subtree
+                    && (volume.nocopy.is_some() || volume.subpath.is_some())
+                {
+                    return Err(runtime_error(
+                        "compose_mount_option_unsupported",
+                        format!(
+                            "service '{service_name}' mounts a volume with 'nocopy' or 'subpath'; \
+                             neither can be expressed in a bind-string mount"
+                        ),
+                        "$.services",
+                    ));
+                }
+                match mount.source.as_deref() {
+                    // An anonymous volume is addressed by its target alone. A
+                    // read-only anonymous volume has no spelling here: `target:ro`
+                    // would be read as a source and a target, which is a
+                    // different mount.
+                    None if mount.read_only => {
                         return Err(runtime_error(
-                            "compose_undeclared_volume",
-                            format!("service '{service_name}' mounts undeclared volume '{source}'"),
-                            "$.volumes",
-                        ));
-                    };
-                    if resource.external {
-                        return Err(runtime_error(
-                            "compose_external_volume_not_attached",
+                            "compose_mount_option_unsupported",
                             format!(
-                                "service '{service_name}' mounts external volume '{source}'; \
-                                 the bounded create slice does not attach external volumes"
+                                "service '{service_name}' declares a read-only anonymous volume at \
+                                 '{}'; a bind-string mount cannot express it",
+                                mount.target
                             ),
-                            "$.volumes",
+                            "$.services",
                         ));
                     }
-                    let resolved = project.resource_name(source, false);
-                    values
-                        .binds
-                        .push(bind_entry(&resolved, &mount.target, mount.read_only));
+                    None => {
+                        validate_container_target(
+                            &mount.target,
+                            service_name,
+                            "volume",
+                            "$.volumes",
+                        )?;
+                        values.binds.push(mount.target.clone());
+                    }
+                    Some(source) => {
+                        let Some(resource) = project.volumes.get(source) else {
+                            return Err(runtime_error(
+                                "compose_undeclared_volume",
+                                format!(
+                                    "service '{service_name}' mounts undeclared volume '{source}'"
+                                ),
+                                "$.volumes",
+                            ));
+                        };
+                        if resource.external {
+                            return Err(runtime_error(
+                                "compose_external_volume_not_attached",
+                                format!(
+                                    "service '{service_name}' mounts external volume '{source}'; \
+                                     the bounded create slice does not attach external volumes"
+                                ),
+                                "$.volumes",
+                            ));
+                        }
+                        let resolved = project.resource_name(source, false);
+                        values.binds.push(bind_entry(
+                            &resolved,
+                            &mount.target,
+                            mount.read_only,
+                            &[],
+                            service_name,
+                        )?);
+                    }
                 }
-            },
+            }
         }
     }
     Ok(values)
@@ -1237,12 +1341,74 @@ fn secret_target(target: Option<&str>, source: &str) -> String {
     format!("/run/secrets/{name}")
 }
 
-fn bind_entry(source: &str, target: &str, read_only: bool) -> String {
-    if read_only {
-        format!("{source}:{target}:ro")
-    } else {
-        format!("{source}:{target}")
+/// Builds one `source:target[:option,...]` bind string.
+///
+/// `:` separates the three fields in the Engine's spelling, so neither a source
+/// nor a target may contain one: `C:\\data:/data` or `name:with:colon` would
+/// be read as three fields and silently name a different mount. A backslash,
+/// NUL, or control character is refused for the same reason — it either renames
+/// the path on another platform or is a delimiter in a request field.
+fn bind_entry(
+    source: &str,
+    target: &str,
+    read_only: bool,
+    extra_options: &[&str],
+    service_name: &str,
+) -> Result<String, ComposeError> {
+    validate_container_target(target, service_name, "mount", "$.volumes")?;
+    if source.is_empty() {
+        return Err(runtime_error(
+            "compose_invalid_mount",
+            format!("service '{service_name}' has a mount with an empty source"),
+            "$.services",
+        ));
     }
+    if let Some(character) = source
+        .chars()
+        .find(|character| *character == ':' || *character == '\\' || character.is_control())
+    {
+        return Err(runtime_error(
+            "compose_invalid_mount",
+            format!(
+                "service '{service_name}' has a mount source containing the unsupported \
+                 character {character:?}"
+            ),
+            "$.services",
+        ));
+    }
+    let mut options: Vec<&str> = Vec::new();
+    if read_only {
+        options.push("ro");
+    }
+    options.extend(extra_options.iter().copied());
+    if options.is_empty() {
+        Ok(format!("{source}:{target}"))
+    } else {
+        Ok(format!("{source}:{target}:{}", options.join(",")))
+    }
+}
+
+/// Rejects a container path that cannot be expressed as one request field.
+fn validate_container_target(
+    target: &str,
+    service_name: &str,
+    kind: &str,
+    field: &str,
+) -> Result<(), ComposeError> {
+    if target.trim().is_empty()
+        || target.contains(['\\', ':'])
+        || target.chars().any(char::is_control)
+    {
+        return Err(runtime_error(
+            "compose_invalid_mount",
+            format!(
+                "service '{service_name}' has a {kind} target containing a delimiter or control \
+                 character"
+            ),
+            field,
+        ));
+    }
+    Ok(())
 }
 
 fn runtime_error(code: &str, message: String, path: &str) -> ComposeError {
@@ -1271,11 +1437,9 @@ mod tests {
         let project = project(source);
         let plan = ComposePlanner::create(
             &project,
-            ComposePlanOptions {
-                policy: ComposePlanPolicy::permissive(),
-                ..ComposePlanOptions::default()
-            }
-            .with_default_network(true),
+            ComposePlanOptions::default()
+                .with_policy(ComposePlanPolicy::permissive())
+                .with_default_network(true),
         )
         .expect("plan");
         ComposeRuntime::bind(&project, &plan)
@@ -1379,7 +1543,10 @@ mod tests {
             container.exposed_ports(),
             ["80/tcp".to_owned(), "90/udp".to_owned()]
         );
-        assert_eq!(container.published_ports().len(), 1);
+        // Both entries come from `ports:`, so both ask for a host publication:
+        // `8080:80` fixes the host port and `90/udp` asks the daemon for one.
+        // Neither is `expose:`, which publishes nothing.
+        assert_eq!(container.published_ports().len(), 2);
         assert_eq!(container.binds, ["demo_data:/data:ro".to_owned()]);
         assert_eq!(container.tmpfs.keys().collect::<Vec<_>>(), vec!["/scratch"]);
     }
@@ -1399,10 +1566,7 @@ mod tests {
         project.services.insert("app".to_owned(), service);
         let plan = ComposePlanner::create(
             &project,
-            ComposePlanOptions {
-                policy: ComposePlanPolicy::permissive(),
-                ..ComposePlanOptions::default()
-            },
+            ComposePlanOptions::default().with_policy(ComposePlanPolicy::permissive()),
         )
         .expect("plan");
         let error = ComposeRuntime::bind(&project, &plan).expect_err("bind without source");
@@ -1414,10 +1578,7 @@ mod tests {
         let project = project("name: demo\nservices:\n  app:\n    image: alpine\n");
         let plan = ComposePlanner::create(
             &project,
-            ComposePlanOptions {
-                policy: ComposePlanPolicy::permissive(),
-                ..ComposePlanOptions::default()
-            },
+            ComposePlanOptions::default().with_policy(ComposePlanPolicy::permissive()),
         )
         .expect("plan");
         let error = ComposeRuntime::bind(&project, &plan).expect_err("missing default network");

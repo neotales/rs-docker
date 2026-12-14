@@ -15,10 +15,7 @@ fn project() -> ComposeProject {
     ComposeProject::parse_sources(
         &[(SOURCE, "lifecycle-plan.yaml")],
         &InterpolationValues::new(),
-        ComposeProjectOptions {
-            merge: MergePolicy::LastWins,
-            ..ComposeProjectOptions::default()
-        },
+        ComposeProjectOptions::default().with_merge(MergePolicy::LastWins),
     )
     .expect("lifecycle fixture")
 }

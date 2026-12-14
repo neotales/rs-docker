@@ -18,10 +18,7 @@ fn load(source: &str) -> ComposeProject {
         source,
         "compose.yaml",
         &InterpolationValues::new(),
-        ComposeProjectOptions {
-            profiles: ["*".to_owned()].into_iter().collect(),
-            ..ComposeProjectOptions::default()
-        },
+        ComposeProjectOptions::default().with_profiles(["*".to_owned()]),
     )
     .expect("the document loads")
 }
@@ -960,17 +957,18 @@ fn the_implicit_network_appears_only_when_a_service_is_attached_to_it() {
     );
 }
 
-/// Gap 7 — a value that looks like a credential is replaced, and that is a
-/// deliberate policy rather than a parity gap.
+/// Gap 7 — the secret-safe projection redacts environment values by *role*.
 ///
-/// `docker compose config` prints the value. Printing it here too would put a
-/// token in a rendered document, a digest, a log line, and anything that stores
-/// the output, which is the opposite of what a `<redacted>` is for. So the
-/// divergence is kept, on purpose, and this test says so rather than leaving the
-/// next reader to decide whether it is a bug.
+/// `docker compose config` prints the value, and the YAML printer here keeps
+/// that parity: it exists to be diffed against the CLI. The JSON projection
+/// (`ComposeConfigRenderer::render`, which is what a plan's `config_json` and
+/// configuration digest are built from) is the secret-safe artifact, and there
+/// every environment value is `<redacted>` — by field role, not by a key-name
+/// heuristic, which used to miss names it did not know and redact names that
+/// were not secrets.
 #[test]
-fn a_credential_shaped_environment_value_is_redacted_on_purpose() {
-    let rendered = compose(concat!(
+fn environment_values_are_redacted_by_role_in_the_secret_safe_projection() {
+    let project = load(concat!(
         "name: gaps\n",
         "services:\n",
         "  a:\n",
@@ -979,7 +977,11 @@ fn a_credential_shaped_environment_value_is_redacted_on_purpose() {
         "      API_TOKEN: super-secret-value\n",
         "      PLAIN: value\n",
     ));
-    assert!(rendered.contains("API_TOKEN: <redacted>"), "{rendered}");
-    assert!(!rendered.contains("super-secret-value"), "{rendered}");
-    assert!(rendered.contains("PLAIN: value"), "{rendered}");
+    let yaml = ComposeConfigRenderer::render_yaml(&project);
+    assert!(yaml.contains("API_TOKEN: super-secret-value"), "{yaml}");
+
+    let json = ComposeConfigRenderer::render(&project);
+    assert!(json.contains("\"API_TOKEN\": \"<redacted>\""), "{json}");
+    assert!(json.contains("\"PLAIN\": \"<redacted>\""), "{json}");
+    assert!(!json.contains("super-secret-value"), "{json}");
 }

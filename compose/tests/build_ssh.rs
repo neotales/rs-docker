@@ -76,10 +76,7 @@ fn ssh_entries_merge_across_files_in_declaration_order() {
     let project = ComposeProject::parse_sources(
         &[(base, "base.yaml"), (over, "over.yaml")],
         &InterpolationValues::new(),
-        ComposeProjectOptions {
-            merge: MergePolicy::MergeServices,
-            ..ComposeProjectOptions::default()
-        },
+        ComposeProjectOptions::default().with_merge(MergePolicy::MergeServices),
     )
     .expect("merged project");
     assert_eq!(

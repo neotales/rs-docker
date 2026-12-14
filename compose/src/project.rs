@@ -384,6 +384,7 @@ pub struct ComposeBuildSecret {
 /// [`ComposeBuild::ssh`], so a caller can apply them rather than refuse them.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ComposeBuildKitField {
     /// `build.secrets`.
     Secrets,
@@ -402,17 +403,21 @@ pub enum ComposeBuildKitField {
 }
 
 impl ComposeBuildKitField {
-    /// Returns every BuildKit-only field with its Compose key.
+    /// Every BuildKit-only field.
+    ///
+    /// A slice rather than a fixed-length array: the set is a property of the
+    /// Compose schema and grows, and a caller that matches on the length would be
+    /// broken by a field it does not handle anyway.
     #[must_use]
-    pub const fn all() -> [(&'static str, Self); 7] {
-        [
-            ("secrets", Self::Secrets),
-            ("cache_to", Self::CacheTo),
-            ("outputs", Self::Outputs),
-            ("additional_contexts", Self::AdditionalContexts),
-            ("frontend", Self::Frontend),
-            ("isolation", Self::Isolation),
-            ("platforms", Self::Platforms),
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Secrets,
+            Self::CacheTo,
+            Self::Outputs,
+            Self::AdditionalContexts,
+            Self::Frontend,
+            Self::Isolation,
+            Self::Platforms,
         ]
     }
 
@@ -1399,21 +1404,13 @@ impl ComposeProject {
         values: &InterpolationValues,
         options: ComposeProjectOptions,
     ) -> Result<Self, ComposeError> {
-        if source.len() > MAX_COMPOSE_SOURCE_BYTES {
-            return Err(compose_error(
-                "compose_source_too_large",
-                format!("Compose source exceeds the {MAX_COMPOSE_SOURCE_BYTES}-byte limit"),
-                Some(path),
-                "$",
-            ));
-        }
-        let mut project = parse_source(source, path, values, &options)?.finish(path)?;
-        apply_profiles(&mut project, &options)?;
-        if let Some(name) = options.project_name {
-            project.name = name;
-        }
-        validate_project(&project, path)?;
-        Ok(project)
+        // One pipeline, not two. `parse_yaml` used to build a project directly
+        // and skip `resolve_env_files`, so a single-file document declaring
+        // `env_file` loaded without its file while the same document passed to
+        // `parse_sources` did not. Both now run the multi-source path with one
+        // source, which is where env/label files, profiles, selection, and the
+        // final validation live.
+        Self::parse_sources_inner(&[(source, path)], values, options, None)
     }
 
     /// Parses one source using the same bounded lifecycle loader.
@@ -1557,6 +1554,14 @@ impl ComposeProject {
                 "$",
             )
         })?;
+        // A single source names itself; a merged document names no one file, so
+        // it is labelled as merged rather than sending a reader to an input that
+        // does not contain the offending service.
+        let root_label = if sources.len() == 1 {
+            sources[0].1.as_ref()
+        } else {
+            "<merged>"
+        };
         let mut project = project.finish(sources[0].1.as_ref())?;
         // Profile selection runs on the merged document, not on each source: an
         // override that adds `profiles` gates a service the base file left
@@ -1569,7 +1574,7 @@ impl ComposeProject {
         // The merged document has no single source file, so it is labelled as
         // such. Naming one of the inputs would send a reader to a file that
         // does not contain the offending service.
-        validate_project(&project, "<merged>")?;
+        validate_project(&project, root_label)?;
         Ok(project)
     }
 
@@ -1640,15 +1645,37 @@ impl ComposeProject {
 
     /// Returns whether any service implicitly or explicitly uses the default
     /// project network.
+    ///
+    /// A service with `network_mode:` is attached to whatever that mode names —
+    /// the host, another container, or no namespace — and never to the project
+    /// network, so it does not make the network exist.
     #[must_use]
     pub fn uses_default_network(&self) -> bool {
         self.services.values().any(|service| {
+            if service.network_mode.is_some() {
+                return false;
+            }
             service
                 .networks
                 .iter()
                 .any(|network| network.name == crate::COMPOSE_DEFAULT_NETWORK_KEY)
                 || service.networks.is_empty()
         })
+    }
+
+    /// Returns whether this project owns an implicit `<project>_default` network.
+    ///
+    /// The network exists when a service uses it and the document has not turned
+    /// the same key into an external network — an external resource belongs to
+    /// another project, so creating it under this project's ownership would
+    /// adopt something the project does not own.
+    #[must_use]
+    pub fn manages_default_network(&self) -> bool {
+        self.uses_default_network()
+            && !self
+                .networks
+                .get(crate::COMPOSE_DEFAULT_NETWORK_KEY)
+                .is_some_and(|resource| resource.external)
     }
 
     /// Returns a service in deterministic project order.
@@ -1833,7 +1860,12 @@ impl ComposeProject {
 }
 
 /// Options for the normalized project loader.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `#[non_exhaustive]`: the `with_*` builders below are the stable way to set a
+/// field, so a new policy switch does not become a semver break for a caller
+/// that constructs this value.
+#[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ComposeProjectOptions {
     /// Optional caller-selected project name override.
     ///
@@ -1880,6 +1912,112 @@ pub struct ComposeProjectOptions {
     pub env_files: BTreeMap<String, String>,
 }
 
+/// Metadata-only `Debug`: `env_files` holds the caller's file contents, which
+/// are frequently the secret an `env_file` exists to supply.
+impl std::fmt::Debug for ComposeProjectOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeProjectOptions")
+            .field("project_name", &self.project_name)
+            .field("default_project_name", &self.default_project_name)
+            .field("services", &self.services)
+            .field("profiles", &self.profiles)
+            .field("validation", &self.validation)
+            .field("interpolation", &self.interpolation)
+            .field("merge", &self.merge)
+            .field("env_file", &self.env_file)
+            .field("env_files", &self.env_files.len())
+            .finish()
+    }
+}
+
+impl ComposeProjectOptions {
+    /// Creates the default loader options.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns these options with an explicit project-name override.
+    #[must_use]
+    pub fn with_project_name(mut self, name: impl Into<String>) -> Self {
+        self.project_name = Some(name.into());
+        self
+    }
+
+    /// Returns these options with the name to use when the document declares none.
+    #[must_use]
+    pub fn with_default_project_name(mut self, name: impl Into<String>) -> Self {
+        self.default_project_name = Some(name.into());
+        self
+    }
+
+    /// Returns these options with an explicit service selection.
+    #[must_use]
+    pub fn with_services<I, S>(mut self, services: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.services = services.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Returns these options with the active profile set.
+    #[must_use]
+    pub fn with_profiles<I, S>(mut self, profiles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.profiles = profiles.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Returns these options with a different unknown-field policy.
+    #[must_use]
+    pub const fn with_validation(mut self, validation: ComposeValidationMode) -> Self {
+        self.validation = validation;
+        self
+    }
+
+    /// Returns these options with a different interpolation policy.
+    #[must_use]
+    pub const fn with_interpolation(mut self, interpolation: InterpolationPolicy) -> Self {
+        self.interpolation = interpolation;
+        self
+    }
+
+    /// Returns these options with a different multi-source merge policy.
+    #[must_use]
+    pub const fn with_merge(mut self, merge: MergePolicy) -> Self {
+        self.merge = merge;
+        self
+    }
+
+    /// Returns these options with a different `env_file`/`label_file` policy.
+    #[must_use]
+    pub const fn with_env_file_policy(mut self, env_file: EnvFilePolicy) -> Self {
+        self.env_file = env_file;
+        self
+    }
+
+    /// Returns these options with caller-supplied `env_file` contents.
+    #[must_use]
+    pub fn with_env_files<K, V, I>(mut self, files: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.env_files = files
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+        self
+    }
+}
+
 impl Default for ComposeProjectOptions {
     fn default() -> Self {
         Self {
@@ -1916,6 +2054,10 @@ impl Origin {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
+        // A relative directory is made absolute against the process working
+        // directory *only* so two source paths can be compared for rebasing.
+        // It never authorizes a read: every document-directed read still goes
+        // through the caller's resolver or its supplied-contents map.
         let absolute = if directory.has_root() {
             directory.to_path_buf()
         } else {
@@ -2102,6 +2244,10 @@ struct PendingProject {
     services: BTreeMap<String, PendingService>,
     configs: BTreeMap<String, Located<ComposeProjectConfig>>,
     secrets: BTreeMap<String, Located<ComposeProjectSecret>>,
+    /// The `name:` this source *declared*, as distinct from the fallback derived
+    /// from its path. Only an explicit name may overwrite another source's name,
+    /// so an unnamed override cannot clobber the base's `name:`.
+    explicit_name: Option<String>,
 }
 
 fn validate_include_pending(
@@ -2135,6 +2281,102 @@ fn validate_include_pending(
         }
     }
     Ok(())
+}
+
+// Rejects two included files that define the same name differently.
+fn check_included_conflicts<V: PartialEq>(
+    left: &BTreeMap<String, V>,
+    right: &BTreeMap<String, V>,
+    namespace: &str,
+    source: &str,
+) -> Result<(), ComposeError> {
+    for (name, value) in right {
+        if let Some(existing) = left.get(name)
+            && existing != value
+        {
+            return Err(compose_error(
+                "compose_include_conflict",
+                format!(
+                    "included files define {namespace} '{name}' differently; include paths must \
+                     agree on a shared definition"
+                ),
+                Some(source),
+                &format!("$.{namespace}.{name}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Merges two files of one long-form `include.path` list into one project.
+///
+/// A `path` list is one included project, not several first-wins projects: the
+/// files layer over each other the way the outer documents do, and two files
+/// that define the same service or resource *differently* are a conflict the
+/// caller has to see. Identical duplicate definitions are just the same
+/// declaration written twice and are collapsed.
+fn merge_included_projects(
+    mut left: PendingProject,
+    right: PendingProject,
+    source: &str,
+) -> Result<PendingProject, ComposeError> {
+    validate_include_pending(&left, &right, source)?;
+    // Services layer: the first entry that declares a name wins, matching the
+    // precedence the parent has over its includes. Only a *resource* definition
+    // has to agree, because a network is one engine object and two spellings of
+    // it cannot be honored at once.
+    check_included_conflicts(
+        &left.project.networks,
+        &right.project.networks,
+        "networks",
+        source,
+    )?;
+    check_included_conflicts(
+        &left.project.volumes,
+        &right.project.volumes,
+        "volumes",
+        source,
+    )?;
+    check_included_conflicts(
+        &left.project.configs,
+        &right.project.configs,
+        "configs",
+        source,
+    )?;
+    check_included_conflicts(
+        &left.project.secrets,
+        &right.project.secrets,
+        "secrets",
+        source,
+    )?;
+    for (key, value) in right.services {
+        left.services.entry(key).or_insert(value);
+    }
+    for (key, value) in right.project.services {
+        left.project.services.entry(key).or_insert(value);
+    }
+    for (key, value) in right.project.networks {
+        left.project.networks.entry(key).or_insert(value);
+    }
+    for (key, value) in right.project.volumes {
+        left.project.volumes.entry(key).or_insert(value);
+    }
+    for (key, value) in right.project.configs {
+        left.project.configs.entry(key).or_insert(value);
+    }
+    for (key, value) in right.project.secrets {
+        left.project.secrets.entry(key).or_insert(value);
+    }
+    for (key, value) in right.configs {
+        left.configs.entry(key).or_insert(value);
+    }
+    for (key, value) in right.secrets {
+        left.secrets.entry(key).or_insert(value);
+    }
+    if left.explicit_name.is_none() {
+        left.explicit_name = right.explicit_name;
+    }
+    Ok(left)
 }
 
 // This seam does not perform any reads or authorize host paths.
@@ -2357,15 +2599,6 @@ fn rebase(value: &mut String, origin: &Origin, root: &Origin) -> Result<(), Comp
     Ok(())
 }
 
-fn parse_source(
-    source: &str,
-    path: &str,
-    values: &InterpolationValues,
-    options: &ComposeProjectOptions,
-) -> Result<PendingProject, ComposeError> {
-    parse_source_with_resolver(source, path, values, options, None)
-}
-
 fn parse_source_with_resolver(
     source: &str,
     path: &str,
@@ -2403,12 +2636,20 @@ fn parse_source_with_processing(
         version: None,
         ..ComposeProject::default()
     };
+    // Kept apart from `project.name`: an unnamed source still needs a name for
+    // engine resource naming, but that derived fallback must never replace an
+    // explicit `name:` in another source.
+    let mut explicit_name = None;
 
     let mut pending_services = BTreeMap::new();
     for (key, value) in root {
         let key = scalar_key(key, path, "$")?;
         match key.as_str() {
-            "name" => project.name = scalar(value, path, "$.name")?,
+            "name" => {
+                let name = scalar(value, path, "$.name")?;
+                project.name.clone_from(&name);
+                explicit_name = Some(name);
+            }
             "version" => {
                 // Compose's obsolete version field selects no schema, but
                 // `stack config` echoes it because Docker's does.
@@ -2477,7 +2718,7 @@ fn parse_source_with_processing(
                     "compose_unknown_field",
                     format!("top-level field '{key}' is outside the supported Compose model"),
                     Some(path),
-                    "$.{key}",
+                    &format!("$.{key}"),
                 ));
             }
         }
@@ -2491,9 +2732,6 @@ fn parse_source_with_processing(
         .iter()
         .map(|(name, pending)| (name.clone(), pending.service.clone()))
         .collect();
-    if !processing_deferred {
-        project.dependency_order = dependency_order(&project.services)?;
-    }
     let mut origin = Origin::new(path)?;
     if let Some(directory) = &directory_override {
         origin.directory.clone_from(directory);
@@ -2529,6 +2767,7 @@ fn parse_source_with_processing(
         services: pending_services,
         configs,
         secrets,
+        explicit_name,
     };
     if let (Some(include), Some(traversal)) = (include, traversal) {
         let entries: Vec<&Value> = match include {
@@ -2671,6 +2910,12 @@ fn parse_source_with_processing(
                     Value::Sequence(paths) => paths.iter().collect(),
                     _ => vec![entry],
                 };
+                // Every file a single `path:` list names is one included project,
+                // so they are merged with each other first and the result is
+                // assembled into the parent once. Assembling them one by one made
+                // the first file win every shared name and silently discarded the
+                // conflict a reader needs to see.
+                let mut group: Option<Box<PendingProject>> = None;
                 for (path_index, entry) in paths.into_iter().enumerate() {
                     let location = format!("$.include[{entry_index}].path[{path_index}]");
                     let reference =
@@ -2738,6 +2983,15 @@ fn parse_source_with_processing(
                             &location,
                         ));
                     }
+                    // Check the aggregate size of what the resolver returned
+                    // *before* any of it is copied or parsed: a glob can name
+                    // hundreds of files, and charging one at a time let the
+                    // budget be exceeded while the oversized set was already in
+                    // memory.
+                    let pending_bytes = files.iter().try_fold(0_usize, |total, file| {
+                        total.checked_add(file.contents.len())
+                    });
+                    traversal.precheck_include_copy(pending_bytes, path)?;
                     for file in files {
                         // The resolver bounds reads; the loader bounds work derived from them.
                         if is_glob {
@@ -2807,8 +3061,16 @@ fn parse_source_with_processing(
                             )
                         })?;
                         traversal.charge_include_copy(overhead, path)?;
-                        pending = assemble_included_project(pending, child, path)?;
+                        group = Some(match group {
+                            None => Box::new(child),
+                            Some(previous) => {
+                                Box::new(merge_included_projects(*previous, child, path)?)
+                            }
+                        });
                     }
+                }
+                if let Some(group) = group {
+                    pending = assemble_included_project(pending, *group, path)?;
                 }
             }
             Ok(pending)
@@ -2818,13 +3080,19 @@ fn parse_source_with_processing(
         }
         pending = result?;
         if !defer_project_processing {
-            add_volumes_from_dependencies(&mut pending.project.services, path)?;
+            add_volumes_from_dependencies(
+                &mut pending.project.services,
+                path,
+                !defer_project_processing,
+            )?;
             for (name, service) in &pending.project.services {
                 if let Some(item) = pending.services.get_mut(name) {
                     item.service = service.clone();
                 }
             }
-            pending.project.dependency_order = dependency_order(&pending.project.services)?;
+            // The order is computed once, after every selected document is
+            // merged. Computing it per source rejected an override's
+            // `depends_on` onto a service that only the base file declared.
         }
     }
     Ok(pending)
@@ -2922,6 +3190,29 @@ impl<'a> ExtendsTraversal<'a> {
         Ok(())
     }
 
+    /// Rejects a copy that would exceed the budget, without accounting for it.
+    ///
+    /// Used where a resolver hands back a whole glob at once: the bytes are
+    /// already read, but nothing derived from them has been materialized yet.
+    fn precheck_include_copy(
+        &self,
+        bytes: Option<usize>,
+        source: &str,
+    ) -> Result<(), ComposeError> {
+        let within_budget = bytes
+            .and_then(|bytes| self.include_copy_bytes.checked_add(bytes))
+            .is_some_and(|total| total <= self.include_copy_limit);
+        if within_budget {
+            return Ok(());
+        }
+        Err(compose_error(
+            "compose_load_limit",
+            "include materialized-copy limit exceeded",
+            Some(source),
+            "$.include",
+        ))
+    }
+
     fn charge_include_copy(&mut self, bytes: usize, source: &str) -> Result<(), ComposeError> {
         self.include_copy_bytes = self
             .include_copy_bytes
@@ -2939,7 +3230,7 @@ impl<'a> ExtendsTraversal<'a> {
     }
 
     fn resolve_env_files(
-        &self,
+        &mut self,
         project: &mut PendingProject,
         source: &str,
     ) -> Result<(), ComposeError> {
@@ -2976,10 +3267,17 @@ impl<'a> ExtendsTraversal<'a> {
                         .parent()
                         .unwrap_or(std::path::Path::new("."));
                     let key = resolve_against(directory, &entry.value);
-                    let contents = if let Some(contents) = self.options.env_files.get(&key) {
-                        contents.clone()
+                    let supplied = self
+                        .options
+                        .env_files
+                        .iter()
+                        .map(|(key, contents)| (normalize_lookup_key(key), contents.as_str()))
+                        .collect::<BTreeMap<String, &str>>();
+                    let (contents, identity) = if let Some(contents) = supplied.get(key.as_str()) {
+                        ((*contents).to_owned(), key.clone())
                     } else {
-                        self.resolver
+                        let file = self
+                            .resolver
                             .read_auxiliary(&declaring, &entry.value)
                             .map_err(|_| {
                                 compose_error(
@@ -2988,9 +3286,27 @@ impl<'a> ExtendsTraversal<'a> {
                                     Some(source),
                                     &format!("$.services.{name}.{field}"),
                                 )
-                            })?
-                            .contents
+                            })?;
+                        (file.contents, file.path)
                     };
+                    // An auxiliary read is document-directed too, so it is
+                    // bounded and snapshotted exactly like an included file: an
+                    // `env_file` that grew between two reads is as ambiguous as
+                    // an include that did.
+                    self.precheck_include_copy(Some(contents.len()), source)?;
+                    self.remember(&identity, &contents, source, field)?;
+                    self.charge_include_copy(contents.len(), source)?;
+                    if contents.len() > crate::MAX_DOTENV_BYTES {
+                        return Err(compose_error(
+                            "compose_dotenv_too_large",
+                            format!(
+                                "dotenv source exceeds the {}-byte limit",
+                                crate::MAX_DOTENV_BYTES
+                            ),
+                            Some(source),
+                            &format!("$.services.{name}.{field}"),
+                        ));
+                    }
                     loaded.extend(
                         parse_env_file(&contents, &key, &format!("$.services.{name}.{field}"))
                             .map_err(|error| {
@@ -3096,7 +3412,7 @@ impl<'a> ExtendsTraversal<'a> {
             .map(|(name, pending)| (name.clone(), pending.service.clone()))
             .collect();
         if !defer_project_processing {
-            add_volumes_from_dependencies(&mut services, path)?;
+            add_volumes_from_dependencies(&mut services, path, !defer_project_processing)?;
         }
         for (name, service) in services {
             result.get_mut(&name).expect("same keys").service = service;
@@ -3540,7 +3856,8 @@ fn parse_named_service(
                     )?;
                 }
                 "deploy" => {
-                    let deploy = parse_deploy(value, path, &service_path)?;
+                    let deploy =
+                        parse_deploy(value, path, &service_path, values, options.interpolation)?;
                     if let Some(count) = deploy.replicas {
                         deploy_replicas = Some(count);
                     }
@@ -3660,10 +3977,22 @@ fn parse_named_service(
                     parsed.privileged = parse_bool(value, path, &service_path, "privileged")?;
                 }
                 "restart" => {
-                    parsed.restart = Some(parse_restart(value, path, &service_path, values)?);
+                    parsed.restart = Some(parse_restart(
+                        value,
+                        path,
+                        &service_path,
+                        values,
+                        options.interpolation,
+                    )?);
                 }
                 "healthcheck" => {
-                    parsed.healthcheck = Some(parse_healthcheck(value, path, &service_path)?);
+                    parsed.healthcheck = Some(parse_healthcheck(
+                        value,
+                        path,
+                        &service_path,
+                        values,
+                        options.interpolation,
+                    )?);
                 }
                 "expose" => {
                     parsed.expose = parse_port_list(
@@ -3675,8 +4004,13 @@ fn parse_named_service(
                     )?;
                 }
                 "extra_hosts" => {
-                    parsed.extra_hosts =
-                        parse_extra_hosts(value, path, &format!("{service_path}.extra_hosts"))?;
+                    parsed.extra_hosts = parse_extra_hosts(
+                        value,
+                        path,
+                        &format!("{service_path}.extra_hosts"),
+                        values,
+                        options.interpolation,
+                    )?;
                 }
                 "cap_add" => {
                     parsed.cap_add = parse_path_list(
@@ -3704,7 +4038,13 @@ fn parse_named_service(
                 }
                 "stop_grace_period" => {
                     parsed.stop_grace_period = Some(parse_duration_nanos(
-                        &scalar(value, path, &format!("{service_path}.stop_grace_period"))?,
+                        &resolved_scalar(
+                            value,
+                            path,
+                            &format!("{service_path}.stop_grace_period"),
+                            values,
+                            options.interpolation,
+                        )?,
                         &format!("{service_path}.stop_grace_period"),
                         path,
                     )?);
@@ -3728,11 +4068,23 @@ fn parse_named_service(
                     )?);
                 }
                 "logging" => {
-                    parsed.logging = Some(parse_logging(value, path, &service_path)?);
+                    parsed.logging = Some(parse_logging(
+                        value,
+                        path,
+                        &service_path,
+                        values,
+                        options.interpolation,
+                    )?);
                 }
                 "shm_size" => {
                     parsed.shm_size = Some(parse_size_bytes(
-                        &scalar(value, path, &format!("{service_path}.shm_size"))?,
+                        &resolved_scalar(
+                            value,
+                            path,
+                            &format!("{service_path}.shm_size"),
+                            values,
+                            options.interpolation,
+                        )?,
                         &format!("{service_path}.shm_size"),
                         path,
                     )?);
@@ -3774,15 +4126,22 @@ fn parse_named_service(
                     )?;
                 }
                 "sysctls" => {
-                    parsed.sysctls = string_map_without_interpolation(
+                    parsed.sysctls = string_map_values_interpolated(
                         value,
                         path,
                         &format!("{service_path}.sysctls"),
+                        values,
+                        options.interpolation,
                     )?;
                 }
                 "ulimits" => {
-                    parsed.ulimits =
-                        parse_ulimits(value, path, &format!("{service_path}.ulimits"))?;
+                    parsed.ulimits = parse_ulimits(
+                        value,
+                        path,
+                        &format!("{service_path}.ulimits"),
+                        values,
+                        options.interpolation,
+                    )?;
                 }
                 "security_opt" => {
                     parsed.security_opt = parse_path_list(
@@ -3794,24 +4153,48 @@ fn parse_named_service(
                     )?;
                 }
                 "isolation" => {
-                    parsed.isolation =
-                        Some(scalar(value, path, &format!("{service_path}.isolation"))?);
+                    parsed.isolation = Some(resolved_scalar(
+                        value,
+                        path,
+                        &format!("{service_path}.isolation"),
+                        values,
+                        options.interpolation,
+                    )?);
                 }
                 "runtime" => {
-                    parsed.runtime = Some(scalar(value, path, &format!("{service_path}.runtime"))?);
+                    parsed.runtime = Some(resolved_scalar(
+                        value,
+                        path,
+                        &format!("{service_path}.runtime"),
+                        values,
+                        options.interpolation,
+                    )?);
                 }
                 "pid" => {
-                    parsed.pid = Some(scalar(value, path, &format!("{service_path}.pid"))?);
+                    parsed.pid = Some(resolved_scalar(
+                        value,
+                        path,
+                        &format!("{service_path}.pid"),
+                        values,
+                        options.interpolation,
+                    )?);
                 }
                 "userns_mode" => {
-                    parsed.userns_mode =
-                        Some(scalar(value, path, &format!("{service_path}.userns_mode"))?);
+                    parsed.userns_mode = Some(resolved_scalar(
+                        value,
+                        path,
+                        &format!("{service_path}.userns_mode"),
+                        values,
+                        options.interpolation,
+                    )?);
                 }
                 "annotations" => {
-                    parsed.annotations = string_map_without_interpolation(
+                    parsed.annotations = string_map_values_interpolated(
                         value,
                         path,
                         &format!("{service_path}.annotations"),
+                        values,
+                        options.interpolation,
                     )?;
                 }
                 "network_mode" => {
@@ -3948,7 +4331,13 @@ fn parse_named_service(
                     )?);
                 }
                 "blkio_config" => {
-                    parsed.blkio_config = Some(parse_blkio_config(value, path, &service_path)?);
+                    parsed.blkio_config = Some(parse_blkio_config(
+                        value,
+                        path,
+                        &service_path,
+                        values,
+                        options.interpolation,
+                    )?);
                 }
                 "cgroup_parent" => {
                     parsed.cgroup_parent = optional_scalar(resolved_scalar(
@@ -3960,8 +4349,13 @@ fn parse_named_service(
                     )?);
                 }
                 "credential_spec" => {
-                    parsed.credential_spec =
-                        Some(parse_credential_spec(value, path, &service_path)?);
+                    parsed.credential_spec = Some(parse_credential_spec(
+                        value,
+                        path,
+                        &service_path,
+                        values,
+                        options.interpolation,
+                    )?);
                 }
                 "device_cgroup_rules" => {
                     parsed.device_cgroup_rules = parse_path_list(
@@ -4022,8 +4416,13 @@ fn parse_named_service(
                     )?);
                 }
                 "storage_opt" => {
-                    parsed.storage_opt =
-                        mapping_string_map(value, path, &format!("{service_path}.storage_opt"))?;
+                    parsed.storage_opt = mapping_values_interpolated(
+                        value,
+                        path,
+                        &format!("{service_path}.storage_opt"),
+                        values,
+                        options.interpolation,
+                    )?;
                 }
                 // `extends` is resolved rather than recorded: Docker does not
                 // render an `extends` key, it renders the fields it inherited, so
@@ -4143,7 +4542,7 @@ fn resolve_service_declarations(
         .map(|(name, pending)| (name.clone(), pending.service.clone()))
         .collect();
     if !defer_project_processing {
-        add_volumes_from_dependencies(&mut services, diagnostic.0)?;
+        add_volumes_from_dependencies(&mut services, diagnostic.0, !defer_project_processing)?;
     }
     for (name, service) in services {
         result.get_mut(&name).expect("same keys").service = service;
@@ -4167,6 +4566,7 @@ fn resolve_service_declarations(
 fn add_volumes_from_dependencies(
     services: &mut BTreeMap<String, ComposeProjectService>,
     path: &str,
+    strict: bool,
 ) -> Result<(), ComposeError> {
     let mut derived: BTreeMap<String, Vec<ComposeDependency>> = BTreeMap::new();
     for (name, service) in services.iter() {
@@ -4175,9 +4575,13 @@ fn add_volumes_from_dependencies(
                 continue;
             };
             if !services.contains_key(source) {
-                // Not this document's service. Compose's own answer for a name it
-                // cannot resolve is a dependency error, and leaving it out would
-                // let a document through that Compose refuses.
+                if !strict {
+                    // Not this document's service *yet*. A layer of a merge may
+                    // inherit from a service another file declares, so a
+                    // deferred (pre-merge) read records no edge and leaves the
+                    // required-dependency check to the merged project.
+                    continue;
+                }
                 return Err(compose_error(
                     "compose_unknown_dependency",
                     format!("service '{name}' inherits volumes from undeclared service '{source}'"),
@@ -4701,6 +5105,21 @@ fn parse_service_resource_references(
     for (item_path, item) in entries {
         let (source, target) = match item {
             Value::Mapping(details) => {
+                for key in details.keys() {
+                    let key = scalar_key(key, path, &item_path)?;
+                    if !matches!(key.as_str(), "source" | "target" | "uid" | "gid" | "mode")
+                        && !key.starts_with("x-")
+                    {
+                        return Err(compose_error(
+                            "compose_unsupported_field",
+                            format!(
+                                "service {kind} reference field '{key}' is outside the supported Compose model"
+                            ),
+                            Some(path),
+                            &format!("{item_path}.{key}"),
+                        ));
+                    }
+                }
                 let source = details
                     .get(Value::String("source".to_owned()))
                     .ok_or_else(|| {
@@ -4732,11 +5151,20 @@ fn parse_service_resource_references(
         if let Some(target) = &target
             && (target.trim().is_empty()
                 || (target.contains('/') && !target.starts_with('/'))
-                || target.split('/').any(|segment| segment == ".."))
+                || target.split('/').any(|segment| segment == "..")
+                // The target names a file inside the container, not a host path:
+                // a backslash, a NUL, a control character, or a colon either
+                // names something else on another platform or is a delimiter in
+                // the request field the caller will build from it. Refusing them
+                // here is the only place the document's text is still available.
+                || target.contains(['\\', ':'])
+                || target.chars().any(char::is_control))
         {
             return Err(compose_error(
                 "compose_invalid_resource_target",
-                format!("a service {kind} target must be a bare file name"),
+                format!(
+                    "a service {kind} target must be a bare file name without '\\', ':', or control characters"
+                ),
                 Some(path),
                 &item_path,
             ));
@@ -4794,21 +5222,14 @@ fn parse_environment(
 ) -> Result<BTreeMap<String, String>, ComposeError> {
     let environment_path = format!("{service_path}.environment");
     let mut result = BTreeMap::new();
-    let insert = |result: &mut BTreeMap<String, String>, key: String, value: String| {
-        result.insert(key, value);
-    };
     match value {
         Value::Mapping(mapping) => {
             reject_duplicate(mapping, path, &environment_path)?;
             for (key, value) in mapping {
+                // An environment mapping's key is a name, not a template.
+                // Interpolating it would let an injected value choose which
+                // variable a service reads, and Compose does not do it.
                 let key = scalar_key(key, path, &environment_path)?;
-                let resolved_key = resolved_text(
-                    &key,
-                    path,
-                    &format!("{environment_path}.key"),
-                    values,
-                    policy,
-                )?;
                 let resolved_value = match value {
                     Value::Null if policy.mode == crate::InterpolationMode::Disabled => {
                         return Err(compose_error(
@@ -4818,23 +5239,26 @@ fn parse_environment(
                             &environment_path,
                         ));
                     }
-                    Value::Null => values
-                        .get(&resolved_key)
-                        .map_or_else(
-                            || {
-                                if policy.missing == crate::MissingVariablePolicy::Error {
-                                    Err(compose_error(
-                                        "compose_missing_interpolation",
-                                        format!("required environment variable '{resolved_key}' is not injected"),
-                                        Some(path),
-                                        &environment_path,
-                                    ))
-                                } else {
-                                    Ok(String::new())
-                                }
-                            },
-                            |value| Ok(value.to_owned()),
-                        )?,
+                    Value::Null => values.get(&key).map_or_else(
+                        || {
+                            if policy.missing == crate::MissingVariablePolicy::Error {
+                                Err(compose_error(
+                                    "compose_missing_interpolation",
+                                    format!(
+                                        "required environment variable '{key}' is not injected"
+                                    ),
+                                    Some(path),
+                                    &environment_path,
+                                ))
+                            } else {
+                                Ok(String::new())
+                            }
+                        },
+                        |value| Ok(value.to_owned()),
+                    )?,
+                    // Exactly once. The value used to be resolved here and again
+                    // by the caller for the sequence spelling, which turned a
+                    // literal `${X}` written in a value into its expansion.
                     _ => resolved_scalar(
                         value,
                         path,
@@ -4843,14 +5267,16 @@ fn parse_environment(
                         policy,
                     )?,
                 };
-                validate_environment_name(&resolved_key, path, &environment_path)?;
-                insert(&mut result, resolved_key, resolved_value);
+                validate_environment_name(&key, path, &environment_path)?;
+                result.insert(key, resolved_value);
             }
         }
         Value::Sequence(sequence) => {
             for (index, item) in sequence.iter().enumerate() {
                 let item_path = format!("{environment_path}[{index}]");
-                let text = resolved_scalar(item, path, &item_path, values, policy)?;
+                // Split before interpolating: `KEY=${VALUE}` must interpolate
+                // the key and the value once each, not the joined text.
+                let text = scalar(item, path, &item_path)?;
                 let (key, value) = text
                     .split_once('=')
                     .map_or((text.as_str(), None), |(key, value)| (key, Some(value)));
@@ -4886,7 +5312,7 @@ fn parse_environment(
                     |value| resolved_text(value, path, &item_path, values, policy),
                 )?;
                 validate_environment_name(&key, path, &item_path)?;
-                insert(&mut result, key, value);
+                result.insert(key, value);
             }
         }
         _ => {
@@ -4909,6 +5335,10 @@ fn parse_argv(
     policy: InterpolationPolicy,
 ) -> Result<Vec<String>, ComposeError> {
     match value {
+        // An explicit `command: null` (or `command: ~`) clears the image's
+        // default argv. It is an empty vector with the field *declared*, which is
+        // what distinguishes it from a document that never mentioned `command`.
+        Value::Null => Ok(Vec::new()),
         Value::String(value) => {
             let value = resolved_text(value, path, field_path, values, policy)?;
             split_command(&value, path, field_path)
@@ -4950,6 +5380,30 @@ fn parse_ports(
         let port = match item {
             Value::Mapping(mapping) => {
                 reject_duplicate(mapping, path, &item_path)?;
+                for key in mapping.keys() {
+                    let key = scalar_key(key, path, &item_path)?;
+                    // `name` and `app_protocol` are Compose keys this model does
+                    // not carry; they are accepted and not applied. Anything else
+                    // is a misspelling and is refused.
+                    if !matches!(
+                        key.as_str(),
+                        "target"
+                            | "published"
+                            | "protocol"
+                            | "host_ip"
+                            | "mode"
+                            | "name"
+                            | "app_protocol"
+                    ) && !key.starts_with("x-")
+                    {
+                        return Err(compose_error(
+                            "compose_unsupported_field",
+                            format!("port field '{key}' is outside the supported Compose model"),
+                            Some(path),
+                            &format!("{item_path}.{key}"),
+                        ));
+                    }
+                }
                 let target = required_map_scalar(mapping, "target", path, &item_path)?;
                 let published = mapping
                     .get(Value::String("published".to_owned()))
@@ -5160,6 +5614,25 @@ fn parse_dependencies(
                 let (condition, required) = match condition {
                     Value::String(value) => (value.clone(), true),
                     Value::Mapping(details) => {
+                        // A strict boundary: every nested mapping this loader
+                        // reads accepts only the members Compose defines for it,
+                        // so a misspelled key is a diagnostic rather than a
+                        // silently ignored declaration.
+                        for key in details.keys() {
+                            let key = scalar_key(key, path, &dependency_path)?;
+                            if !matches!(key.as_str(), "condition" | "required" | "restart")
+                                && !key.starts_with("x-")
+                            {
+                                return Err(compose_error(
+                                    "compose_unsupported_field",
+                                    format!(
+                                        "depends_on field '{key}' is outside the supported Compose model"
+                                    ),
+                                    Some(path),
+                                    &format!("{dependency_path}.{key}"),
+                                ));
+                            }
+                        }
                         let condition = details
                             .get(Value::String("condition".to_owned()))
                             .map(|value| scalar(value, path, &dependency_path))
@@ -5362,7 +5835,7 @@ fn parse_build(
                         | "ulimits"
                 ) || ComposeBuildKitField::all()
                     .iter()
-                    .any(|(field, _)| *field == name);
+                    .any(|field| field.key() == name);
                 if !supported {
                     return Err(compose_error(
                         "compose_unsupported_build_field",
@@ -5379,11 +5852,21 @@ fn parse_build(
                 .unwrap_or_else(|| ".".to_owned());
             let dockerfile = mapping
                 .get(Value::String("dockerfile".to_owned()))
-                .map(|value| scalar(value, path, &format!("{build_path}.dockerfile")))
+                .map(|value| {
+                    resolved_scalar(
+                        value,
+                        path,
+                        &format!("{build_path}.dockerfile"),
+                        values,
+                        policy,
+                    )
+                })
                 .transpose()?;
             let target = mapping
                 .get(Value::String("target".to_owned()))
-                .map(|value| scalar(value, path, &format!("{build_path}.target")))
+                .map(|value| {
+                    resolved_scalar(value, path, &format!("{build_path}.target"), values, policy)
+                })
                 .transpose()?;
             let mut comma_in_platforms = false;
             let mut platform = mapping
@@ -5451,23 +5934,31 @@ fn parse_build(
             let ssh = parse_build_ssh(mapping, path, &build_path)?;
             let network = mapping
                 .get(Value::String("network".to_owned()))
-                .map(|v| scalar(v, path, &format!("{build_path}.network")))
+                .map(|v| resolved_scalar(v, path, &format!("{build_path}.network"), values, policy))
                 .transpose()?;
             let shm_size = mapping
                 .get(Value::String("shm_size".to_owned()))
                 .map(|v| {
-                    scalar(v, path, &format!("{build_path}.shm_size"))
+                    resolved_scalar(v, path, &format!("{build_path}.shm_size"), values, policy)
                         .and_then(|s| parse_size_bytes(&s, &format!("{build_path}.shm_size"), path))
                 })
                 .transpose()?;
             let extra_hosts = mapping
                 .get(Value::String("extra_hosts".to_owned()))
-                .map(|v| parse_extra_hosts(v, path, &format!("{build_path}.extra_hosts")))
+                .map(|v| {
+                    parse_extra_hosts(
+                        v,
+                        path,
+                        &format!("{build_path}.extra_hosts"),
+                        values,
+                        policy,
+                    )
+                })
                 .transpose()?
                 .unwrap_or_default();
             let ulimits = mapping
                 .get(Value::String("ulimits".to_owned()))
-                .map(|v| parse_ulimits(v, path, &format!("{build_path}.ulimits")))
+                .map(|v| parse_ulimits(v, path, &format!("{build_path}.ulimits"), values, policy))
                 .transpose()?
                 .unwrap_or_default();
             let secrets = mapping
@@ -5689,11 +6180,12 @@ fn parse_buildkit_fields(
     build_path: &str,
 ) -> Result<Vec<ComposeBuildKitField>, ComposeError> {
     let mut fields = Vec::new();
-    for (key, field) in ComposeBuildKitField::all() {
+    for field in ComposeBuildKitField::all() {
+        let key = field.key();
         let Some(value) = mapping.get(Value::String(key.to_owned())) else {
             continue;
         };
-        if field == ComposeBuildKitField::Platforms
+        if *field == ComposeBuildKitField::Platforms
             && matches!(value, Value::Sequence(entries) if entries.len() <= 1)
         {
             continue;
@@ -5706,7 +6198,7 @@ fn parse_buildkit_fields(
                 &format!("{build_path}.{key}"),
             ));
         }
-        fields.push(field);
+        fields.push(*field);
     }
     Ok(fields)
 }
@@ -5983,6 +6475,7 @@ fn parse_restart(
     path: &str,
     service_path: &str,
     values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<ComposeRestart, ComposeError> {
     let field_path = format!("{service_path}.restart");
     let known = ["no", "always", "unless-stopped", "on-failure"];
@@ -6015,13 +6508,7 @@ fn parse_restart(
     };
     match value {
         Value::String(word) => {
-            let word = resolved_text(
-                word,
-                path,
-                &field_path,
-                values,
-                InterpolationPolicy::default(),
-            )?;
+            let word = resolved_text(word, path, &field_path, values, policy)?;
             // `on-failure:3` is the one spelling with an argument, and splitting on
             // the first colon keeps a value that itself contains a colon intact
             // enough to be refused by the name check rather than mangled.
@@ -6103,6 +6590,8 @@ fn parse_healthcheck(
     value: &Value,
     path: &str,
     service_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<ComposeHealthcheck, ComposeError> {
     let field_path = format!("{service_path}.healthcheck");
     let map = mapping(value, path, &field_path)?;
@@ -6119,12 +6608,24 @@ fn parse_healthcheck(
             // "curl -f http://x || exit 1"]` for no gain.
             "test" => {
                 parsed.test = match value {
-                    Value::String(command) => vec![command.clone()],
+                    Value::String(command) => vec![resolved_text(
+                        command,
+                        path,
+                        &format!("{field_path}.test"),
+                        values,
+                        policy,
+                    )?],
                     Value::Sequence(entries) => entries
                         .iter()
                         .enumerate()
                         .map(|(index, entry)| {
-                            scalar(entry, path, &entry_path(&field_path, "test", index))
+                            resolved_scalar(
+                                entry,
+                                path,
+                                &entry_path(&field_path, "test", index),
+                                values,
+                                policy,
+                            )
                         })
                         .collect::<Result<Vec<_>, _>>()?,
                     _ => {
@@ -6141,7 +6642,7 @@ fn parse_healthcheck(
                 parsed.disable = parse_bool(value, path, service_path, "disable")?;
             }
             "interval" | "timeout" | "start_period" | "start_interval" => {
-                let duration = scalar(value, path, &entry)?;
+                let duration = resolved_scalar(value, path, &entry, values, policy)?;
                 // Validated at parse time so a typo is reported against the field
                 // that has it, rather than becoming a nanosecond count the Engine
                 // will reject with a message that names no field.
@@ -6154,7 +6655,7 @@ fn parse_healthcheck(
                 }
             }
             "retries" => {
-                let count = scalar(value, path, &entry)?;
+                let count = resolved_scalar(value, path, &entry, values, policy)?;
                 parsed.retries = Some(count.trim().parse::<i64>().map_err(|_| {
                     compose_error(
                         "compose_invalid_healthcheck",
@@ -6219,18 +6720,28 @@ fn parse_tmpfs(
                 field_path,
             ));
         }
-        let mut size = String::new();
+        let mut collected: Vec<String> = Vec::new();
         for option in options.split(':').filter(|option| !option.is_empty()) {
             if let Some(digits) = option.strip_prefix("size=") {
                 // Validated so a typo is reported against the option that has it.
                 parse_size_bytes(digits, &format!("{field_path}.size"), path)?;
-                digits.clone_into(&mut size);
+                collected.push(option.to_owned());
+            } else if let Some(mode) = option.strip_prefix("mode=") {
+                parse_size_bytes(mode, &format!("{field_path}.mode"), path)?;
+                collected.push(option.to_owned());
+            } else {
+                return Err(compose_error(
+                    "compose_unsupported_field",
+                    format!("tmpfs option '{option}' is outside the supported Compose model"),
+                    Some(path),
+                    field_path,
+                ));
             }
-            // `mode=` is accepted and not carried: the Engine's tmpfs map takes
-            // only a size, so there is nowhere for a mode to go. Refusing the
-            // whole entry would break documents that only want the size.
         }
-        result.insert(target.to_owned(), size);
+        // The options are kept in the Engine's own `k=v` spelling: a tmpfs mount
+        // is the one mount whose options the request carries verbatim, and
+        // dropping `mode=` silently changed the permission bits of the mount.
+        result.insert(target.to_owned(), collected.join(","));
     }
     Ok(result)
 }
@@ -6263,6 +6774,8 @@ fn parse_logging(
     value: &Value,
     path: &str,
     service_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<ComposeLogging, ComposeError> {
     let field_path = format!("{service_path}.logging");
     let map = mapping(value, path, &field_path)?;
@@ -6272,9 +6785,10 @@ fn parse_logging(
         let key = scalar_key(key, path, &field_path)?;
         let entry = format!("{field_path}.{key}");
         match key.as_str() {
-            "driver" => parsed.driver = scalar(value, path, &entry)?,
+            "driver" => parsed.driver = resolved_scalar(value, path, &entry, values, policy)?,
             "options" => {
-                parsed.options = string_map_without_interpolation(value, path, &entry)?;
+                parsed.options =
+                    string_map_values_interpolated(value, path, &entry, values, policy)?;
             }
             _ if key.starts_with("x-") => {}
             _ => {
@@ -6299,6 +6813,8 @@ fn parse_ulimits(
     value: &Value,
     path: &str,
     field_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<Vec<ComposeUlimit>, ComposeError> {
     let map = mapping(value, path, field_path)?;
     reject_duplicate(map, path, field_path)?;
@@ -6330,16 +6846,19 @@ fn parse_ulimits(
                     let key = scalar_key(key, path, &entry)?;
                     let slot = format!("{entry}.{key}");
                     let read = |target: &mut Option<i64>| -> Result<(), ComposeError> {
-                        *target = Some(scalar(value, path, &slot)?.trim().parse::<i64>().map_err(
-                            |_| {
-                                compose_error(
-                                    "compose_invalid_ulimit",
-                                    format!("ulimit '{name}' {key} must be a number"),
-                                    Some(path),
-                                    &slot,
-                                )
-                            },
-                        )?);
+                        *target = Some(
+                            resolved_scalar(value, path, &slot, values, policy)?
+                                .trim()
+                                .parse::<i64>()
+                                .map_err(|_| {
+                                    compose_error(
+                                        "compose_invalid_ulimit",
+                                        format!("ulimit '{name}' {key} must be a number"),
+                                        Some(path),
+                                        &slot,
+                                    )
+                                })?,
+                        );
                         Ok(())
                     };
                     match key.as_str() {
@@ -6620,26 +7139,6 @@ fn optional_scalar(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-/// Reads a string map that Compose accepts only as a mapping.
-///
-/// `storage_opt` is the field this exists for: measured on 29.8,
-/// `storage_opt: ["size=10G"]` is refused with "must be a mapping", so accepting
-/// the sequence spelling a string map normally takes would be accepting a
-/// document Docker rejects.
-///
-/// # Errors
-///
-/// Returns an error naming `field_path` when the value is not a mapping or holds
-/// a duplicate key.
-fn mapping_string_map(
-    value: &Value,
-    path: &str,
-    field_path: &str,
-) -> Result<BTreeMap<String, String>, ComposeError> {
-    let map = mapping(value, path, field_path)?;
-    string_map_without_interpolation(&Value::Mapping(map.clone()), path, field_path)
-}
-
 /// Parses a `devices` list in either of Compose's two spellings.
 ///
 /// The short form is `host:container[:permissions]` and the long form is a
@@ -6663,15 +7162,38 @@ fn parse_devices(
         let device = match item {
             Value::Mapping(map) => {
                 reject_duplicate(map, path, &entry)?;
-                let source = required_map_scalar(map, "source", path, &entry)?;
+                let source = map
+                    .get(Value::String("source".to_owned()))
+                    .map(|value| {
+                        resolved_scalar(value, path, &format!("{entry}.source"), values, policy)
+                    })
+                    .transpose()?
+                    .ok_or_else(|| {
+                        compose_error(
+                            "compose_missing_field",
+                            "'source' is required",
+                            Some(path),
+                            &entry,
+                        )
+                    })?;
                 let target = map
                     .get(Value::String("target".to_owned()))
-                    .map(|value| scalar(value, path, &format!("{entry}.target")))
+                    .map(|value| {
+                        resolved_scalar(value, path, &format!("{entry}.target"), values, policy)
+                    })
                     .transpose()?
                     .unwrap_or_else(|| source.clone());
                 let permissions = map
                     .get(Value::String("permissions".to_owned()))
-                    .map(|value| scalar(value, path, &format!("{entry}.permissions")))
+                    .map(|value| {
+                        resolved_scalar(
+                            value,
+                            path,
+                            &format!("{entry}.permissions"),
+                            values,
+                            policy,
+                        )
+                    })
                     .transpose()?
                     .unwrap_or_else(|| DEFAULT_DEVICE_PERMISSIONS.to_owned());
                 ComposeDevice {
@@ -6724,6 +7246,8 @@ fn parse_credential_spec(
     value: &Value,
     path: &str,
     service_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<ComposeCredentialSpec, ComposeError> {
     let field_path = format!("{service_path}.credential_spec");
     let map = mapping(value, path, &field_path)?;
@@ -6733,9 +7257,11 @@ fn parse_credential_spec(
         let key = scalar_key(key, path, &field_path)?;
         let entry = format!("{field_path}.{key}");
         match key.as_str() {
-            "file" => parsed.file = Some(scalar(value, path, &entry)?),
-            "config" => parsed.config = Some(scalar(value, path, &entry)?),
-            "registry" => parsed.registry = Some(scalar(value, path, &entry)?),
+            "file" => parsed.file = Some(resolved_scalar(value, path, &entry, values, policy)?),
+            "config" => parsed.config = Some(resolved_scalar(value, path, &entry, values, policy)?),
+            "registry" => {
+                parsed.registry = Some(resolved_scalar(value, path, &entry, values, policy)?);
+            }
             _ if key.starts_with("x-") => {}
             _ => {
                 return Err(compose_error(
@@ -6765,6 +7291,8 @@ fn parse_blkio_config(
     value: &Value,
     path: &str,
     service_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<ComposeBlkioConfig, ComposeError> {
     let field_path = format!("{service_path}.blkio_config");
     let map = mapping(value, path, &field_path)?;
@@ -6779,19 +7307,19 @@ fn parse_blkio_config(
                 parsed.weight = Some(weight);
             }
             "weight_device" => {
-                parsed.weight_device = parse_blkio_weights(value, path, &entry)?;
+                parsed.weight_device = parse_blkio_weights(value, path, &entry, values, policy)?;
             }
             "device_read_bps" => {
-                parsed.device_read_bps = parse_blkio_rates(value, path, &entry)?;
+                parsed.device_read_bps = parse_blkio_rates(value, path, &entry, values, policy)?;
             }
             "device_read_iops" => {
-                parsed.device_read_iops = parse_blkio_rates(value, path, &entry)?;
+                parsed.device_read_iops = parse_blkio_rates(value, path, &entry, values, policy)?;
             }
             "device_write_bps" => {
-                parsed.device_write_bps = parse_blkio_rates(value, path, &entry)?;
+                parsed.device_write_bps = parse_blkio_rates(value, path, &entry, values, policy)?;
             }
             "device_write_iops" => {
-                parsed.device_write_iops = parse_blkio_rates(value, path, &entry)?;
+                parsed.device_write_iops = parse_blkio_rates(value, path, &entry, values, policy)?;
             }
             _ if key.starts_with("x-") => {}
             _ => {
@@ -6842,6 +7370,8 @@ fn parse_blkio_weights(
     value: &Value,
     path: &str,
     field_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<Vec<ComposeBlkioDevice>, ComposeError> {
     let sequence = sequence(value, path, field_path)?;
     let mut devices = Vec::new();
@@ -6855,7 +7385,20 @@ fn parse_blkio_weights(
             let key = scalar_key(key, path, &entry)?;
             match key.as_str() {
                 "path" => {
-                    path_name = Some(required_map_scalar(map, "path", path, &entry)?);
+                    path_name = Some(resolved_scalar(
+                        map.get(Value::String("path".to_owned())).ok_or_else(|| {
+                            compose_error(
+                                "compose_missing_field",
+                                "'path' is required",
+                                Some(path),
+                                &entry,
+                            )
+                        })?,
+                        path,
+                        &format!("{entry}.path"),
+                        values,
+                        policy,
+                    )?);
                 }
                 "weight" => weight = Some(yaml_weight(value, path, &format!("{entry}.weight"))?),
                 _ if key.starts_with("x-") => {}
@@ -6888,6 +7431,8 @@ fn parse_blkio_rates(
     value: &Value,
     path: &str,
     field_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<Vec<ComposeBlkioDevice>, ComposeError> {
     let sequence = sequence(value, path, field_path)?;
     let mut devices = Vec::new();
@@ -6901,11 +7446,28 @@ fn parse_blkio_rates(
             let key = scalar_key(key, path, &entry)?;
             match key.as_str() {
                 "path" => {
-                    path_name = Some(required_map_scalar(map, "path", path, &entry)?);
+                    path_name = Some(resolved_scalar(
+                        map.get(Value::String("path".to_owned())).ok_or_else(|| {
+                            compose_error(
+                                "compose_missing_field",
+                                "'path' is required",
+                                Some(path),
+                                &entry,
+                            )
+                        })?,
+                        path,
+                        &format!("{entry}.path"),
+                        values,
+                        policy,
+                    )?);
                 }
                 "rate" => {
                     let slot = format!("{entry}.rate");
-                    rate = Some(parse_size_bytes(&scalar(value, path, &slot)?, &slot, path)?);
+                    rate = Some(parse_size_bytes(
+                        &resolved_scalar(value, path, &slot, values, policy)?,
+                        &slot,
+                        path,
+                    )?);
                 }
                 _ if key.starts_with("x-") => {}
                 _ => {
@@ -7266,6 +7828,8 @@ fn parse_deploy(
     value: &Value,
     path: &str,
     service_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<ComposeDeploy, ComposeError> {
     let field_path = format!("{service_path}.deploy");
     let map = mapping(value, path, &field_path)?;
@@ -7276,7 +7840,7 @@ fn parse_deploy(
         let entry = format!("{field_path}.{key}");
         match key.as_str() {
             "replicas" => {
-                let count = scalar(value, path, &entry)?;
+                let count = resolved_scalar(value, path, &entry, values, policy)?;
                 let count = count.trim().parse::<u32>().map_err(|_| {
                     compose_error(
                         "compose_invalid_deploy",
@@ -7309,10 +7873,11 @@ fn parse_deploy(
                     // into a nano-cpu count belongs to the layer that knows what
                     // the Engine accepts, and a wrong guess made at parse time
                     // would be baked into the digest.
-                    let values = string_map_without_interpolation(value, path, &slot)?;
+                    let resources =
+                        string_map_values_interpolated(value, path, &slot, values, policy)?;
                     match key.as_str() {
-                        "limits" => parsed.limits = values,
-                        "reservations" => parsed.reservations = values,
+                        "limits" => parsed.limits = resources,
+                        "reservations" => parsed.reservations = resources,
                         _ if key.starts_with("x-") => {}
                         _ => {
                             return Err(compose_error(
@@ -7328,35 +7893,42 @@ fn parse_deploy(
                 }
             }
             "mode" => {
-                parsed.mode = Some(match scalar(value, path, &entry)?.as_str() {
-                    "global" => ComposeDeployMode::Global,
-                    // Compose's default is `replicated`, and a document that spells
-                    // it out means the same thing as one that does not.
-                    "replicated" | "" => ComposeDeployMode::Replicated,
-                    other => {
-                        return Err(compose_error(
-                            "compose_invalid_deploy_mode",
-                            format!("deploy mode must be 'global' or 'replicated', not '{other}'"),
-                            Some(path),
-                            &entry,
-                        ));
-                    }
-                });
+                parsed.mode = Some(
+                    match resolved_scalar(value, path, &entry, values, policy)?.as_str() {
+                        "global" => ComposeDeployMode::Global,
+                        // Compose's default is `replicated`, and a document that spells
+                        // it out means the same thing as one that does not.
+                        "replicated" | "" => ComposeDeployMode::Replicated,
+                        other => {
+                            return Err(compose_error(
+                                "compose_invalid_deploy_mode",
+                                format!(
+                                    "deploy mode must be 'global' or 'replicated', not '{other}'"
+                                ),
+                                Some(path),
+                                &entry,
+                            ));
+                        }
+                    },
+                );
             }
             "labels" => {
-                parsed.labels = string_map_without_interpolation(value, path, &entry)?;
+                parsed.labels =
+                    string_map_values_interpolated(value, path, &entry, values, policy)?;
             }
             "placement" => {
-                parsed.placement = Some(parse_placement(value, path, &entry)?);
+                parsed.placement = Some(parse_placement(value, path, &entry, values, policy)?);
             }
             "update_config" => {
-                parsed.update_config = Some(parse_update_config(value, path, &entry)?);
+                parsed.update_config =
+                    Some(parse_update_config(value, path, &entry, values, policy)?);
             }
             "rollback_config" => {
-                parsed.rollback_config = Some(parse_update_config(value, path, &entry)?);
+                parsed.rollback_config =
+                    Some(parse_update_config(value, path, &entry, values, policy)?);
             }
             "endpoint_mode" => {
-                let mode = scalar(value, path, &entry)?;
+                let mode = resolved_scalar(value, path, &entry, values, policy)?;
                 if !matches!(mode.as_str(), "vip" | "dnsrr") {
                     return Err(compose_error(
                         "compose_invalid_endpoint_mode",
@@ -7371,13 +7943,14 @@ fn parse_deploy(
                 // The `restart_policy:` *value* is the same shape a service's
                 // `restart:` takes, so the same reader applies. The only extra
                 // keys Swarm adds are the retry timing ones, read below.
-                let policy = parse_restart(
+                let restart = parse_restart(
                     value,
                     path,
                     &format!("{service_path}.deploy"),
-                    &InterpolationValues::new(),
+                    values,
+                    policy,
                 )?;
-                parsed.restart_policy = Some(policy);
+                parsed.restart_policy = Some(restart);
                 if let Value::Mapping(map) = value {
                     for (key, value) in map {
                         let key = scalar_key(key, path, &entry)?;
@@ -7385,20 +7958,21 @@ fn parse_deploy(
                         match key.as_str() {
                             "delay" => {
                                 parsed.restart_delay = Some(parse_duration_nanos(
-                                    &scalar(value, path, &slot)?,
+                                    &resolved_scalar(value, path, &slot, values, policy)?,
                                     &slot,
                                     path,
                                 )?);
                             }
                             "window" => {
                                 parsed.restart_window = Some(parse_duration_nanos(
-                                    &scalar(value, path, &slot)?,
+                                    &resolved_scalar(value, path, &slot, values, policy)?,
                                     &slot,
                                     path,
                                 )?);
                             }
                             "failure_action" => {
-                                parsed.restart_failure_action = Some(scalar(value, path, &slot)?);
+                                parsed.restart_failure_action =
+                                    Some(resolved_scalar(value, path, &slot, values, policy)?);
                             }
                             "condition" | "max_attempts" => {}
                             _ if key.starts_with("x-") => {}
@@ -7442,6 +8016,8 @@ fn parse_placement(
     value: &Value,
     path: &str,
     field_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<ComposePlacement, ComposeError> {
     let map = mapping(value, path, field_path)?;
     reject_duplicate(map, path, field_path)?;
@@ -7451,25 +8027,13 @@ fn parse_placement(
         let entry = format!("{field_path}.{key}");
         match key.as_str() {
             "constraints" => {
-                parsed.constraints = parse_path_list(
-                    value,
-                    path,
-                    &entry,
-                    &InterpolationValues::new(),
-                    InterpolationPolicy::default(),
-                )?;
+                parsed.constraints = parse_path_list(value, path, &entry, values, policy)?;
             }
             "preferences" => {
-                parsed.preferences = parse_path_list(
-                    value,
-                    path,
-                    &entry,
-                    &InterpolationValues::new(),
-                    InterpolationPolicy::default(),
-                )?;
+                parsed.preferences = parse_path_list(value, path, &entry, values, policy)?;
             }
             "max_replicas_per_node" => {
-                let count = scalar(value, path, &entry)?;
+                let count = resolved_scalar(value, path, &entry, values, policy)?;
                 parsed.max_replicas_per_node = count.trim().parse::<u32>().map_err(|_| {
                     compose_error(
                         "compose_invalid_placement",
@@ -7498,6 +8062,8 @@ fn parse_update_config(
     value: &Value,
     path: &str,
     field_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<ComposeUpdateConfig, ComposeError> {
     let map = mapping(value, path, field_path)?;
     reject_duplicate(map, path, field_path)?;
@@ -7507,7 +8073,7 @@ fn parse_update_config(
         let entry = format!("{field_path}.{key}");
         match key.as_str() {
             "parallelism" => {
-                let count = scalar(value, path, &entry)?;
+                let count = resolved_scalar(value, path, &entry, values, policy)?;
                 parsed.parallelism = Some(count.trim().parse::<u32>().map_err(|_| {
                     compose_error(
                         "compose_invalid_update_config",
@@ -7518,12 +8084,12 @@ fn parse_update_config(
                 })?);
             }
             "delay" => {
-                let duration = scalar(value, path, &entry)?;
+                let duration = resolved_scalar(value, path, &entry, values, policy)?;
                 parse_duration_nanos(&duration, &entry, path)?;
                 parsed.delay = parse_duration_nanos(&duration, &entry, path).ok();
             }
             "failure_action" => {
-                let action = scalar(value, path, &entry)?;
+                let action = resolved_scalar(value, path, &entry, values, policy)?;
                 if !matches!(action.as_str(), "pause" | "continue" | "rollback") {
                     return Err(compose_error(
                         "compose_invalid_update_config",
@@ -7538,10 +8104,11 @@ fn parse_update_config(
                 parsed.failure_action = Some(action);
             }
             "max_failure_ratio" => {
-                parsed.max_failure_ratio = Some(scalar(value, path, &entry)?);
+                parsed.max_failure_ratio =
+                    Some(resolved_scalar(value, path, &entry, values, policy)?);
             }
             "order" => {
-                let order = scalar(value, path, &entry)?;
+                let order = resolved_scalar(value, path, &entry, values, policy)?;
                 if !matches!(order.as_str(), "stop-first" | "start-first") {
                     return Err(compose_error(
                         "compose_invalid_update_config",
@@ -7800,9 +8367,11 @@ fn parse_extra_hosts(
     value: &Value,
     path: &str,
     field_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
 ) -> Result<Vec<String>, ComposeError> {
     let entries = match value {
-        Value::String(single) => vec![single.clone()],
+        Value::String(single) => vec![resolved_text(single, path, field_path, values, policy)?],
         Value::Mapping(map) => {
             reject_duplicate(map, path, field_path)?;
             map.iter()
@@ -7810,14 +8379,14 @@ fn parse_extra_hosts(
                     Ok(format!(
                         "{}={}",
                         scalar_key(key, path, field_path)?,
-                        scalar(value, path, field_path)?
+                        resolved_scalar(value, path, field_path, values, policy)?
                     ))
                 })
                 .collect::<Result<Vec<_>, ComposeError>>()?
         }
         Value::Sequence(items) => items
             .iter()
-            .map(|item| scalar(item, path, field_path))
+            .map(|item| resolved_scalar(item, path, field_path, values, policy))
             .collect::<Result<Vec<_>, _>>()?,
         _ => {
             return Err(compose_error(
@@ -7992,6 +8561,76 @@ fn string_map_without_interpolation(
     Ok(result)
 }
 
+/// Parses a mapping whose **values** are interpolated and whose keys are not.
+///
+/// A sequence spelling is refused: this is the shape Compose declares as a
+/// mapping (a storage driver's options), and accepting a list would guess how a
+/// `key=value` entry splits.
+fn mapping_values_interpolated(
+    value: &Value,
+    path: &str,
+    field_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
+) -> Result<BTreeMap<String, String>, ComposeError> {
+    let mapping = mapping(value, path, field_path)?;
+    reject_duplicate(mapping, path, field_path)?;
+    let mut result = BTreeMap::new();
+    for (key, value) in mapping {
+        let key = scalar_key(key, path, field_path)?;
+        let value = resolved_scalar(value, path, &format!("{field_path}.{key}"), values, policy)?;
+        result.insert(key, value);
+    }
+    Ok(result)
+}
+
+/// Parses a string map whose **values** are interpolated and whose keys are not.
+///
+/// A key names a configuration knob (`net.core.somaxconn`, a driver option, a
+/// storage option) and is data a document carries; a value is the caller's
+/// text and may legitimately be `${...}`. Only the value is expanded.
+fn string_map_values_interpolated(
+    value: &Value,
+    path: &str,
+    field_path: &str,
+    values: &InterpolationValues,
+    policy: InterpolationPolicy,
+) -> Result<BTreeMap<String, String>, ComposeError> {
+    let mut result = BTreeMap::new();
+    let mut insert = |key: String, value: String| -> Result<(), ComposeError> {
+        if result.insert(key.clone(), value).is_some() {
+            return Err(compose_error(
+                "compose_duplicate_key",
+                format!("duplicate string map key '{key}'"),
+                Some(path),
+                field_path,
+            ));
+        }
+        Ok(())
+    };
+    match value {
+        Value::Mapping(mapping) => {
+            reject_duplicate(mapping, path, field_path)?;
+            for (key, value) in mapping {
+                let key = scalar_key(key, path, field_path)?;
+                let value =
+                    resolved_scalar(value, path, &format!("{field_path}.{key}"), values, policy)?;
+                insert(key, value)?;
+            }
+        }
+        Value::Sequence(entries) => {
+            for entry in entries {
+                let (key, value) = string_map_sequence_entry(entry, path, field_path)?;
+                let value =
+                    resolved_text(&value, path, &format!("{field_path}.{key}"), values, policy)?;
+                insert(key, value)?;
+            }
+        }
+        _ => return Err(string_map_type_error(path, field_path)),
+    }
+    Ok(result)
+}
+
 fn parse_bool(
     value: &Value,
     _path: &str,
@@ -8069,16 +8708,26 @@ fn parse_short_port(
             )
         })?;
         let host = &value[..end];
+        // After the bracket: `:target` or `:published:target`. Both the short
+        // `[::1]:80` and the full `[::1]:8080:80` forms exist, and reading the
+        // remainder as a target alone made the published form unparseable.
         let remainder = &value[end + 1..];
-        let target = remainder.strip_prefix(':').ok_or_else(|| {
-            compose_error(
+        let remainder = remainder.strip_prefix(':').unwrap_or(remainder);
+        let mut fields = remainder.split(':');
+        let first = fields.next().unwrap_or_default();
+        let second = fields.next();
+        if fields.next().is_some() || first.is_empty() {
+            return Err(compose_error(
                 "compose_invalid_port",
-                "IPv6 port mapping requires a target port",
+                "bracketed IPv6 port mapping must be '[host]:target' or '[host]:published:target'",
                 Some(path),
                 field_path,
-            )
-        })?;
-        (Some(host.to_owned()), None, target)
+            ));
+        }
+        match second {
+            Some(target) => (Some(host.to_owned()), Some(first), target),
+            None => (Some(host.to_owned()), None, first),
+        }
     } else if let Some((left, right)) = address.rsplit_once(':') {
         if left.is_empty() {
             return Err(compose_error(
@@ -8280,11 +8929,16 @@ fn is_windows_path(value: &str) -> bool {
 fn split_command(value: &str, path: &str, field_path: &str) -> Result<Vec<String>, ComposeError> {
     let mut result = Vec::new();
     let mut token = String::new();
+    // Whether the current token was started at all. A quoted empty argument
+    // (`sh -c ""`) is a real empty argv entry, and dropping it because the token
+    // is empty changed the command the author wrote.
+    let mut started = false;
     let mut quote = None;
     let mut escaped = false;
     for character in value.chars() {
         if escaped {
             token.push(character);
+            started = true;
             escaped = false;
             continue;
         }
@@ -8297,17 +8951,21 @@ fn split_command(value: &str, path: &str, field_path: &str) -> Result<Vec<String
                 quote = None;
             } else {
                 token.push(character);
+                started = true;
             }
             continue;
         }
         if character == '\'' || character == '"' {
             quote = Some(character);
+            started = true;
         } else if character.is_whitespace() {
-            if !token.is_empty() {
+            if started || !token.is_empty() {
                 result.push(std::mem::take(&mut token));
+                started = false;
             }
         } else {
             token.push(character);
+            started = true;
         }
     }
     if escaped || quote.is_some() {
@@ -8318,7 +8976,7 @@ fn split_command(value: &str, path: &str, field_path: &str) -> Result<Vec<String
             field_path,
         ));
     }
-    if !token.is_empty() {
+    if started || !token.is_empty() {
         result.push(token);
     }
     Ok(result)
@@ -8385,7 +9043,7 @@ fn resolve_env_files(
     let supplied = options
         .env_files
         .iter()
-        .map(|(key, contents)| (key_spelling(key), contents.as_str()))
+        .map(|(key, contents)| (normalize_lookup_key(key), contents.as_str()))
         .collect::<BTreeMap<String, &str>>();
     // Loaded first so the document's own entries overwrite them.
     let mut pending: Vec<PendingEnvFiles> = Vec::new();
@@ -8396,6 +9054,19 @@ fn resolve_env_files(
             let Some(contents) = supplied.get(key.as_str()) else {
                 return Err(missing_env_file(name, "env_file", &key, source_path));
             };
+            // The size is checked before the contents are used, so an oversized
+            // file is refused rather than copied and then refused.
+            if contents.len() > crate::MAX_DOTENV_BYTES {
+                return Err(compose_error(
+                    "compose_dotenv_too_large",
+                    format!(
+                        "dotenv source exceeds the {}-byte limit",
+                        crate::MAX_DOTENV_BYTES
+                    ),
+                    Some(source_path),
+                    &format!("$.services.{name}.env_file"),
+                ));
+            }
             let loaded = parse_env_file(contents, &key, &format!("$.services.{name}.env_file"))?;
             for (key, value) in loaded {
                 environment.insert(key, value);
@@ -8479,10 +9150,42 @@ fn missing_env_file(service: &str, field: &str, key: &str, source: &str) -> Comp
 /// nothing there.
 fn resolve_against(directory: &std::path::Path, declared: &str) -> String {
     let candidate = std::path::Path::new(declared);
-    if candidate.has_root() {
-        return key_spelling(declared);
+    let joined = if candidate.has_root() {
+        candidate.to_path_buf()
+    } else {
+        directory.join(candidate)
+    };
+    normalize_lookup_key(&joined.to_string_lossy())
+}
+
+/// Normalizes a path's text into the one spelling a lookup key uses.
+///
+/// `.` components are dropped and the host's separator is rewritten to `/`, so
+/// the document's resolved path and the caller's supplied key agree no matter
+/// which spelling either side used. Used by both the resolver-backed and the
+/// map-only `env_file` paths, because the two disagreeing was the bug.
+fn normalize_lookup_key(text: &str) -> String {
+    let path = std::path::Path::new(text);
+    let mut prefix = String::new();
+    let mut rooted = false;
+    let mut parts: Vec<String> = Vec::new();
+    for component in path.components() {
+        use std::path::Component;
+        match component {
+            Component::CurDir => {}
+            Component::RootDir => rooted = true,
+            Component::Prefix(prefix_component) => {
+                prefix = prefix_component.as_os_str().to_string_lossy().into_owned();
+            }
+            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
     }
-    key_spelling(&directory.join(candidate).display().to_string())
+    let mut normalized = prefix;
+    if rooted {
+        normalized.push(std::path::MAIN_SEPARATOR);
+    }
+    normalized.push_str(&parts.join(std::path::MAIN_SEPARATOR_STR));
+    key_spelling(&normalized)
 }
 
 /// Parses a dotenv file into key/value pairs for a service environment.
@@ -8550,8 +9253,11 @@ fn merge_projects(
             "$",
         ));
     }
-    if !right.project.name.is_empty() {
-        left.project.name = right.project.name;
+    // Only an explicit `name:` in the incoming source wins. A source that only
+    // derived a fallback name from its own path must not rename the project.
+    if right.explicit_name.is_some() {
+        left.project.name.clone_from(&right.project.name);
+        left.explicit_name = right.explicit_name;
     }
     match options.merge {
         MergePolicy::LastWins => left.services.extend(right.services),
@@ -8626,6 +9332,38 @@ fn merge_extends_service(base: &mut PendingService, incoming: PendingService) {
         .collect();
 }
 
+/// Merges `incoming` into `base`, replacing the entry with the same key in place
+/// and appending anything new.
+///
+/// "In place" is load-bearing: a rendered document keeps the base's ordering, and
+/// replacing a winning entry without moving it is what lets an override change a
+/// mount's options without reordering a service's volumes.
+fn merge_unique<T>(base: &mut Vec<T>, incoming: Vec<T>, key: impl Fn(&T) -> String) {
+    for item in incoming {
+        let item_key = key(&item);
+        match base.iter_mut().find(|existing| key(existing) == item_key) {
+            Some(existing) => *existing = item,
+            None => base.push(item),
+        }
+    }
+}
+
+/// The uniqueness key of a published port, which is what Compose deduplicates by.
+fn port_key(port: &ComposePort) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        port.host_ip.as_deref().unwrap_or(""),
+        port.target,
+        port.published
+            .map_or_else(|| "-".to_owned(), |published| published.to_string()),
+        port.protocol.as_str(),
+        match port.mode {
+            ComposePortMode::Host => "host",
+            ComposePortMode::Ingress => "ingress",
+        }
+    )
+}
+
 fn merge_service(base: &mut PendingService, mut incoming: PendingService) {
     // Retain the context's original source when only other build fields change.
     if incoming.service.declared.contains("build")
@@ -8658,8 +9396,17 @@ fn merge_service(base: &mut PendingService, mut incoming: PendingService) {
             .credential_spec
             .clone_from(&incoming.paths.credential_spec);
     }
-    base.paths.devices.extend(incoming.paths.devices);
-    base.paths.volumes.extend(incoming.paths.volumes);
+    merge_unique(&mut base.paths.devices, incoming.paths.devices, |device| {
+        format!("{}:{}", device.value.source, device.value.target)
+    });
+    // A mount is unique by its container target, which is Compose's own rule: a
+    // later file that mounts something else at `/data` replaces the earlier
+    // mount there rather than asking the Engine for two. The winning entry keeps
+    // its own origin, so a path it declares is rebased against the file that
+    // wrote it.
+    merge_unique(&mut base.paths.volumes, incoming.paths.volumes, |mount| {
+        mount.value.target.clone()
+    });
     let base = &mut base.service;
     let incoming = incoming.service;
     // The declared set is read throughout, so it is taken before any field is
@@ -8670,14 +9417,35 @@ fn merge_service(base: &mut PendingService, mut incoming: PendingService) {
     base.environment.extend(incoming.environment);
     base.labels.extend(incoming.labels);
 
-    base.command.extend(incoming.command);
-    base.entrypoint.extend(incoming.entrypoint);
-    base.ports.extend(incoming.ports);
-    base.volumes.extend(incoming.volumes);
-    base.depends_on.extend(incoming.depends_on);
-    base.networks.extend(incoming.networks);
-    base.configs.extend(incoming.configs);
-    base.secrets.extend(incoming.secrets);
+    // `command` and `entrypoint` *replace*: Compose's second file overwrites the
+    // first's argv rather than appending, and concatenating them produced a
+    // command the author never wrote. They are applied only when declared so an
+    // override that mentions neither leaves the base argv intact.
+    if sets("command") {
+        base.command = incoming.command.clone();
+    }
+    if sets("entrypoint") {
+        base.entrypoint = incoming.entrypoint.clone();
+    }
+    // The remaining lists merge with Compose's uniqueness rules, so a repeated
+    // declaration replaces the earlier one instead of appending a duplicate the
+    // Engine would reject or silently collapse.
+    merge_unique(&mut base.ports, incoming.ports, port_key);
+    merge_unique(&mut base.volumes, incoming.volumes, |mount| {
+        mount.target.clone()
+    });
+    merge_unique(&mut base.depends_on, incoming.depends_on, |dependency| {
+        dependency.service.clone()
+    });
+    merge_unique(&mut base.networks, incoming.networks, |network| {
+        network.name.clone()
+    });
+    merge_unique(&mut base.configs, incoming.configs, |config| {
+        config.source.clone()
+    });
+    merge_unique(&mut base.secrets, incoming.secrets, |secret| {
+        secret.source.clone()
+    });
     base.profiles.extend(incoming.profiles);
     base.devices.extend(incoming.devices);
     base.device_cgroup_rules
@@ -9006,11 +9774,34 @@ fn apply_profiles(
         .values()
         .flat_map(|service| service.profiles.iter().cloned())
         .collect();
-    if !options.services.is_empty() {
-        return Ok(());
-    }
+    // The order is recomputed on the merged document before any service is
+    // removed, so an explicit selection can walk the real dependency graph and
+    // a dangling required dependency is reported against the project as a whole.
+    project.dependency_order = dependency_order(&project.services)?;
+    // An explicit selection is resolved against the document *before* profile
+    // filtering: naming a service selects it whatever its profile says, and its
+    // required dependencies come with it. Without this, `--services` was
+    // accepted and then ignored, so the applied project held every service
+    // instead of the requested ones.
+    let selected = if options.services.is_empty() {
+        None
+    } else {
+        project.validate_selection(&options.services)?;
+        Some(
+            project
+                .select_services_with_dependencies(&options.services)?
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+        )
+    };
     let wildcard = options.profiles.contains("*");
-    project.services.retain(|_, service| {
+    project.services.retain(|name, service| {
+        if selected
+            .as_ref()
+            .is_some_and(|selected| selected.contains(name))
+        {
+            return true;
+        }
         service.profiles.is_empty()
             || wildcard
             || service
@@ -9018,6 +9809,11 @@ fn apply_profiles(
                 .iter()
                 .any(|profile| options.profiles.contains(profile))
     });
+    if let Some(selected) = selected {
+        // `narrow` also drops the networks, volumes, configs, and secrets the
+        // selection cannot use, so an applied plan never creates an orphan.
+        *project = project.narrow(&selected);
+    }
     project.dependency_order = dependency_order(&project.services)?;
     Ok(())
 }
@@ -9061,12 +9857,22 @@ pub(crate) fn dependency_order(
     for (name, service) in services {
         for dependency in &service.depends_on {
             if !services.contains_key(&dependency.service) {
-                return Err(compose_error(
-                    "compose_unknown_dependency",
-                    format!("service '{name}' depends on an undeclared service"),
-                    None,
-                    "$.services",
-                ));
+                // `required: false` is Compose's way of saying "start this other
+                // service first if it is part of the project", so an absent one
+                // is not an error and contributes no edge. A required edge to a
+                // missing service stays a hard error.
+                if dependency.required {
+                    return Err(compose_error(
+                        "compose_unknown_dependency",
+                        format!(
+                            "service '{name}' depends on undeclared service '{}'",
+                            dependency.service
+                        ),
+                        None,
+                        "$.services",
+                    ));
+                }
+                continue;
             }
             *indegree
                 .get_mut(name)
@@ -9675,7 +10481,7 @@ mod tests {
             "/p/sub/child.yaml",
         );
         let mut pending = super::assemble_included_project(parent, child, "/p/main.yaml").unwrap();
-        super::add_volumes_from_dependencies(&mut pending.project.services, "/p/main.yaml")
+        super::add_volumes_from_dependencies(&mut pending.project.services, "/p/main.yaml", true)
             .unwrap();
         for (name, service) in &pending.project.services {
             pending.services.get_mut(name).unwrap().service = service.clone();
@@ -10019,7 +10825,7 @@ mod tests {
         assert_eq!(error.code(), "compose_file_not_found");
         assert!(error.message().contains("none-*.yaml"));
         assert_eq!(error.path(), "$.include[0].path[0]");
-        assert_eq!(error.source(), Some("/p/main.yaml"));
+        assert_eq!(error.source_path(), Some("/p/main.yaml"));
     }
 
     #[test]
@@ -10231,20 +11037,31 @@ mod tests {
 
     #[test]
     fn nested_include_depth_is_bounded() {
-        let mut entries = std::collections::BTreeMap::new();
-        for n in 1..=65 {
-            entries.insert(format!("/p/{n}.yaml"), format!("include: {}.yaml\n", n + 1));
-        }
-        let files = TestFiles(entries);
-        let error = ComposeProject::parse_sources_with_resolver(
-            &[("include: 1.yaml\n", "/p/main.yaml")],
-            &InterpolationValues::new(),
-            ComposeProjectOptions::default(),
-            &files,
-        )
-        .unwrap_err();
-        assert_eq!(error.code(), "compose_load_limit");
-        assert!(error.message().contains("depth"));
+        // The point of the test is the depth *limit*, so it runs on a thread
+        // with an explicit stack: 65 nested frames of a debug-build loader are
+        // wider than the harness's default 2 MiB, and a stack overflow would
+        // abort the process instead of reporting the limit under test.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut entries = std::collections::BTreeMap::new();
+                for n in 1..=65 {
+                    entries.insert(format!("/p/{n}.yaml"), format!("include: {}.yaml\n", n + 1));
+                }
+                let files = TestFiles(entries);
+                let error = ComposeProject::parse_sources_with_resolver(
+                    &[("include: 1.yaml\n", "/p/main.yaml")],
+                    &InterpolationValues::new(),
+                    ComposeProjectOptions::default(),
+                    &files,
+                )
+                .unwrap_err();
+                assert_eq!(error.code(), "compose_load_limit");
+                assert!(error.message().contains("depth"));
+            })
+            .expect("spawn")
+            .join()
+            .expect("the depth test thread finished");
     }
 
     #[test]
@@ -10485,7 +11302,7 @@ mod tests {
         };
         let error = parse(&files).unwrap_err();
         assert_eq!(error.code(), "compose_file_not_found");
-        assert_eq!(error.source(), Some("/p/main.yaml"));
+        assert_eq!(error.source_path(), Some("/p/main.yaml"));
         assert_eq!(error.path(), "$.services.app.extends.file");
         files.0.insert(
             "/p/base.yaml".into(),
@@ -10493,7 +11310,7 @@ mod tests {
         );
         let error = parse(&files).unwrap_err();
         assert_eq!(error.code(), "compose_unknown_extends_service");
-        assert_eq!(error.source(), Some("/p/main.yaml"));
+        assert_eq!(error.source_path(), Some("/p/main.yaml"));
         assert_eq!(error.path(), "$.services.app.extends.service");
     }
 
@@ -10575,7 +11392,7 @@ mod tests {
         );
         for text in [
             error.message().to_owned(),
-            error.source().unwrap_or("").to_owned(),
+            error.source_path().unwrap_or("").to_owned(),
             error.to_string(),
             format!("{error:?}"),
             format!("{:?}", error.diagnostic()),
@@ -10603,7 +11420,10 @@ mod tests {
             directory: "root".into(),
         };
         let error = super::rebase(&mut "relative".to_owned(), &origin, &root).unwrap_err();
-        assert_eq!(error.source(), Some("main.yaml -> <interpolated file>"));
+        assert_eq!(
+            error.source_path(),
+            Some("main.yaml -> <interpolated file>")
+        );
         assert!(!format!("{error:?}").contains("private-rebase-sentinel"));
     }
 
@@ -10637,11 +11457,14 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code(), direct.code());
         assert_eq!(error.message(), direct.message());
-        assert_eq!(error.source(), Some("/p/main.yaml -> <interpolated file>"));
+        assert_eq!(
+            error.source_path(),
+            Some("/p/main.yaml -> <interpolated file>")
+        );
         assert!(error.path().contains("services.base.image"));
         for text in [
             error.message().to_owned(),
-            error.source().unwrap_or("").to_owned(),
+            error.source_path().unwrap_or("").to_owned(),
             error.to_string(),
             format!("{error:?}"),
             format!("{:?}", error.diagnostic()),
@@ -12117,10 +12940,16 @@ services:
             "/p/nested/app.env"
         );
         // A file named with no directory component resolves against `.`, and
-        // both sides of the lookup spell it the same way.
+        // the `.` is dropped: the same file must produce one key whether the
+        // document wrote `app.env` or `./app.env`, or the resolver and the
+        // caller-supplied map would agree on one spelling and not the other.
         assert_eq!(
             resolve_against(std::path::Path::new("."), "app.env"),
-            key_spelling("./app.env")
+            "app.env"
+        );
+        assert_eq!(
+            resolve_against(std::path::Path::new("./"), "./app.env"),
+            "app.env"
         );
     }
 
@@ -12339,11 +13168,22 @@ mod provenance_tests {
     fn single_file_projection_matches_canonical_baseline() {
         // Generated by parsing loader-single-file.yaml at commit 3c65dab6,
         // with /p/compose.yaml as the source identity and default options.
+        // The fixture declares `env_file` and `label_file`. A single-file load
+        // now runs the same pipeline as a merged one, so the caller must supply
+        // those files' contents; they are empty here so the normalized values
+        // are exactly what the baseline was captured with.
+        let options = ComposeProjectOptions::default()
+            .with_env_file_policy(EnvFilePolicy::CallerSupplied)
+            .with_env_files([
+                ("/p/base.env", ""),
+                ("/p/second.env", ""),
+                ("/p/base.labels", ""),
+            ]);
         let project = ComposeProject::parse_yaml(
             include_str!("../tests/fixtures/loader-single-file.yaml"),
             "/p/compose.yaml",
             &InterpolationValues::new(),
-            ComposeProjectOptions::default(),
+            options,
         )
         .unwrap();
         let actual = format!("{}\n", serde_json::to_string_pretty(&project).unwrap());

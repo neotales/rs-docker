@@ -23,10 +23,7 @@ fn project() -> ComposeProject {
         SOURCE,
         "applied-slice.yaml",
         &InterpolationValues::new(),
-        ComposeProjectOptions {
-            validation: ComposeValidationMode::Strict,
-            ..ComposeProjectOptions::default()
-        },
+        ComposeProjectOptions::default().with_validation(ComposeValidationMode::Strict),
     )
     .expect("applied slice fixture")
 }
@@ -326,10 +323,7 @@ fn the_permissive_policy_is_required_before_host_paths_are_planned() {
     assert_eq!(denied.code(), "CP4001");
     let allowed = ComposePlanner::create(
         &project,
-        ComposePlanOptions {
-            policy: ComposePlanPolicy::permissive(),
-            ..ComposePlanOptions::applied_create()
-        },
+        ComposePlanOptions::applied_create().with_policy(ComposePlanPolicy::permissive()),
     )
     .expect("permissive plan");
     let runtime = ComposeRuntime::bind(&project, &allowed).expect("runtime binding");

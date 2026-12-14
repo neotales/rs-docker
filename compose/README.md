@@ -6,7 +6,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-docker)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-docker-compose.svg)](https://crates.io/crates/neotales-docker-compose)
+[![docs.rs](https://img.shields.io/docsrs/neotales-docker-compose)](https://docs.rs/neotales-docker-compose)
+[![CI](https://github.com/neotales/rs-docker/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-docker/actions/workflows/ci.yml)
 
 ## Install
 
@@ -41,7 +43,7 @@ assert!(resolved.to_json()?.contains("ghcr.io/example/web:2026.11"));
 # }
 ```
 
-🔐 **Keep dotenv and the process environment separate.** `load_dotenv`, `load_dotenv_path`, and `load_dotenv_sources` parse only the source you name. `DotenvPolicy` chooses invalid-node handling, invalid-key handling, interpolation, and whether caller values or later assignments win.
+🔐 **Keep dotenv and the process environment separate.** `load_dotenv`, `load_dotenv_path`, and `load_dotenv_sources` parse only the source you name. `DotenvPolicy` chooses invalid-node handling, invalid-key handling, interpolation, and whether caller values or later assignments win. With the `templates` feature the same values feed a Go template, and its `.env` namespace is those values — never the host's.
 
 ```rust,no_run
 use neotales_docker_compose::{DotenvOptions, load_dotenv_path};
@@ -51,7 +53,7 @@ let values = loaded.into_parts().1;
 # Ok::<(), neotales_docker_compose::ComposeError>(())
 ```
 
-🧭 **Plan the lifecycle, then bind concrete requests.** The planner emits deterministic create, start, and teardown operations with ownership labels. `ComposeRuntime::bind` produces image, argv, environment, ports, mounts, networks, and labels for a caller's Engine facade. The plan is redacted; the binding is not.
+🧭 **Plan the lifecycle, then bind concrete requests.** The planner emits deterministic create, start, and teardown operations with ownership labels. `ComposeRuntime::bind` produces image, argv, environment, ports, mounts, networks, and labels for a caller's Engine facade. The plan is redacted by field role; the binding is not.
 
 ```rust
 use neotales_docker_compose::{
@@ -91,17 +93,29 @@ let services = values.get("services").expect("services");
 let Value::Map(services) = services else { unreachable!() };
 let Value::Map(api) = services.get("api").expect("api") else { unreachable!() };
 assert_eq!(api.get("image"), Some(&Value::String("api:2".into())));
-assert_eq!(api.get("replicas"), Some(&Value::Number(3.0)));
+// JSON integers decode to an exact `Int` (or `Uint` above `i64::MAX`), never a
+// float: `3` is `Value::Int(3)`, and a 64-bit id is not rounded.
+assert_eq!(api.get("replicas"), Some(&Value::Int(3)));
 # Ok(())
 # }
 ```
 
-A doctest cannot enable a feature of the crate under test, so this sample is not compiled by the default doctest pass. It compiles under `--all-features`.
+A doctest cannot enable a feature of the crate under test, so this sample is marked `ignore` for the default docs pass. It is compiled and run by `tests/readme_example.rs` under `--all-features`.
+
+## Redaction contract
+
+The two `config` projections in this crate are deliberately different, and the difference is the contract:
+
+- `ComposeConfigRenderer::render_yaml` is the `docker compose config` parity view. It prints environment values and bind sources as written, because it exists to be diffed against the CLI.
+- `ComposeConfigRenderer::render` (and therefore `ComposePlan::config_json` and the configuration digest) is the secret-safe projection. Environment values, build arguments, user labels, and bind sources are `<redacted>` **by field role** — every value of a field that can carry caller text — not by guessing from key names.
+- `ComposeRuntime::bind` carries the concrete, unredacted values, because that is where they are actually used to build an Engine request.
+
+`Debug` is metadata-only on the types that hold caller values (`InterpolationValues`, `Environment`, `LoadedDotenv`, `ComposeResolvedFile`, `ComposeContainerSpec`, `ComposeProjectOptions`, `ComposeExecutionError`), so a log line cannot print a secret, and `ComposeExecutionError`'s `raw` text is reported only by the caller that chooses to print it.
 
 ## Limits
 
-The default schema is bounded and strict. Unsupported fields are diagnosed rather than applied. The crate does not contact a Docker daemon, shell out to `docker compose`, or read ambient Docker configuration. Profiles, external network and volume attachment, build execution, Swarm `deploy` semantics, config and secret materialization, and the full container host configuration surface are outside this slice. The detailed planner, executor, binding, and label model is in [`docs/compose-runtime.md`](docs/compose-runtime.md).
+The default schema is bounded and strict. Unsupported fields are diagnosed rather than applied. The crate does not contact a Docker daemon, shell out to `docker compose`, or read ambient Docker configuration. Profiles, external network and volume attachment, build execution, Swarm `deploy` semantics, config and secret materialization, and the full container host configuration surface are outside this slice. The detailed planner, executor, binding, digest, and redaction model is in [`docs/compose-runtime.md`](https://github.com/neotales/rs-docker/blob/dev/compose/docs/compose-runtime.md).
 
 ## Licence
 
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-docker/blob/dev/compose/LICENSE.md)

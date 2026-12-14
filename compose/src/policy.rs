@@ -2,6 +2,7 @@ use crate::environment::{Environment, Platform};
 
 /// Controls which fields are accepted while parsing a Compose document.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ComposeValidationMode {
     /// Reject every field outside the bounded normalized schema.
     #[default]
@@ -14,6 +15,7 @@ pub enum ComposeValidationMode {
 
 /// Controls scalar interpolation performed by the resolver.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InterpolationMode {
     /// Reject interpolation syntax; no values are consulted.
     Disabled,
@@ -24,6 +26,7 @@ pub enum InterpolationMode {
 
 /// Controls an unset bare variable such as `$NAME` or `${NAME}`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum MissingVariablePolicy {
     /// Replace an unset variable with an empty string.
     #[default]
@@ -74,6 +77,7 @@ impl InterpolationPolicy {
 
 /// Controls how multiple normalized documents are combined.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum MergePolicy {
     /// Accept exactly one document and reject all source merges.
     #[default]
@@ -93,6 +97,7 @@ pub enum MergePolicy {
 /// caller-supplied map, so the bytes always come from the caller that chose to
 /// supply them.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum EnvFilePolicy {
     /// Reject every `env_file` and `label_file` entry.
     #[default]
@@ -103,6 +108,7 @@ pub enum EnvFilePolicy {
 
 /// Controls include handling without granting implicit filesystem access.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum IncludePolicy {
     /// Reject every `include` entry.
     #[default]
@@ -113,6 +119,7 @@ pub enum IncludePolicy {
 
 /// Controls malformed nodes retained by `neotales-dotenv`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InvalidDotenvNodePolicy {
     /// Reject the first invalid node with its source line.
     #[default]
@@ -123,6 +130,7 @@ pub enum InvalidDotenvNodePolicy {
 
 /// Controls assignments whose names are not environment variable names.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InvalidEnvironmentKeyPolicy {
     /// Reject the assignment with its source line and key.
     #[default]
@@ -133,6 +141,7 @@ pub enum InvalidEnvironmentKeyPolicy {
 
 /// Controls conflicts between injected values and explicitly loaded dotenvs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DotenvPrecedence {
     /// Injected values are protected; later dotenv values win among themselves.
     #[default]
@@ -227,9 +236,21 @@ pub struct ComposePolicy {
 /// The backing store is this crate's ordered [`Environment`]. On Windows, key
 /// identity is ASCII case-insensitive and the first selected spelling is
 /// retained. No constructor reads the process environment.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct InterpolationValues {
     environment: Environment,
+}
+
+/// Metadata-only `Debug`: the values are a caller's injected secrets. Only the
+/// key count and the platform rules are printed.
+impl std::fmt::Debug for InterpolationValues {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InterpolationValues")
+            .field("platform", &self.environment.platform())
+            .field("entries", &self.environment.as_map().len())
+            .finish()
+    }
 }
 
 impl InterpolationValues {

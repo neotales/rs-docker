@@ -223,3 +223,13 @@ fn a_template_can_range_the_values_namespace() {
     .expect("renders");
     assert_eq!(rendered, "api:api:1:3;web:web:1:1;");
 }
+
+/// A repeated key in a values file is a mistake, and it keeps its own code.
+#[test]
+fn a_duplicate_key_in_a_values_file_is_reported_as_a_duplicate_key() {
+    let error =
+        parse_values("a: 1\na: 2\n", "values.yaml").expect_err("a repeated key is a mistake");
+    assert_eq!(error.code(), "compose_duplicate_key");
+    assert_eq!(error.path(), "$.a");
+    assert_eq!(error.source_path(), Some("values.yaml"));
+}

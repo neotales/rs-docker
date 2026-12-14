@@ -71,8 +71,8 @@ pub use bridge::{
     ComposeBridgePort, ComposeBridgeService, ComposeBridgeVolume,
 };
 pub use dotenv::{
-    DotenvOptions, DotenvSource, LoadedDotenv, MAX_DOTENV_BYTES, load_dotenv, load_dotenv_path,
-    load_dotenv_sources, load_dotenv_with_values,
+    DotenvDocument, DotenvOptions, DotenvSource, LoadedDotenv, MAX_DOTENV_BYTES, load_dotenv,
+    load_dotenv_path, load_dotenv_sources, load_dotenv_with_values,
 };
 pub use error::{ComposeDiagnostic, ComposeError, DiagnosticSeverity};
 pub use executor::{
@@ -84,6 +84,9 @@ pub use model::{
     ComposeDocument, ComposeInclude, ComposeService, Environment, ImageReference,
     InvalidImageReference, ParseOptions,
 };
+// Every type reachable from a public field is nameable at the crate root, so a
+// downstream crate never has to reach a model through a module path that is not
+// part of the published surface.
 pub use plan::{
     COMPOSE_CONFIG_DIGEST_LABEL, COMPOSE_CONTAINER_NUMBER_LABEL, COMPOSE_DEFAULT_NETWORK_KEY,
     COMPOSE_DEPENDS_ON_LABEL, COMPOSE_NETWORK_LABEL, COMPOSE_ONEOFF_LABEL, COMPOSE_ONEOFF_VALUE,
@@ -108,6 +111,9 @@ pub use project::{
     ComposeUlimit, ComposeUpdateConfig, ComposeVolumeOptions, ComposeWatchAction, ComposeWatchRule,
     MAX_COMPOSE_SOURCE_BYTES, normalized_project_name, parse_duration_nanos, parse_size_bytes,
 };
+pub use project::{
+    ComposeBlkioConfig, ComposeBlkioDevice, ComposeCredentialSpec, ComposeDevice, ComposePortMode,
+};
 pub use resolver::{ComposeResolver, ResolvedComposeDocument, ResolvedComposeService, interpolate};
 pub use runtime::{
     ComposeContainerSpec, ComposeNetworkAttachment, ComposeNetworkSpec, ComposePortPublication,
@@ -118,6 +124,11 @@ pub use runtime::{
 pub use values::{
     TemplateValueMap, merge_values, parse_values, parse_values_document, template_root,
 };
+
+/// The typed value a template helper set consumes, re-exported so a caller can
+/// build a values file's map without depending on `neotales-sprig` directly.
+#[cfg(feature = "templates")]
+pub use neotales_sprig::Value as TemplateValue;
 
 #[cfg(feature = "templates")]
 pub use template::{

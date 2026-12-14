@@ -21,19 +21,13 @@ fn project(source: &str) -> ComposeProject {
 }
 
 fn pull_only_policy() -> ComposePlanPolicy {
-    ComposePlanPolicy {
-        allow_image_pulls: true,
-        ..ComposePlanPolicy::strict()
-    }
+    ComposePlanPolicy::strict().with_image_pulls(true)
 }
 
 fn create_with(source: &str, policy: ComposePlanPolicy) -> Result<(), String> {
     ComposePlanner::create(
         &project(source),
-        ComposePlanOptions {
-            policy,
-            ..ComposePlanOptions::create()
-        },
+        ComposePlanOptions::create().with_policy(policy),
     )
     .map(|_| ())
     .map_err(|error| error.code().to_owned())
@@ -79,10 +73,7 @@ fn privileged_escapes_are_rejected_by_default() {
 
 #[test]
 fn non_canonical_and_parent_runtime_sockets_are_rejected() {
-    let policy = ComposePlanPolicy {
-        allow_host_paths: true,
-        ..pull_only_policy()
-    };
+    let policy = pull_only_policy().with_host_paths(true);
     for source in [
         "/var/run//docker.sock",
         "/var/run/docker.sock/",
@@ -155,11 +146,9 @@ fn binding_rejects_a_mismatched_project_and_plan() {
     let first = project("name: demo\nservices:\n  app:\n    image: alpine\n");
     let plan = ComposePlanner::create(
         &first,
-        ComposePlanOptions {
-            policy: ComposePlanPolicy::permissive(),
-            ..ComposePlanOptions::create()
-        }
-        .with_default_network(true),
+        ComposePlanOptions::create()
+            .with_policy(ComposePlanPolicy::permissive())
+            .with_default_network(true),
     )
     .expect("plan");
     let other_name = project("name: other\nservices:\n  app:\n    image: alpine\n");
@@ -196,10 +185,7 @@ fn stale_dependency_order_is_an_error_not_a_panic() {
     project.dependency_order = vec!["missing".to_owned()];
     let error = ComposePlanner::create(
         &project,
-        ComposePlanOptions {
-            policy: ComposePlanPolicy::permissive(),
-            ..ComposePlanOptions::create()
-        },
+        ComposePlanOptions::create().with_policy(ComposePlanPolicy::permissive()),
     )
     .unwrap_err();
     assert_eq!(error.code(), "compose_plan_order");
@@ -310,11 +296,9 @@ fn plan_and_binding_are_stable_for_a_normal_document() {
     );
     let plan = ComposePlanner::create(
         &project,
-        ComposePlanOptions {
-            policy: ComposePlanPolicy::permissive(),
-            ..ComposePlanOptions::create()
-        }
-        .with_default_network(true),
+        ComposePlanOptions::create()
+            .with_policy(ComposePlanPolicy::permissive())
+            .with_default_network(true),
     )
     .expect("plan");
     let runtime = ComposeRuntime::bind(&project, &plan).expect("binding");

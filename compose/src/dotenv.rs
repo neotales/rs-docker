@@ -4,6 +4,10 @@ use std::{fmt, fs::File, io::Read, path::Path};
 
 use neotales_dotenv::{Document, Node, QuoteStyle};
 
+/// The source-retaining dotenv document type, re-exported so a caller can name
+/// it without depending on `neotales-dotenv` directly.
+pub use neotales_dotenv::Document as DotenvDocument;
+
 use crate::{
     ComposeError,
     model::is_valid_environment_key,
@@ -18,10 +22,21 @@ use crate::{
 pub const MAX_DOTENV_BYTES: usize = 1024 * 1024;
 
 /// One caller-supplied dotenv document and its diagnostic name.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct DotenvSource {
     path: String,
     source: String,
+}
+
+/// Metadata-only `Debug`: the source text is a caller's secret material.
+impl fmt::Debug for DotenvSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DotenvSource")
+            .field("path", &self.path)
+            .field("source_len", &self.source.len())
+            .finish()
+    }
 }
 
 impl DotenvSource {
@@ -89,10 +104,23 @@ impl fmt::Debug for DotenvOptions<'_> {
 }
 
 /// A parsed source document and the ordered values selected from it.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct LoadedDotenv {
     document: Document,
     values: InterpolationValues,
+}
+
+/// Metadata-only `Debug`: the source text and selected values are a caller's
+/// secret material, so neither is printed.
+impl fmt::Debug for LoadedDotenv {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LoadedDotenv")
+            .field("source_len", &self.document.source().len())
+            .field("nodes", &self.document.nodes().count())
+            .field("values", &self.values.len())
+            .finish()
+    }
 }
 
 impl LoadedDotenv {

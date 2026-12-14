@@ -15,11 +15,9 @@ use neotales_docker_compose::{
 };
 
 fn options(merge: MergePolicy) -> ComposeProjectOptions {
-    ComposeProjectOptions {
-        interpolation: InterpolationPolicy::explicit_values(),
-        merge,
-        ..ComposeProjectOptions::default()
-    }
+    ComposeProjectOptions::default()
+        .with_interpolation(InterpolationPolicy::explicit_values())
+        .with_merge(merge)
 }
 
 fn load(sources: &[(&str, &str)], merge: MergePolicy) -> ComposeProject {
@@ -190,7 +188,7 @@ fn last_wins_replaces_a_whole_service_and_so_loses_the_base_image() {
     assert_eq!(error.code(), "compose_service_requires_image");
     // The merged document has no single file, and the diagnostic says so rather
     // than pointing the reader at one of the inputs.
-    assert_eq!(error.source(), Some("<merged>"));
+    assert_eq!(error.source_path(), Some("<merged>"));
 }
 
 #[test]

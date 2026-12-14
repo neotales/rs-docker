@@ -4,8 +4,10 @@
 //! Implementations of this interface are supplied by the caller and decide
 //! which paths may be read and how glob patterns are expanded.
 
+use std::fmt;
+
 /// A file supplied by a caller-controlled resolver.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ComposeResolvedFile {
     /// Stable identity of the referenced file, also used as its declaring
     /// path. Aliases of the same file must have the same identity.
@@ -14,8 +16,35 @@ pub struct ComposeResolvedFile {
     pub contents: String,
 }
 
+impl ComposeResolvedFile {
+    /// Creates one resolved file from its identity and contents.
+    #[must_use]
+    pub fn new(path: impl Into<String>, contents: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            contents: contents.into(),
+        }
+    }
+}
+
+/// Metadata-only `Debug`: the contents are a caller's file bytes, which may hold
+/// a secret, so only the identity and length are printed.
+impl fmt::Debug for ComposeResolvedFile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ComposeResolvedFile")
+            .field("path", &self.path)
+            .field("contents_len", &self.contents.len())
+            .finish()
+    }
+}
+
 /// Why a document-directed read was not performed.
+///
+/// `#[non_exhaustive]`: a caller matches with a wildcard arm so a future reason
+/// is not a semver break.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ComposeFileReadError {
     /// No file or glob match exists at the requested path.
     NotFound,
@@ -26,6 +55,24 @@ pub enum ComposeFileReadError {
     /// The caller cannot determine a unique, stable file identity.
     Ambiguous,
 }
+
+impl fmt::Display for ComposeFileReadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::NotFound => "no file or glob match exists at the requested path",
+            Self::OutsideRoot => "the path is outside the caller's permitted root",
+            Self::Refused => "the caller's policy refuses this read",
+            Self::Ambiguous => "the caller cannot determine a unique, stable file identity",
+        })
+    }
+}
+
+impl std::error::Error for ComposeFileReadError {}
+
+const _: fn() = || {
+    fn assert_error_bounds<T: std::error::Error + Send + Sync + 'static>() {}
+    assert_error_bounds::<ComposeFileReadError>();
+};
 
 /// Caller-owned authority for files referenced by Compose documents.
 ///

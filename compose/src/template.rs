@@ -211,19 +211,36 @@ pub trait TemplateValues {
 
 impl TemplateValues for InterpolationValues {
     fn template_values(&self) -> BTreeMap<String, Value> {
-        self.iter()
+        let values: BTreeMap<String, Value> = self
+            .iter()
             .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
-            .collect()
+            .collect();
+        with_environment_namespace(values)
     }
 }
 
 impl TemplateValues for Environment {
     fn template_values(&self) -> BTreeMap<String, Value> {
-        self.as_map()
+        let values: BTreeMap<String, Value> = self
+            .as_map()
             .iter()
             .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
-            .collect()
+            .collect();
+        with_environment_namespace(values)
     }
+}
+
+/// Adds the `.env` namespace to a flat value map.
+///
+/// The environment adapters used to return a flat map with no `.env`, so the
+/// `env`/`expandenv` helpers saw an empty environment while `.NAME` worked —
+/// two spellings of one contract that disagreed. The same values are now
+/// reachable both ways, which is what [`crate::template_root`] does for a
+/// structured values file.
+fn with_environment_namespace(mut values: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    let environment = values.clone();
+    values.insert("env".to_owned(), Value::Map(environment));
+    values
 }
 
 impl TemplateValues for BTreeMap<String, Value> {

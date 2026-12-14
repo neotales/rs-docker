@@ -22,10 +22,7 @@ fn external_cache_types_merge_and_render_like_compose_config() {
     let project = ComposeProject::parse_sources(
         &[(base, "base.yaml"), (over, "over.yaml")],
         &InterpolationValues::new(),
-        ComposeProjectOptions {
-            merge: MergePolicy::MergeServices,
-            ..ComposeProjectOptions::default()
-        },
+        ComposeProjectOptions::default().with_merge(MergePolicy::MergeServices),
     )
     .unwrap();
     let rendered = ComposeConfigRenderer::render_yaml(&project);
@@ -62,10 +59,7 @@ fn cache_destinations_merge_and_render() {
     let project = ComposeProject::parse_sources(
         &[(base, "base.yaml"), (over, "over.yaml")],
         &InterpolationValues::new(),
-        ComposeProjectOptions {
-            merge: MergePolicy::MergeServices,
-            ..ComposeProjectOptions::default()
-        },
+        ComposeProjectOptions::default().with_merge(MergePolicy::MergeServices),
     )
     .unwrap();
     let expected = ["type=registry,ref=app:one", "type=registry,ref=app:two"];
@@ -165,10 +159,7 @@ secrets:
 fn build_secret_and_build_fields_merge() {
     let base = "services:\n  app:\n    image: example:test\n    build:\n      context: sub\n      dockerfile: nested/File\n      args: {A: base}\n      secrets: [first]\nsecrets:\n  first: {file: one.txt}\n";
     let over = "services:\n  app:\n    build:\n      target: release\n      args: {B: extra}\n      secrets:\n        - source: second\n          target: token\nsecrets:\n  second: {environment: TOKEN}\n";
-    let options = ComposeProjectOptions {
-        merge: MergePolicy::MergeServices,
-        ..ComposeProjectOptions::default()
-    };
+    let options = ComposeProjectOptions::default().with_merge(MergePolicy::MergeServices);
     let project = ComposeProject::parse_sources(
         &[(base, "base.yaml"), (over, "over.yaml")],
         &InterpolationValues::new(),

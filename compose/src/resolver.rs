@@ -164,7 +164,10 @@ pub fn interpolate(
     policy: InterpolationPolicy,
 ) -> Result<String, ComposeError> {
     let path = "$";
-    if value.contains("{{") || value.contains("}}") {
+    // A Go template must be rendered before this runs. Nested Compose
+    // expressions such as `${A:-${B}}` legitimately contain `}}`, so the check
+    // walks balanced `${...}` spans instead of rejecting any `}}` it sees.
+    if has_template_marker(value) {
         return Err(ComposeError::new(
             "compose_template_rejected",
             "Go-template syntax must be rendered before Compose interpolation",
@@ -184,6 +187,49 @@ pub fn interpolate(
         return Ok(value.to_owned());
     }
     expand_explicit(value, values, policy, path, 0)
+}
+
+/// Whether a value carries a Go-template delimiter outside a balanced
+/// `${...}` expression.
+fn has_template_marker(value: &str) -> bool {
+    let characters: Vec<char> = value.chars().collect();
+    let mut index = 0;
+    while index < characters.len() {
+        if characters[index] == '$' && characters.get(index + 1) == Some(&'{') {
+            if let Some(end) = matching_brace(&characters, index + 1) {
+                index = end + 1;
+                continue;
+            }
+            index += 2;
+            continue;
+        }
+        if characters[index] == '{' && characters.get(index + 1) == Some(&'{') {
+            return true;
+        }
+        if characters[index] == '}' && characters.get(index + 1) == Some(&'}') {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Returns the index of the `}` matching the `{` at `open`.
+fn matching_brace(characters: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (offset, character) in characters[open..].iter().enumerate() {
+        match character {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn resolve_document(
@@ -374,30 +420,28 @@ fn resolve_model(
 
         let mut environment = BTreeMap::new();
         for (key, value) in service.environment {
-            let resolved_key =
-                interpolate(key.as_str(), values, policy.interpolation).map_err(|error| {
-                    rebase_error(&error, &format!("{service_path}.environment.{key}"))
-                })?;
+            // A mapping key is data, not a template: interpolating it would let
+            // a value injected for interpolation choose which environment
+            // variable a service reads. Values are interpolated; names are not.
+            let resolved_key = key;
             if !is_valid_environment_key(&resolved_key) {
                 return Err(ComposeError::new(
                     "compose_invalid_environment_name",
                     "expanded environment name is not a valid environment variable",
                     None,
-                    format!("{service_path}.environment.{key}"),
+                    format!("{service_path}.environment.{resolved_key}"),
                 ));
             }
+            let path = format!("{service_path}.environment.{resolved_key}");
             let resolved_value = match value {
-                Some(value) => {
-                    interpolate(value.as_str(), values, policy.interpolation).map_err(|error| {
-                        rebase_error(&error, &format!("{service_path}.environment.{key}"))
-                    })?
-                }
+                Some(value) => interpolate(value.as_str(), values, policy.interpolation)
+                    .map_err(|error| rebase_error(&error, &path))?,
                 None if policy.interpolation.mode == InterpolationMode::Disabled => {
                     return Err(ComposeError::new(
                         "compose_interpolation_disabled",
                         "pass-through environment values require explicit interpolation",
                         None,
-                        format!("{service_path}.environment.{key}"),
+                        path,
                     ));
                 }
                 None => match values.get(&resolved_key) {
@@ -409,7 +453,7 @@ fn resolve_model(
                                 "required environment variable '{resolved_key}' is not injected"
                             ),
                             None,
-                            format!("{service_path}.environment.{key}"),
+                            path,
                         ));
                     }
                     None => String::new(),
@@ -441,7 +485,7 @@ fn rebase_error(error: &ComposeError, path: &str) -> ComposeError {
     ComposeError::new(
         error.code(),
         error.message(),
-        error.source().map(str::to_owned),
+        error.source_path().map(str::to_owned),
         path,
     )
 }
@@ -490,10 +534,7 @@ fn expand_explicit(
             ));
         }
         if next == '{' {
-            let Some(relative_end) = characters[index + 2..]
-                .iter()
-                .position(|character| *character == '}')
-            else {
+            let Some(end) = matching_brace(&characters, index + 1) else {
                 return Err(ComposeError::new(
                     "compose_invalid_interpolation",
                     "interpolation expression is missing a closing brace",
@@ -501,7 +542,6 @@ fn expand_explicit(
                     path,
                 ));
             };
-            let end = index + 2 + relative_end;
             let expression: String = characters[index + 2..end].iter().collect();
             let (name, operator, fallback) = parse_expression(&expression).map_err(|message| {
                 ComposeError::new("compose_invalid_interpolation", message, None, path)

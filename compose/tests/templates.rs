@@ -226,3 +226,21 @@ fn null_does_not_forgive_walking_through_a_missing_variable() {
         "walking through a variable that is not there is a mistake either way"
     );
 }
+
+/// The `.env` namespace and the flat value names are one contract.
+///
+/// The environment adapters used to return a flat map with no `.env`, so
+/// `.ROOT` worked while `.env.ROOT` and `env "ROOT"` saw nothing. Both spellings
+/// now read the same values, which is what a template written against the
+/// reference expects.
+#[test]
+fn the_environment_namespace_agrees_with_the_flat_values() {
+    let values = InterpolationValues::from_pairs([("ROOT", "compose")]);
+    let rendered = render_template(
+        "{{ .ROOT }}/{{ .env.ROOT }}/{{ env \"ROOT\" }}",
+        &values,
+        &TemplateOptions::default(),
+    )
+    .expect("renders");
+    assert_eq!(rendered, "compose/compose/compose");
+}

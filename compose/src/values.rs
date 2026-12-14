@@ -62,7 +62,9 @@ pub fn parse_values(content: &str, path: &str) -> Result<TemplateValueMap, Compo
         // is known. The crate's YAML reader keeps numbers and booleans distinct,
         // which is what a template's `if` and number rendering depend on.
         let value = crate::yaml::parse_document(content, path)
-            .map_err(|error| values_error(path, error.message()))?;
+            .map_err(|error| values_parse_error(path, &error))?;
+        // A repeated key in a values file is a mistake, not a last-won value.
+        crate::yaml::reject_duplicate_keys(&value, path, "$")?;
         crate::yaml::to_json_value(&value).ok_or_else(|| {
             ComposeError::new(
                 "compose_values_invalid",
@@ -180,6 +182,31 @@ fn json_to_value(value: serde_json::Value) -> Value {
     }
 }
 
+/// Wraps a YAML decode failure, keeping the decoder's own error code.
+///
+/// A duplicate key must still be reported as `compose_duplicate_key` after it
+/// passes through the values loader; rewriting every failure to
+/// `compose_values_invalid` collapsed two diagnostics a caller distinguishes.
+fn values_parse_error(path: &str, error: &ComposeError) -> ComposeError {
+    // A duplicate key is a diagnostic a caller distinguishes from "this file is
+    // not YAML", so it keeps its code. Every other decode failure is reported as
+    // a values-file problem, which is what a reader of that file acts on.
+    let code = if error.code() == "compose_duplicate_key" {
+        "compose_duplicate_key"
+    } else {
+        "compose_values_invalid"
+    };
+    ComposeError::new(
+        code,
+        format!(
+            "failed to read Compose values file '{path}': {}",
+            error.message()
+        ),
+        Some(path.to_owned()),
+        "$",
+    )
+}
+
 /// Wraps a decode failure with the file it came from.
 fn values_error(path: &str, error: impl std::fmt::Display) -> ComposeError {
     ComposeError::new(
@@ -244,7 +271,8 @@ where
         serde_json::from_str(content).map_err(|error| values_error(path, error))
     } else {
         let value = crate::yaml::parse_document(content, path)
-            .map_err(|error| values_error(path, error.message()))?;
+            .map_err(|error| values_parse_error(path, &error))?;
+        crate::yaml::reject_duplicate_keys(&value, path, "$")?;
         let json = crate::yaml::to_json_value(&value).ok_or_else(|| {
             ComposeError::new(
                 "compose_values_invalid",

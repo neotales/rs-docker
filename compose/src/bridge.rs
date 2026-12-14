@@ -155,19 +155,14 @@ fn service_from_project(
         name: name.to_owned(),
         image: service.image.clone(),
         replicas: service.replicas,
+        // Environment *values* are redacted by role. The bridge is a diagnostic
+        // projection, and an environment value is arbitrary caller text with no
+        // schema, so guessing from a key-name heuristic both missed secrets and
+        // exposed ones it did not recognize.
         environment: service
             .environment
-            .iter()
-            .map(|(key, value)| {
-                (
-                    key.clone(),
-                    if sensitive_name(key) {
-                        "<redacted>".to_owned()
-                    } else {
-                        value.clone()
-                    },
-                )
-            })
+            .keys()
+            .map(|key| (key.clone(), "<redacted>".to_owned()))
             .collect(),
         ports: service
             .ports
@@ -182,22 +177,6 @@ fn service_from_project(
         volumes: volume_names,
         networks: network_names,
     }
-}
-
-fn sensitive_name(value: &str) -> bool {
-    let value = value.to_ascii_lowercase();
-    [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "credential",
-        "api_key",
-        "apikey",
-        "auth",
-    ]
-    .iter()
-    .any(|needle| value.contains(needle))
 }
 
 #[cfg(test)]

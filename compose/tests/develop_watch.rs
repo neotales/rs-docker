@@ -90,10 +90,7 @@ fn develop_survives_overrides_and_extends() {
     use neotales_docker_compose::MergePolicy;
     let base = "services:\n  web:\n    image: alpine\n    develop:\n      watch:\n        - path: src\n          action: rebuild\n";
     let override_source = "services:\n  web:\n    hostname: example\n";
-    let options = ComposeProjectOptions {
-        merge: MergePolicy::MergeServices,
-        ..ComposeProjectOptions::default()
-    };
+    let options = ComposeProjectOptions::default().with_merge(MergePolicy::MergeServices);
     let project = ComposeProject::parse_sources(
         &[(base, "base.yaml"), (override_source, "override.yaml")],
         &InterpolationValues::new(),

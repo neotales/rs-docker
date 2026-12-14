@@ -5,6 +5,7 @@ use serde::Serialize;
 /// Severity attached to a Compose diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum DiagnosticSeverity {
     /// A non-fatal policy or normalization observation.
     Warning,
@@ -18,6 +19,7 @@ pub enum DiagnosticSeverity {
 /// the caller-supplied document path and `path` is the normalized model path,
 /// for example `$.services.web.image`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct ComposeDiagnostic {
     /// Stable machine-readable diagnostic code.
     pub code: String,
@@ -37,7 +39,11 @@ pub struct ComposeDiagnostic {
 /// Errors contain model paths and variable names, never the value of an
 /// interpolated variable.  This keeps diagnostics safe to log when a caller
 /// injects credentials or other secret-like values.
+///
+/// The type is `#[non_exhaustive]`: accessors are the stable surface, and a
+/// future structured cause does not become a semver break.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ComposeError {
     code: String,
     message: String,
@@ -73,8 +79,12 @@ impl ComposeError {
     }
 
     /// Returns the caller-supplied source document path, if one was supplied.
+    ///
+    /// Named `source_path` rather than `source` so it cannot be confused with
+    /// [`std::error::Error::source`], which describes a chained cause rather
+    /// than the document the problem was found in.
     #[must_use]
-    pub fn source(&self) -> Option<&str> {
+    pub fn source_path(&self) -> Option<&str> {
         self.source.as_deref()
     }
 
@@ -112,3 +122,10 @@ impl fmt::Display for ComposeError {
 }
 
 impl std::error::Error for ComposeError {}
+
+const _: fn() = || {
+    /// Compile-time proof that the public error type travels through the usual
+    /// bounds, so a caller can box it, send it, and share it across threads.
+    fn assert_error_bounds<T: std::error::Error + Send + Sync + 'static>() {}
+    assert_error_bounds::<ComposeError>();
+};

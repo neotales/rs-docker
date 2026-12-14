@@ -41,6 +41,7 @@ pub const COMPOSE_DEFAULT_NETWORK_KEY: &str = "default";
 /// The explicit Engine intent represented by one plan operation.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ComposePlanOperationKind {
     /// Pull an image.
     PullImage,
@@ -114,7 +115,12 @@ pub struct ComposePolicyViolation {
 }
 
 /// Explicit gates for operations that can expose the host or daemon.
+///
+/// `#[non_exhaustive]` because a new host-impacting surface — a device rule, a
+/// namespace mode — adds a gate, and a caller must opt in to it rather than
+/// inherit a default that permits something new.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ComposePlanPolicy {
     /// Permit bind mounts from the host.
     pub allow_host_paths: bool,
@@ -188,10 +194,65 @@ impl ComposePlanPolicy {
             operation: operation.clone(),
         })
     }
+
+    /// Returns this policy with the host-path gate set.
+    #[must_use]
+    pub const fn with_host_paths(mut self, allowed: bool) -> Self {
+        self.allow_host_paths = allowed;
+        self
+    }
+
+    /// Returns this policy with the device gate set.
+    #[must_use]
+    pub const fn with_devices(mut self, allowed: bool) -> Self {
+        self.allow_devices = allowed;
+        self
+    }
+
+    /// Returns this policy with the privileged-service gate set.
+    #[must_use]
+    pub const fn with_privileged_services(mut self, allowed: bool) -> Self {
+        self.allow_privileged_services = allowed;
+        self
+    }
+
+    /// Returns this policy with the published-port gate set.
+    #[must_use]
+    pub const fn with_published_ports(mut self, allowed: bool) -> Self {
+        self.allow_published_ports = allowed;
+        self
+    }
+
+    /// Returns this policy with the image-pull gate set.
+    #[must_use]
+    pub const fn with_image_pulls(mut self, allowed: bool) -> Self {
+        self.allow_image_pulls = allowed;
+        self
+    }
+
+    /// Returns this policy with the build-context gate set.
+    #[must_use]
+    pub const fn with_build_contexts(mut self, allowed: bool) -> Self {
+        self.allow_build_contexts = allowed;
+        self
+    }
+
+    /// Returns this policy with the Docker-socket gate set.
+    #[must_use]
+    pub const fn with_docker_socket_mounts(mut self, allowed: bool) -> Self {
+        self.allow_docker_socket_mounts = allowed;
+        self
+    }
 }
 
 /// Options controlling a local Compose plan.
+///
+/// `#[non_exhaustive]`: the named constructors ([`Self::create`],
+/// [`Self::down`], [`Self::applied_create`], [`Self::applied_up`]) and the
+/// `with_*` builders are the stable way to build a value, so a new switch does
+/// not become a semver break.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ComposePlanOptions {
     /// Include image pull operations.
     pub pull_images: bool,
@@ -221,10 +282,7 @@ impl Default for ComposePlanOptions {
             // Requesting pulls is the opt-in: the policy field itself defaults
             // closed, and this options value is what says the caller wants the
             // pull operations the flag above asks for.
-            policy: ComposePlanPolicy {
-                allow_image_pulls: true,
-                ..ComposePlanPolicy::strict()
-            },
+            policy: ComposePlanPolicy::strict().with_image_pulls(true),
         }
     }
 }
@@ -239,15 +297,7 @@ impl ComposePlanOptions {
             include_down_operations: false,
             default_network: false,
             remove_volumes: false,
-            policy: ComposePlanPolicy {
-                allow_host_paths: false,
-                allow_devices: false,
-                allow_privileged_services: false,
-                allow_published_ports: false,
-                allow_image_pulls: true,
-                allow_build_contexts: false,
-                allow_docker_socket_mounts: false,
-            },
+            policy: ComposePlanPolicy::strict().with_image_pulls(true),
         }
     }
 
@@ -277,6 +327,34 @@ impl ComposePlanOptions {
     #[must_use]
     pub const fn with_default_network(mut self, enabled: bool) -> Self {
         self.default_network = enabled;
+        self
+    }
+
+    /// Returns these options with a different explicit policy.
+    #[must_use]
+    pub const fn with_policy(mut self, policy: ComposePlanPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Enables or disables image pull operations.
+    #[must_use]
+    pub const fn with_pull_images(mut self, enabled: bool) -> Self {
+        self.pull_images = enabled;
+        self
+    }
+
+    /// Enables or disables start operations after container creation.
+    #[must_use]
+    pub const fn with_start_services(mut self, enabled: bool) -> Self {
+        self.start_services = enabled;
+        self
+    }
+
+    /// Enables or disables teardown operations.
+    #[must_use]
+    pub const fn with_down_operations(mut self, enabled: bool) -> Self {
+        self.include_down_operations = enabled;
         self
     }
 
@@ -355,6 +433,22 @@ impl ComposePlanner {
         // must become an error here rather than a panic or a mis-ordered plan.
         crate::project::validate_dependency_order(project)?;
         let dependency_order = crate::project::dependency_order(&project.services)?;
+        // A fixed container name is one container. Two replicas would both ask
+        // for it, so the second create could never succeed; refusing here beats
+        // a plan whose operations collide at execution time.
+        for (name, service) in &project.services {
+            if service.container_name.is_some() && service.replicas > 1 {
+                return Err(ComposeError::new(
+                    "compose_container_name_replicas_conflict",
+                    format!(
+                        "service '{name}' declares container_name with {} replicas",
+                        service.replicas
+                    ),
+                    None,
+                    format!("$.services.{name}.container_name"),
+                ));
+            }
+        }
 
         if options.include_down_operations {
             // Teardown is planned from the model alone. Creation and build gates
@@ -390,9 +484,7 @@ impl ComposePlanner {
                 }
             }
             for (key, resource) in project.networks.iter().rev() {
-                if resource.external
-                    || (options.default_network && key == COMPOSE_DEFAULT_NETWORK_KEY)
-                {
+                if resource.external {
                     continue;
                 }
                 add_operation(
@@ -407,7 +499,10 @@ impl ComposePlanner {
                     options.policy,
                 )?;
             }
-            if options.default_network && project.uses_default_network() {
+            if options.default_network
+                && project.manages_default_network()
+                && !project.networks.contains_key(COMPOSE_DEFAULT_NETWORK_KEY)
+            {
                 add_operation(
                     &mut operations,
                     operation(
@@ -442,7 +537,10 @@ impl ComposePlanner {
             // Compose attaches every service without a declared network to
             // `<project>_default`. The network is planned first so creation,
             // rollback, and teardown order stay deterministic.
-            if options.default_network && project.uses_default_network() {
+            if options.default_network
+                && project.manages_default_network()
+                && !project.networks.contains_key(COMPOSE_DEFAULT_NETWORK_KEY)
+            {
                 add_operation(
                     &mut operations,
                     operation(
@@ -456,9 +554,11 @@ impl ComposePlanner {
                 )?;
             }
             for (key, resource) in &project.networks {
-                if resource.external
-                    || (options.default_network && key == COMPOSE_DEFAULT_NETWORK_KEY)
-                {
+                // Every non-external declared network is created, including a
+                // declared `default`: an explicit declaration is something the
+                // project owns, and skipping it would leave the services that
+                // attach to it without a network.
+                if resource.external {
                     continue;
                 }
                 let name = project.resource_name(key, true);
@@ -516,21 +616,28 @@ impl ComposePlanner {
                 if options.pull_images
                     && !matches!(service.pull_policy.as_deref(), Some("never" | "build"))
                 {
-                    let mut intent = BTreeMap::new();
-                    if let Some(policy) = &service.pull_policy {
-                        intent.insert("pull_policy".to_owned(), policy.clone());
+                    // Two services may share an image, and a plan whose
+                    // operations repeat an identifier is not executable: the
+                    // executor would pull the same reference twice and a caller
+                    // that indexes by id would lose one. One pull per image.
+                    let pull_id = format!("pull:{}", service.image);
+                    if !operations.iter().any(|existing| existing.id == pull_id) {
+                        let mut intent = BTreeMap::new();
+                        if let Some(policy) = &service.pull_policy {
+                            intent.insert("pull_policy".to_owned(), policy.clone());
+                        }
+                        add_operation(
+                            &mut operations,
+                            operation(
+                                "pull",
+                                ComposePlanOperationKind::PullImage,
+                                service.image.clone(),
+                                labels.clone(),
+                                intent,
+                            ),
+                            options.policy,
+                        )?;
                     }
-                    add_operation(
-                        &mut operations,
-                        operation(
-                            "pull",
-                            ComposePlanOperationKind::PullImage,
-                            service.image.clone(),
-                            labels.clone(),
-                            intent,
-                        ),
-                        options.policy,
-                    )?;
                 }
                 if let Some(build) = &service.build {
                     let mut intent = build_intent(build);
@@ -578,6 +685,20 @@ impl ComposePlanner {
             }
         }
 
+        // Every operation identifier must be unique: a fixed `container_name`
+        // shared by two services, or a duplicate pull, would otherwise produce
+        // a plan a caller cannot index and an executor cannot address.
+        let mut seen = std::collections::BTreeSet::new();
+        for operation in &operations {
+            if !seen.insert(operation.id.as_str()) {
+                return Err(ComposeError::new(
+                    "compose_plan_duplicate_operation",
+                    format!("plan operation '{}' appears more than once", operation.id),
+                    None,
+                    "$.plan",
+                ));
+            }
+        }
         Ok(ComposePlan {
             project_name: project.name.clone(),
             configuration_digest,
@@ -643,18 +764,14 @@ fn resource_labels(
     digest: &str,
     labels: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
+    // A plan is the redacted artifact, so every *user* label is redacted by
+    // role rather than by guessing from its key name: a label value is arbitrary
+    // caller text with no schema this crate can inspect, and a name heuristic
+    // both misses (`OTP_SEED`) and misfires (`AUTHORITY_URL`). The ownership
+    // labels inserted below are this crate's own and stay readable.
     let mut result = labels
-        .iter()
-        .map(|(key, value)| {
-            (
-                key.clone(),
-                if sensitive_name(key) {
-                    "<redacted>".to_owned()
-                } else {
-                    value.clone()
-                },
-            )
-        })
+        .keys()
+        .map(|key| (key.clone(), "<redacted>".to_owned()))
         .collect::<BTreeMap<_, _>>();
     result.insert(
         "com.docker.compose.project".to_owned(),
@@ -869,7 +986,7 @@ impl ComposeConfigRenderer {
     /// argument over a shared value.
     #[must_use]
     pub fn render_yaml(project: &ComposeProject) -> String {
-        render_yaml_config(project, true, &ComposeRenderOptions::default())
+        render_yaml_config(project, false, &ComposeRenderOptions::default())
     }
 
     /// Renders a project as YAML in the Docker CLI's style, resolving relative
@@ -879,7 +996,7 @@ impl ComposeConfigRenderer {
         project: &ComposeProject,
         options: &ComposeRenderOptions<'_>,
     ) -> String {
-        render_yaml_config(project, true, options)
+        render_yaml_config(project, false, options)
     }
 
     /// Renders a project in the Swarm Compose v3 form `docker stack config`
@@ -921,7 +1038,7 @@ impl ComposeConfigRenderer {
         project: &ComposeProject,
         options: &ComposeRenderOptions<'_>,
     ) -> String {
-        crate::plan_yaml::to_yaml(&render_stack_document(project, true, options))
+        crate::plan_yaml::to_yaml(&render_stack_document(project, false, options))
     }
 
     /// Returns the SHA-256 digest of the rendered, redacted configuration.
@@ -1033,16 +1150,18 @@ const SERVICE_KEY_ORDER: &[&str] = &[
     "working_dir",
 ];
 
-/// Renders the project as deterministic pretty JSON.
+/// Renders the project as canonical pretty JSON with explicitly sorted keys.
+///
+/// The sort is done here rather than left to `serde_json::Map`, whose order
+/// follows the `preserve_order` Cargo feature. A configuration digest has to be
+/// the same bytes whether or not another crate in the build graph enabled that
+/// feature, so the order is explicit.
 fn render_config(
     project: &ComposeProject,
     redact: bool,
     options: &ComposeRenderOptions<'_>,
 ) -> String {
-    serde_json::to_string_pretty(
-        &render_document(project, redact, options, ComposeDialect::Spec).to_json_value(),
-    )
-    .expect("normalized Compose project must serialize")
+    render_document(project, redact, options, ComposeDialect::Spec).to_canonical_json()
 }
 
 /// Renders the project as YAML in the Docker CLI's style.
@@ -1130,9 +1249,15 @@ fn render_stack_document(
     }
 
     // The implicit `default` network is a Compose-spec concept. A v3 service that
-    // names no network is attached to none, so the synthesized attachment and the
-    // synthesized top-level declaration both come out.
-    if let Some(OrderedValue::Mapping(networks)) = root.get("networks").cloned() {
+    // names no network is attached to none, so a *synthesized* attachment and
+    // declaration both come out. A `default` the document actually declared is a
+    // real network and stays: only the synthesized one is a Compose-spec artifact.
+    let declares_default_network = project
+        .networks
+        .contains_key(crate::COMPOSE_DEFAULT_NETWORK_KEY);
+    if !declares_default_network
+        && let Some(OrderedValue::Mapping(networks)) = root.get("networks").cloned()
+    {
         let mut declared = networks;
         declared.remove(crate::COMPOSE_DEFAULT_NETWORK_KEY);
         if declared.is_empty() {
@@ -1249,9 +1374,19 @@ fn render_stack_document(
             // what Docker prints. Emitting both would be a count the v3 reader
             // ignores, and one that disagrees with `deploy` if either was edited.
             item.remove("replicas");
-            // A service attached to the synthesized default network shows that
+            // A service attached to the *synthesized* default network shows that
             // attachment as `networks: {default: null}`; v3 has no such network.
-            if let Some(OrderedValue::Mapping(attachments)) = item.get("networks").cloned() {
+            // A service that names `default` itself keeps the attachment when the
+            // document also declared the network.
+            let names_default = project.services.get(name).is_some_and(|service| {
+                service
+                    .networks
+                    .iter()
+                    .any(|network| network.name == crate::COMPOSE_DEFAULT_NETWORK_KEY)
+            });
+            if !names_default
+                && let Some(OrderedValue::Mapping(attachments)) = item.get("networks").cloned()
+            {
                 let mut declared = attachments;
                 declared.remove(crate::COMPOSE_DEFAULT_NETWORK_KEY);
                 if declared.is_empty() {
@@ -1390,7 +1525,7 @@ fn render_document(
                 service
                     .volumes
                     .iter()
-                    .map(|mount| render_mount(mount, options, dialect))
+                    .map(|mount| render_mount(mount, options, dialect, redact))
                     .collect(),
             ),
         );
@@ -2195,6 +2330,7 @@ fn render_mount(
     mount: &crate::ComposeMount,
     options: &ComposeRenderOptions<'_>,
     dialect: ComposeDialect,
+    redact: bool,
 ) -> plan_yaml::OrderedValue {
     let mut entry = crate::plan_yaml::OrderedMap::new();
     entry.insert(
@@ -2209,6 +2345,13 @@ fn render_mount(
         entry.insert(
             "source",
             match mount.kind {
+                // A bind source is a host path, which is caller infrastructure
+                // and may name a private directory, so the plan redacts it by
+                // role. The runtime binding keeps it: that is where the value is
+                // actually used.
+                ComposeMountKind::Bind if redact => {
+                    crate::plan_yaml::OrderedValue::string("<redacted>")
+                }
                 ComposeMountKind::Bind => resolved_source(options, Some(source)),
                 ComposeMountKind::Volume | ComposeMountKind::Tmpfs => {
                     crate::plan_yaml::OrderedValue::string(source)
@@ -2697,6 +2840,9 @@ fn render_deploy(
     if let Some(update) = &deploy.update_config {
         entry.insert("update_config", render_update_config(update));
     }
+    if let Some(rollback) = &deploy.rollback_config {
+        entry.insert("rollback_config", render_update_config(rollback));
+    }
     if !deploy.limits.is_empty() || !deploy.reservations.is_empty() {
         let mut resources = crate::plan_yaml::OrderedMap::new();
         if !deploy.limits.is_empty() {
@@ -3077,7 +3223,18 @@ fn resource_map(
 /// `go-yaml` sorts the keys of a Go map when it marshals one, which is why
 /// `environment`, `labels`, `sysctls` and `deploy.resources.limits` come out
 /// alphabetized while the blocks Compose models as structs do not. Going through
-/// `serde_json::Map` — a `BTreeMap` — reproduces that for free.
+/// `serde_json::Map` reproduces that for free.
+fn json_list(values: &[String]) -> plan_yaml::OrderedValue {
+    plan_yaml::OrderedValue::sequence(values.iter().map(plan_yaml::OrderedValue::string).collect())
+}
+
+/// Redacts every value of a mapping whose role can carry a secret.
+///
+/// The decision is made from the *field*, not from the key name: an
+/// `environment`, a set of build arguments, or a set of labels is caller text
+/// with no schema, so every value in one is replaced. A key-name heuristic was
+/// the previous rule, and it both missed names it did not know (`OTP_SEED`) and
+/// redacted names that were not secrets (`AUTHORITY_URL`).
 fn redacted_map(values: &BTreeMap<String, String>, redact: bool) -> plan_yaml::OrderedValue {
     plan_yaml::OrderedValue::from(serde_json::Value::Object(
         values
@@ -3085,7 +3242,7 @@ fn redacted_map(values: &BTreeMap<String, String>, redact: bool) -> plan_yaml::O
             .map(|(key, value)| {
                 (
                     key.clone(),
-                    serde_json::Value::String(if redact && sensitive_name(key) {
+                    serde_json::Value::String(if redact {
                         "<redacted>".to_owned()
                     } else {
                         value.clone()
@@ -3094,26 +3251,6 @@ fn redacted_map(values: &BTreeMap<String, String>, redact: bool) -> plan_yaml::O
             })
             .collect(),
     ))
-}
-
-fn json_list(values: &[String]) -> plan_yaml::OrderedValue {
-    plan_yaml::OrderedValue::sequence(values.iter().map(plan_yaml::OrderedValue::string).collect())
-}
-
-fn sensitive_name(value: &str) -> bool {
-    let value = value.to_ascii_lowercase();
-    [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "credential",
-        "api_key",
-        "apikey",
-        "auth",
-    ]
-    .iter()
-    .any(|needle| value.contains(needle))
 }
 
 pub(crate) fn digest(value: &str) -> String {
@@ -3153,22 +3290,12 @@ mod tests {
             "name: demo\nservices:\n  app:\n    image: alpine\n    environment:\n      API_TOKEN: super-secret\n    ports: ['8080:80']\n",
         );
         let policy = ComposePlanPolicy::permissive();
-        let first = ComposePlanner::create(
-            &project,
-            ComposePlanOptions {
-                policy,
-                ..ComposePlanOptions::default()
-            },
-        )
-        .expect("plan");
-        let second = ComposePlanner::create(
-            &project,
-            ComposePlanOptions {
-                policy,
-                ..ComposePlanOptions::default()
-            },
-        )
-        .expect("plan");
+        let first =
+            ComposePlanner::create(&project, ComposePlanOptions::default().with_policy(policy))
+                .expect("plan");
+        let second =
+            ComposePlanner::create(&project, ComposePlanOptions::default().with_policy(policy))
+                .expect("plan");
         assert_eq!(first, second);
         assert!(!first.config_json.contains("super-secret"));
         assert!(!first.to_json().contains("super-secret"));
@@ -3411,10 +3538,7 @@ networks:
             PARITY_SOURCE,
             "compose.yaml",
             &InterpolationValues::new(),
-            ComposeProjectOptions {
-                profiles: ["*".to_owned()].into_iter().collect(),
-                ..ComposeProjectOptions::default()
-            },
+            ComposeProjectOptions::default().with_profiles(["*".to_owned()]),
         )
         .expect("the parity document loads")
     }

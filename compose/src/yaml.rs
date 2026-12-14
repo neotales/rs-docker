@@ -536,6 +536,50 @@ fn normalize_float(text: &str) -> String {
     format!("{sign}{digits}")
 }
 
+/// Rejects a duplicate mapping key anywhere in a tree, naming its location.
+///
+/// The tree keeps duplicates so a normalizer can report them; anything that
+/// consumes the tree without its own key checks — a values file, for one — calls
+/// this so a repeated key is an error rather than a silently last-won value.
+#[cfg(feature = "templates")]
+pub(crate) fn reject_duplicate_keys(
+    value: &YamlValue,
+    source: &str,
+    field: &str,
+) -> Result<(), ComposeError> {
+    match value {
+        YamlValue::Mapping(mapping) => {
+            let mut seen = std::collections::BTreeSet::new();
+            for (key, child) in mapping {
+                let Some(key) = key.as_str() else {
+                    return Err(ComposeError::new(
+                        "compose_invalid_key",
+                        "mapping keys must be strings",
+                        Some(source.to_owned()),
+                        field.to_owned(),
+                    ));
+                };
+                if !seen.insert(key.to_owned()) {
+                    return Err(ComposeError::new(
+                        "compose_duplicate_key",
+                        format!("duplicate mapping key '{key}'"),
+                        Some(source.to_owned()),
+                        format!("{field}.{key}"),
+                    ));
+                }
+                reject_duplicate_keys(child, source, &format!("{field}.{key}"))?;
+            }
+        }
+        YamlValue::Sequence(items) => {
+            for (index, child) in items.iter().enumerate() {
+                reject_duplicate_keys(child, source, &format!("{field}[{index}]"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Converts an already-decoded JSON value into the crate-private tree.
 ///
 /// JSON is only used by [`crate::ComposeDocument::parse_json`], which has

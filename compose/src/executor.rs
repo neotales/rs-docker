@@ -17,12 +17,66 @@ use crate::{ComposeError, ComposePlan, ComposePlanOperation, ComposePlanOperatio
 pub type ComposeOperationFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, ComposeExecutionError>> + Send + 'a>>;
 
+/// What happened when a created resource was removed during rollback.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ComposeRollbackOutcome {
+    /// Rollback operation identifier, derived from the create it undoes.
+    pub operation_id: String,
+    /// The error the sink reported, if the removal failed.
+    pub error: Option<ComposeExecutionError>,
+}
+
+impl ComposeRollbackOutcome {
+    /// Creates a successful rollback outcome.
+    #[must_use]
+    pub fn succeeded(operation_id: impl Into<String>) -> Self {
+        Self {
+            operation_id: operation_id.into(),
+            error: None,
+        }
+    }
+
+    /// Creates a failed rollback outcome.
+    #[must_use]
+    pub fn failed(operation_id: impl Into<String>, error: ComposeExecutionError) -> Self {
+        Self {
+            operation_id: operation_id.into(),
+            error: Some(error),
+        }
+    }
+
+    /// Returns whether the removal succeeded.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// Metadata-only `Debug`: the nested error's raw text is never printed.
+impl std::fmt::Debug for ComposeRollbackOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeRollbackOutcome")
+            .field("operation_id", &self.operation_id)
+            .field("ok", &self.is_ok())
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 /// A safe error raised while applying a Compose plan.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+///
+/// `#[non_exhaustive]` and accessor-based: the structured completed operations
+/// and rollback outcomes are additive, and a caller reads them rather than
+/// constructing the value with a struct literal.
+#[derive(Clone, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ComposeExecutionError {
     code: String,
     message: String,
     raw: Option<String>,
+    completed: Vec<ComposeOperationResult>,
+    rollback: Vec<ComposeRollbackOutcome>,
 }
 
 impl ComposeExecutionError {
@@ -33,17 +87,34 @@ impl ComposeExecutionError {
             code: code.into(),
             message: message.into(),
             raw: None,
+            completed: Vec::new(),
+            rollback: Vec::new(),
         }
     }
 
     /// Attaches unmodified lower-layer error text for caller-owned raw output.
     ///
-    /// The text is never included in [`Self::message`] and is not used to build
-    /// diagnostics; a caller that renders raw errors decides whether to print
-    /// it. Values that could contain secrets must not be attached.
+    /// The text is never included in [`Self::message`], never printed by
+    /// [`std::fmt::Debug`], and is not used to build diagnostics; a caller that
+    /// renders raw errors decides whether to print it. Values that could contain
+    /// secrets must not be attached.
     #[must_use]
     pub fn with_raw(mut self, raw: impl Into<String>) -> Self {
         self.raw = Some(raw.into());
+        self
+    }
+
+    /// Attaches the operations that had completed before the failure.
+    #[must_use]
+    pub fn with_completed(mut self, completed: Vec<ComposeOperationResult>) -> Self {
+        self.completed = completed;
+        self
+    }
+
+    /// Attaches the outcomes of the rollback attempts.
+    #[must_use]
+    pub fn with_rollback(mut self, rollback: Vec<ComposeRollbackOutcome>) -> Self {
+        self.rollback = rollback;
         self
     }
 
@@ -64,6 +135,37 @@ impl ComposeExecutionError {
     pub fn raw(&self) -> Option<&str> {
         self.raw.as_deref()
     }
+
+    /// Returns the operations that had completed before the failure.
+    ///
+    /// The primary error is retained alongside this record rather than replaced
+    /// by it: a caller needs both what failed and what had already happened, and
+    /// discarding either makes a partial application impossible to reconcile.
+    #[must_use]
+    pub fn completed(&self) -> &[ComposeOperationResult] {
+        &self.completed
+    }
+
+    /// Returns what the rollback attempts did, when rollback was enabled.
+    #[must_use]
+    pub fn rollback_outcomes(&self) -> &[ComposeRollbackOutcome] {
+        &self.rollback
+    }
+}
+
+/// Metadata-only `Debug`: `raw` is lower-layer text that may echo a secret, so
+/// it is reported as present or absent and never printed.
+impl std::fmt::Debug for ComposeExecutionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComposeExecutionError")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("has_raw", &self.raw.is_some())
+            .field("completed", &self.completed.len())
+            .field("rollback", &self.rollback)
+            .finish()
+    }
 }
 
 impl std::fmt::Display for ComposeExecutionError {
@@ -80,8 +182,14 @@ impl From<ComposeError> for ComposeExecutionError {
     }
 }
 
+const _: fn() = || {
+    fn assert_error_bounds<T: std::error::Error + Send + Sync + 'static>() {}
+    assert_error_bounds::<ComposeExecutionError>();
+};
+
 /// Result of applying one explicit operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ComposeOperationResult {
     /// Operation identifier that was executed.
     pub operation_id: String,
@@ -116,7 +224,7 @@ pub trait ComposeOperationSink {
 }
 
 /// Cooperative cancellation and rollback policy for the executor.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ComposeExecutionOptions {
     /// Optional callback checked before each operation.
     pub is_cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -147,6 +255,17 @@ impl ComposeExecutionOptions {
     pub const fn with_rollback(mut self, enabled: bool) -> Self {
         self.rollback_on_failure = enabled;
         self
+    }
+}
+
+impl Default for ComposeExecutionOptions {
+    /// The same value [`Self::new`] returns.
+    ///
+    /// A derived `Default` would leave `rollback_on_failure` at `false`, so
+    /// `ComposeExecutionOptions::default()` and `new()` described two different
+    /// policies and a caller picking the "obvious" one silently got no rollback.
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -238,13 +357,13 @@ where
         .filter(|operation| include(operation))
     {
         if cancelled(options) {
-            if options.rollback_on_failure {
-                rollback(sink, &created).await;
-            }
+            let rollback = rollback(sink, &created, options).await;
             return Err(ComposeExecutionError::new(
                 "compose_cancelled",
                 "Compose operation was cancelled",
-            ));
+            )
+            .with_completed(completed)
+            .with_rollback(rollback));
         }
         match sink.execute(operation).await {
             Ok(result) => {
@@ -254,23 +373,40 @@ where
                 completed.push(result);
             }
             Err(error) => {
-                if options.rollback_on_failure {
-                    rollback(sink, &created).await;
-                }
-                return Err(error);
+                let rollback = rollback(sink, &created, options).await;
+                return Err(error
+                    .with_completed(std::mem::take(&mut completed))
+                    .with_rollback(rollback));
             }
         }
     }
     Ok(completed)
 }
 
-async fn rollback<S>(sink: &S, created: &[ComposePlanOperation])
+/// Undoes the creations of this invocation, recording each removal's outcome.
+///
+/// A rollback failure is recorded rather than swallowed: the primary error is
+/// what the caller acts on, but a resource that could not be removed is state a
+/// reconciler has to know about, and dropping the error left it invisible.
+async fn rollback<S>(
+    sink: &S,
+    created: &[ComposePlanOperation],
+    options: &ComposeExecutionOptions,
+) -> Vec<ComposeRollbackOutcome>
 where
     S: ComposeOperationSink + ?Sized,
 {
-    for operation in created.iter().rev() {
-        let _ = sink.execute(operation).await;
+    if !options.rollback_on_failure {
+        return Vec::new();
     }
+    let mut outcomes = Vec::with_capacity(created.len());
+    for operation in created.iter().rev() {
+        outcomes.push(match sink.execute(operation).await {
+            Ok(_) => ComposeRollbackOutcome::succeeded(operation.id.clone()),
+            Err(error) => ComposeRollbackOutcome::failed(operation.id.clone(), error),
+        });
+    }
+    outcomes
 }
 
 fn is_creation(kind: ComposePlanOperationKind) -> bool {
@@ -354,10 +490,8 @@ mod tests {
         .expect("project");
         ComposePlanner::create(
             &project,
-            crate::ComposePlanOptions {
-                policy: crate::ComposePlanPolicy::permissive(),
-                ..crate::ComposePlanOptions::default()
-            },
+            crate::ComposePlanOptions::default()
+                .with_policy(crate::ComposePlanPolicy::permissive()),
         )
         .expect("plan")
     }
@@ -392,6 +526,14 @@ mod tests {
             .await
             .expect_err("start failure");
         assert_eq!(error.code(), "fixture");
+        // The structured record is attached rather than discarded.
+        assert_ne!(error.rollback_outcomes(), []);
+        assert!(
+            error
+                .rollback_outcomes()
+                .iter()
+                .all(super::ComposeRollbackOutcome::is_ok)
+        );
         let calls = sink.calls.lock().expect("calls lock");
         assert!(calls.iter().any(|call| call.starts_with("rollback:")));
     }
@@ -406,5 +548,14 @@ mod tests {
         let result = ComposeExecutor::apply(&recorder, &plan(), &options).await;
         assert_eq!(result.expect_err("cancelled").code(), "compose_cancelled");
         assert!(calls.lock().expect("calls lock").is_empty());
+    }
+
+    #[test]
+    fn default_options_enable_rollback_like_new() {
+        assert!(ComposeExecutionOptions::default().rollback_on_failure);
+        assert_eq!(
+            ComposeExecutionOptions::default().rollback_on_failure,
+            ComposeExecutionOptions::new().rollback_on_failure
+        );
     }
 }

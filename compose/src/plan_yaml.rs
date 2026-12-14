@@ -214,10 +214,11 @@ impl OrderedValue {
 
     /// Converts to a `serde_json::Value`.
     ///
-    /// The conversion goes through `serde_json::Map`, which is a `BTreeMap` in
-    /// this workspace, so the JSON form is alphabetized and the YAML form is
-    /// not. The asymmetry is deliberate: the JSON form is machine-read and
-    /// stable, and the YAML form is the one a person diffs against Docker.
+    /// The conversion goes through `serde_json::Map`, whose order depends on
+    /// whether the `preserve_order` Cargo feature was enabled by another crate
+    /// in the build graph. Anything that hashes the result — a configuration
+    /// digest, a canonical JSON document — must not depend on a feature chosen
+    /// elsewhere, so [`Self::to_canonical_json`] is the digest-facing form.
     #[must_use]
     pub fn to_json_value(&self) -> serde_json::Value {
         match self {
@@ -234,6 +235,50 @@ impl OrderedValue {
                     .collect(),
             ),
         }
+    }
+
+    /// Converts to a `serde_json::Value` with every mapping sorted by key.
+    ///
+    /// The keys are sorted *here* rather than left to `serde_json::Map`, whose
+    /// order follows the `preserve_order` feature. Inserting alphabetically into
+    /// the map keeps the JSON byte-for-byte stable whether that feature is on or
+    /// off, which is what makes a digest over the rendered configuration
+    /// reproducible.
+    #[must_use]
+    pub fn to_sorted_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::Null => serde_json::Value::Null,
+            Self::Bool(value) => serde_json::Value::Bool(*value),
+            Self::Number(number) => serde_json::Value::Number(number.clone()),
+            Self::String(value) => serde_json::Value::String(value.clone()),
+            Self::Sequence(values) => serde_json::Value::Array(
+                values
+                    .iter()
+                    .map(Self::to_sorted_json_value)
+                    .collect::<Vec<_>>(),
+            ),
+            Self::Mapping(map) => {
+                let mut entries: Vec<(&str, &OrderedValue)> = map.iter().collect();
+                entries.sort_by(|left, right| left.0.cmp(right.0));
+                let mut object = serde_json::Map::new();
+                for (key, value) in entries {
+                    object.insert(key.to_owned(), value.to_sorted_json_value());
+                }
+                serde_json::Value::Object(object)
+            }
+        }
+    }
+
+    /// Serializes to canonical pretty JSON with sorted keys.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a value the type cannot represent was constructed, which
+    /// the constructors here do not allow: every variant maps to a JSON value.
+    #[must_use]
+    pub fn to_canonical_json(&self) -> String {
+        serde_json::to_string_pretty(&self.to_sorted_json_value())
+            .expect("an ordered value is always JSON-serializable")
     }
 }
 
@@ -315,11 +360,15 @@ fn write_map(out: &mut String, column: &mut usize, map: &OrderedMap, indent: usi
 
 /// Writes a key, which is a simple-key context and is therefore never folded.
 fn write_key(out: &mut String, column: &mut usize, key: &str) {
-    let scalar = Scalar {
-        style: classify(key),
-        value: key.to_owned(),
+    // A key is a simple-key context: it cannot be a literal block, because a
+    // block scalar's content lines would be read as mapping entries. A
+    // multi-line or otherwise unprintable key is therefore double-quoted, which
+    // escapes its breaks instead of emitting them raw.
+    let style = match classify(key) {
+        Style::Literal => Style::Double,
+        style => style,
     };
-    match scalar.style {
+    match style {
         // A key is written before any wrapping decision can apply, so the
         // reference's fold never reaches one.
         Style::Plain | Style::Literal => out.push_str(key),
@@ -400,7 +449,10 @@ fn write_sequence(out: &mut String, column: &mut usize, values: &[OrderedValue],
                 write_sequence(out, column, values, indent + INDENT);
             }
             other => {
-                write_scalar(out, column, &scalar_of(other), indent);
+                // A block scalar's content must be indented past the dash that
+                // owns it, not level with it. Indenting at `indent` produced
+                // YAML where the first content line ended the sequence item.
+                write_scalar(out, column, &scalar_of(other), indent + INDENT);
                 out.push('\n');
             }
         }
@@ -658,8 +710,9 @@ fn escape(ch: char) -> Option<String> {
         '\r' => "\\r",
         '\u{1b}' => "\\e",
         '\u{85}' => "\\N",
-        // A no-break space is written as `_`, as `go-yaml` does.
-        '\u{a0}' => "_",
+        // A no-break space is content. `go-yaml` writes it as `_` in a
+        // double-quoted string, which silently changes the value; it is written
+        // unchanged here, and it never needs escaping in the first place.
         _ if needs_escape(ch) => {
             return Some(match ch as u32 {
                 code @ 0x01..=0xff => format!("\\x{code:02X}"),
@@ -691,20 +744,27 @@ fn is_core_number(value: &str) -> bool {
             return true;
         }
     }
-    let Some(index) = body.find(['.', 'e', 'E']) else {
-        return !body.is_empty() && body.chars().all(|c| c.is_ascii_digit() || c == '_');
+    // Split at the exponent marker first, then read the mantissa, so `.5` and
+    // `1.2e3` are recognized: the earlier left-to-right split read `1.2e3` as a
+    // fraction `2e3`, which is not a number, and rejected a leading `.`.
+    let (mantissa, exponent) = match body.find(['e', 'E']) {
+        Some(index) => (&body[..index], Some(&body[index + 1..])),
+        None => (body, None),
     };
-    let (mantissa, rest) = body.split_at(index);
-    if mantissa.is_empty() || !mantissa.chars().all(|c| c.is_ascii_digit() || c == '_') {
+    let digits_and_underscores =
+        |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit() || c == '_');
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some((whole, fraction)) => {
+            let whole_ok = whole.is_empty() || digits_and_underscores(whole);
+            let fraction_ok = fraction.is_empty() || digits_and_underscores(fraction);
+            whole_ok && fraction_ok && !(whole.is_empty() && fraction.is_empty())
+        }
+        None => digits_and_underscores(mantissa),
+    };
+    if !mantissa_ok {
         return false;
     }
-    let separator = rest.as_bytes()[0];
-    let tail = &rest[1..];
-    // A `.` may be followed by nothing at all (`1.`), but an `e` may not.
-    if separator == b'e' || separator == b'E' {
-        return is_exponent(tail);
-    }
-    is_exponent(tail) || tail.is_empty()
+    exponent.is_none_or(is_exponent)
 }
 
 fn is_exponent(value: &str) -> bool {
@@ -1188,5 +1248,151 @@ mod tests {
     fn a_json_value_becomes_an_alphabetical_mapping() {
         let value = OrderedValue::from(serde_json::json!({"z": "1", "a": 2}));
         assert_eq!(to_yaml(&value), "a: 2\nz: \"1\"\n");
+    }
+
+    /// A key containing a line break is quoted, not written raw.
+    ///
+    /// A raw multi-line key is two mapping entries to a reader, so the emitted
+    /// document does not load back as the value that was rendered.
+    #[test]
+    fn a_multiline_key_is_double_quoted_and_round_trips() {
+        let document = map(vec![("a\nb", OrderedValue::string("v"))]);
+        let rendered = to_yaml(&document);
+        assert_eq!(rendered, "\"a\\nb\": v\n");
+        let parsed = crate::yaml::parse_document(&rendered, "rendered.yaml").expect("parses");
+        let mapping = parsed.as_mapping().expect("mapping");
+        assert_eq!(
+            mapping.get(crate::yaml::YamlValue::String("a\nb".to_owned())),
+            Some(&crate::yaml::YamlValue::String("v".to_owned()))
+        );
+    }
+
+    /// A literal block inside a sequence is indented past the dash.
+    #[test]
+    fn a_block_scalar_in_a_sequence_is_indented_past_the_dash() {
+        let document = map(vec![(
+            "lines",
+            OrderedValue::Sequence(vec![OrderedValue::string("a\nb\n")]),
+        )]);
+        let rendered = to_yaml(&document);
+        assert_eq!(rendered, "lines:\n  - |\n    a\n    b\n");
+        let parsed = crate::yaml::parse_document(&rendered, "rendered.yaml").expect("parses");
+        let mapping = parsed.as_mapping().expect("mapping");
+        let Some(crate::yaml::YamlValue::Sequence(items)) =
+            mapping.get(crate::yaml::YamlValue::String("lines".to_owned()))
+        else {
+            panic!("lines should be a sequence");
+        };
+        assert_eq!(
+            items.first(),
+            Some(&crate::yaml::YamlValue::String("a\nb\n".to_owned()))
+        );
+    }
+
+    /// A no-break space is content even inside a double-quoted string.
+    ///
+    /// `go-yaml` writes it as `_`, which changes the value; this emitter keeps
+    /// the character, and the reader gives it back unchanged.
+    #[test]
+    fn a_no_break_space_survives_a_double_quoted_scalar() {
+        let document = map(vec![("x", OrderedValue::string("a\u{a0}b\tc"))]);
+        let rendered = to_yaml(&document);
+        assert!(rendered.contains('\u{a0}'), "{rendered:?}");
+        assert!(!rendered.contains('_'), "{rendered:?}");
+        let parsed = crate::yaml::parse_document(&rendered, "rendered.yaml").expect("parses");
+        let mapping = parsed.as_mapping().expect("mapping");
+        assert_eq!(
+            mapping.get(crate::yaml::YamlValue::String("x".to_owned())),
+            Some(&crate::yaml::YamlValue::String("a\u{a0}b\tc".to_owned()))
+        );
+    }
+
+    /// `.5` and `1.2e3` are numbers under YAML 1.2, so a string spelled that way
+    /// is quoted and comes back as a string.
+    #[test]
+    fn numeric_looking_strings_are_quoted_and_read_back_as_strings() {
+        for value in [".5", "1.2e3", "1.", "+.5", "1E-3"] {
+            assert_eq!(
+                classify(value),
+                Style::Double,
+                "{value:?} must be quoted to stay a string"
+            );
+            let document = map(vec![("x", OrderedValue::string(value))]);
+            let rendered = to_yaml(&document);
+            let parsed = crate::yaml::parse_document(&rendered, "rendered.yaml").expect("parses");
+            let mapping = parsed.as_mapping().expect("mapping");
+            assert_eq!(
+                mapping.get(crate::yaml::YamlValue::String("x".to_owned())),
+                Some(&crate::yaml::YamlValue::String(value.to_owned())),
+                "{rendered}"
+            );
+        }
+    }
+
+    /// Every escaping and indentation rule in one document, read back by the
+    /// same `saphyr-parser`-driven reader the crate loads documents with.
+    #[test]
+    fn a_rendered_document_round_trips_through_the_yaml_reader() {
+        let document = map(vec![
+            ("empty", OrderedValue::string("")),
+            ("quoted", OrderedValue::string("1")),
+            ("single", OrderedValue::string("yes")),
+            ("plain", OrderedValue::string("alpine:3.20")),
+            ("block", OrderedValue::string("a\nb\n")),
+            (
+                "list",
+                OrderedValue::Sequence(vec![
+                    OrderedValue::string("1"),
+                    OrderedValue::string("a b"),
+                ]),
+            ),
+            (
+                "nested",
+                map(vec![
+                    ("a", OrderedValue::Bool(true)),
+                    ("b", OrderedValue::Null),
+                ]),
+            ),
+        ]);
+        let rendered = to_yaml(&document);
+        let parsed = crate::yaml::parse_document(&rendered, "rendered.yaml")
+            .unwrap_or_else(|error| panic!("rendered YAML does not parse: {error}\n{rendered}"));
+        let mapping = parsed.as_mapping().expect("mapping");
+        let get = |key: &str| mapping.get(crate::yaml::YamlValue::String(key.to_owned()));
+        assert_eq!(
+            get("quoted"),
+            Some(&crate::yaml::YamlValue::String("1".to_owned()))
+        );
+        assert_eq!(
+            get("single"),
+            Some(&crate::yaml::YamlValue::String("yes".to_owned()))
+        );
+        assert_eq!(
+            get("plain"),
+            Some(&crate::yaml::YamlValue::String("alpine:3.20".to_owned()))
+        );
+        assert_eq!(
+            get("block"),
+            Some(&crate::yaml::YamlValue::String("a\nb\n".to_owned()))
+        );
+        assert_eq!(
+            get("empty"),
+            Some(&crate::yaml::YamlValue::String(String::new()))
+        );
+    }
+
+    /// The canonical JSON form sorts keys itself, independent of whether
+    /// `serde_json`'s `preserve_order` feature is enabled by the build graph.
+    #[test]
+    fn canonical_json_sorts_keys_explicitly() {
+        let document = map(vec![
+            ("z", OrderedValue::string("1")),
+            ("a", OrderedValue::Bool(true)),
+            ("m", list(vec!["b", "a"])),
+        ]);
+        assert_eq!(
+            document.to_canonical_json(),
+            "{\n  \"a\": true,\n  \"m\": [\n    \"b\",\n    \"a\"\n  ],\n  \"z\": \"1\"\n}"
+        );
     }
 }
