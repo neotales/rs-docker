@@ -320,6 +320,7 @@ impl fmt::Debug for RedactedToken<'_> {
 /// A worker token makes the node a worker; a manager token makes it a manager,
 /// which is the only role that can run the Swarm's control plane.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SwarmJoinTokenRole {
     /// A node that runs tasks.
     Worker,
@@ -1717,7 +1718,51 @@ where
 }
 
 /// Options for service or task log streams.
-pub type SwarmLogOptions = crate::ContainerLogsOptions;
+///
+/// The default selects both streams. Unlike [`ContainerLogsOptions`](crate::ContainerLogsOptions),
+/// whose all-false default mirrors the former generated client, the Swarm log
+/// handler rejects a request that asks for neither `stdout` nor `stderr`, so an
+/// all-false default produced an error rather than empty output. A caller that
+/// explicitly disables both streams is refused locally before dispatch.
+///
+/// The Engine's `until` parameter is accepted on the wire but the Swarm log
+/// handler ignores it: only `since` is applied. `until` is still sent for query
+/// parity with the generated route, and setting it does not bound the answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SwarmLogOptions {
+    /// Keep the response open and stream logs as they are written.
+    pub follow: bool,
+    /// Include standard output.
+    pub stdout: bool,
+    /// Include standard error.
+    pub stderr: bool,
+    /// Unix timestamp lower bound, or zero when unset.
+    pub since: i32,
+    /// Unix timestamp upper bound, or zero when unset.
+    ///
+    /// Ignored by the Swarm log handler; see the type documentation.
+    pub until: i32,
+    /// Prefix each log line with a timestamp.
+    pub timestamps: bool,
+    /// Number of lines to return, or `all`.
+    pub tail: String,
+}
+
+impl Default for SwarmLogOptions {
+    /// Selects both streams, as Moby's Swarm log handler requires.
+    fn default() -> Self {
+        Self {
+            follow: false,
+            stdout: true,
+            stderr: true,
+            since: 0,
+            until: 0,
+            timestamps: false,
+            tail: "all".to_owned(),
+        }
+    }
+}
 
 /// Refuses ambiguous config update fields before serialization.
 pub(crate) fn validate_config_spec(spec: &SwarmConfigSpec) -> Result<(), Error> {
@@ -2890,11 +2935,16 @@ impl DockerClient {
     ///
     /// The configured version and captured local endpoint are used. No owned target
     /// fails closed as the first stream error before dispatch. The query uses the
-    /// requested options and does not request `details`. Non-success status, including
-    /// `101` and `304`, is an error before any frame; status and direct peer text are
-    /// preserved, while authenticated proxy text is withheld. Multiplexed frames are
-    /// size-limited and malformed or truncated frames are errors. The stream is lazy;
-    /// cancellation or drop releases the response, without retry.
+    /// requested options and does not request `details`; a `None` request uses
+    /// [`SwarmLogOptions::default`], which selects both streams because the Swarm
+    /// log handler rejects a request that selects neither. `until` is sent but
+    /// ignored by the Swarm log handler; only `since` bounds the answer. The body is
+    /// decoded according to its `Content-Type`: a multiplexed stream uses the
+    /// size-limited frame decoder, while a raw/TTY stream is returned unframed.
+    /// Non-success status, including `101` and `304`, is an error before any frame;
+    /// status and direct peer text are preserved, while authenticated proxy text is
+    /// withheld. Malformed or truncated multiplexed frames are errors. The stream is
+    /// lazy; cancellation or drop releases the response, without retry.
     ///
     /// # Errors
     ///
@@ -3519,9 +3569,12 @@ impl DockerClient {
     /// Uses the owned versioned task endpoint, including the captured local
     /// socket. No generated fallback remains: its errors can expose log output
     /// or proxy credentials. An unavailable owned endpoint fails before sending.
-    /// With options, the query includes `follow`,
-    /// `stdout`, and `stderr`, and does not send `details`. With `None` the
-    /// request has no query, preserving the endpoint's defaults.
+    /// With options, the query includes `follow`, `stdout`, and `stderr`, and
+    /// does not send `details`. With `None`, [`SwarmLogOptions::default`] is
+    /// sent: both streams are selected, because the Swarm log handler rejects a
+    /// request that selects neither. A caller that explicitly disables both
+    /// streams is refused before dispatch. `until` is sent but ignored by the
+    /// Swarm log handler; only `since` bounds the answer.
     ///
     /// A non-success status is the first error item, with peer text withheld.
     /// Frames use the shared size-limited decoder; malformed or truncated

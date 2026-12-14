@@ -1770,9 +1770,33 @@ const MAX_BCRYPT_ROUNDS: u32 = 128;
 
 /// A size cap is enforced on bytes actually read, not a racy metadata length.
 /// The syscall itself may still block; the supervised registry owns that worker.
+///
+/// The entry is checked with `symlink_metadata` first, so a link/reparse point,
+/// a FIFO, a device, or a directory is refused before `File::open` can follow it
+/// or block on it. The check runs before the open rather than after, because
+/// opening a FIFO with no writer blocks and opening a link follows wherever it
+/// points. The opened descriptor is checked again as a regular file, which
+/// narrows the stat-then-open window.
 fn read_bounded(path: &Path, limit: usize, kind: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| Error::transport(format!("read {kind} {}: {error}", path.display())))?;
+    if crate::link_guard::is_link_or_reparse_point(&metadata) {
+        return Err(Error::invalid_input(format!(
+            "the {kind} must not be a symbolic link or reparse point"
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(Error::invalid_input(format!(
+            "the {kind} must be a regular file"
+        )));
+    }
     let file = std::fs::File::open(path)
         .map_err(|error| Error::transport(format!("read {kind} {}: {error}", path.display())))?;
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(Error::invalid_input(format!(
+            "the {kind} was not a regular file when it was opened"
+        )));
+    }
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
         .read_to_end(&mut bytes)
@@ -2727,6 +2751,24 @@ impl<T: Read + Write> SharedDriver<T> {
     }
 }
 
+/// Acquires the shared driver lock, reporting poison as an I/O error.
+///
+/// A task that panics while holding this lock poisons the mutex. Every later
+/// `lock().unwrap()` would then panic too, turning one failure into a cascade
+/// across the pump and every duplex poll. The poison flag means the invariants
+/// the lock protects may be half-applied, so the session fails closed with a
+/// typed I/O error rather than continuing on possibly inconsistent state.
+fn lock_shared<T: Read + Write>(
+    shared: &Mutex<SharedDriver<T>>,
+) -> std::io::Result<std::sync::MutexGuard<'_, SharedDriver<T>>> {
+    shared.lock().map_err(|_| {
+        std::io::Error::other(
+            "the SSH session state mutex was poisoned by a panicking task; the session is failed \
+             closed",
+        )
+    })
+}
+
 /// Notifies a test that the pump observed one state, for tests only.
 ///
 /// It is called after the state lock is released and before the readiness wait,
@@ -2736,7 +2778,8 @@ impl<T: Read + Write> SharedDriver<T> {
 #[cfg(test)]
 fn notify_pump_event<T: Read + Write>(shared: &Weak<Mutex<SharedDriver<T>>>) {
     if let Some(shared) = shared.upgrade()
-        && let Some(notify) = shared.lock().unwrap().pump_events.clone()
+        && let Ok(state) = shared.lock()
+        && let Some(notify) = state.pump_events.clone()
     {
         notify.notify_one();
     }
@@ -2771,7 +2814,9 @@ async fn pump<T: Read + Write + Send + 'static>(
             let Some(shared) = shared.upgrade() else {
                 break;
             };
-            let mut state = shared.lock().unwrap();
+            let Ok(mut state) = lock_shared(&shared) else {
+                break;
+            };
             let before = write_progress.load(Ordering::Relaxed);
             let action = state.pump_step();
             let wrote_bytes = write_progress.load(Ordering::Relaxed) != before;
@@ -2835,8 +2880,10 @@ async fn pump<T: Read + Write + Send + 'static>(
 
 /// Reports a failed readiness wait on the shared driver.
 fn fail_readiness<T: Read + Write>(shared: &Weak<Mutex<SharedDriver<T>>>, error: &std::io::Error) {
-    if let Some(shared) = shared.upgrade() {
-        shared.lock().unwrap().fail(&Error::transport(format!(
+    if let Some(shared) = shared.upgrade()
+        && let Ok(mut state) = lock_shared(&shared)
+    {
+        state.fail(&Error::transport(format!(
             "SSH socket readiness failed: {error}"
         )));
     }
@@ -2846,8 +2893,10 @@ fn fail_readiness<T: Read + Write>(shared: &Weak<Mutex<SharedDriver<T>>>, error:
 
 /// Fails the session closed after the configured bound with no write bytes.
 fn fail_write_stall<T: Read + Write>(shared: &Weak<Mutex<SharedDriver<T>>>) {
-    if let Some(shared) = shared.upgrade() {
-        shared.lock().unwrap().fail(&Error::transport_timeout(
+    if let Some(shared) = shared.upgrade()
+        && let Ok(mut state) = lock_shared(&shared)
+    {
+        state.fail(&Error::transport_timeout(
             crate::TransportTimeoutKind::ManagedSshWriteInactivity,
             WRITE_STALL_MESSAGE,
         ));
@@ -2942,7 +2991,10 @@ impl<T: Read + Write + Send + 'static> AsyncRead for SessionDuplex<T> {
         if buffer.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let mut state = this.shared.lock().unwrap();
+        let mut state = match lock_shared(&this.shared) {
+            Ok(state) => state,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
         if !state.inbound.bytes.is_empty() {
             let count = state.inbound.copy_into(buffer);
             // Credited as the bytes leave the buffer rather than as they
@@ -2985,7 +3037,10 @@ impl<T: Read + Write + Send + 'static> AsyncWrite for SessionDuplex<T> {
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let mut state = this.shared.lock().unwrap();
+        let mut state = match lock_shared(&this.shared) {
+            Ok(state) => state,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
         if let Some(failure) = state.failure_io() {
             return Poll::Ready(Err(failure));
         }
@@ -3026,7 +3081,10 @@ impl<T: Read + Write + Send + 'static> AsyncWrite for SessionDuplex<T> {
     /// the failure as a clean finish.
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let mut state = this.shared.lock().unwrap();
+        let mut state = match lock_shared(&this.shared) {
+            Ok(state) => state,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
         if let Some(failure) = state.failure_io() {
             return Poll::Ready(Err(failure));
         }
@@ -3046,7 +3104,10 @@ impl<T: Read + Write + Send + 'static> AsyncWrite for SessionDuplex<T> {
     /// the same completion instead of admitting a second EOF.
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let mut state = this.shared.lock().unwrap();
+        let mut state = match lock_shared(&this.shared) {
+            Ok(state) => state,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
         if let Some(failure) = state.failure_io() {
             return Poll::Ready(Err(failure));
         }
@@ -4297,6 +4358,26 @@ mod tests {
         let text = format!("{error} {error:?}");
         assert!(text.contains("exceeds"), "{text}");
         assert!(!text.contains("TEST-CANARY!"));
+    }
+
+    #[test]
+    fn bounded_reader_refuses_links_and_non_regular_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("input");
+        std::fs::write(&file, b"1234").unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        let error = super::read_bounded(&link, 4, "test input").unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        // A directory is not a regular file, so it is refused rather than read.
+        let error = super::read_bounded(directory.path(), 4, "test input").unwrap_err();
+        assert!(error.to_string().contains("regular file"), "{error}");
+        // A regular file at or under the bound still reads.
+        assert_eq!(
+            &*super::read_bounded(&file, 4, "test input").unwrap(),
+            b"1234"
+        );
     }
 
     #[test]

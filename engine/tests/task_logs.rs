@@ -25,21 +25,19 @@ use std::{
 };
 
 use neotales_docker::{
-    API_VERSION, ContainerLogFrame, ContainerLogStream, ContainerLogsOptions, DockerClient,
-    DockerStream, Endpoint, ErrorKind, ForwardProxy, ProxyPolicy,
+    API_VERSION, ContainerLogFrame, ContainerLogStream, DockerClient, DockerStream, Endpoint,
+    ErrorKind, ForwardProxy, ProxyPolicy, SwarmLogOptions,
 };
 
 const TASK_ID: &str = "task0123456789abcdef";
 
 #[tokio::test]
-async fn task_logs_distinguishes_absent_and_default_options() {
-    for (options, query) in [
-        (None, ""),
-        (
-            Some(ContainerLogsOptions::default()),
-            "?follow=false&stdout=false&stderr=false&since=0&until=0&timestamps=false&tail=all",
-        ),
-    ] {
+async fn task_logs_requests_both_streams_for_absent_and_default_options() {
+    // An omitted option set and the default must both ask for stdout and
+    // stderr: the Swarm log handler rejects a request that selects neither, and
+    // an empty body reads as "the task logged nothing".
+    let query = "?follow=false&stdout=true&stderr=true&since=0&until=0&timestamps=false&tail=all";
+    for options in [None, Some(SwarmLogOptions::default())] {
         let fixture = Fixture::start(framed_response(&[]));
         let mut logs = fixture.client().task_logs(TASK_ID, options);
         assert!(
@@ -57,6 +55,31 @@ async fn task_logs_distinguishes_absent_and_default_options() {
         );
         fixture.finish();
     }
+}
+
+#[tokio::test]
+async fn task_logs_decodes_a_tty_stream_without_framing() {
+    let fixture = Fixture::start(raw_response(b"tty task output\n"));
+    let mut logs = fixture
+        .client()
+        .task_logs(TASK_ID, Some(SwarmLogOptions::default()));
+
+    let mut output = Vec::new();
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(5), logs.next())
+            .await
+            .expect("the TTY stream finished within the bound");
+        let Some(frame) = next else { break };
+        let frame = frame.expect("a TTY frame decoded");
+        assert_eq!(
+            frame.stream,
+            ContainerLogStream::Console,
+            "a raw stream must not be demultiplexed"
+        );
+        output.extend_from_slice(&frame.payload);
+    }
+    assert_eq!(output, b"tty task output\n");
+    fixture.finish();
 }
 
 /// A loopback server that answers one request with fixed bytes.
@@ -115,7 +138,7 @@ async fn task_logs_sends_the_versioned_query_and_decodes_frames() {
     let fixture = Fixture::start(framed_response(&body));
     let mut logs = fixture.client().task_logs(
         TASK_ID,
-        Some(ContainerLogsOptions {
+        Some(SwarmLogOptions {
             follow: true,
             stdout: true,
             stderr: true,
@@ -158,7 +181,7 @@ async fn task_logs_reports_a_status_before_any_frame() {
     );
     let mut logs = fixture
         .client()
-        .task_logs(TASK_ID, Some(ContainerLogsOptions::default()));
+        .task_logs(TASK_ID, Some(SwarmLogOptions::default()));
 
     let error = tokio::time::timeout(Duration::from_secs(5), logs.next())
         .await
@@ -188,7 +211,7 @@ async fn task_logs_reports_a_truncated_frame() {
     let fixture = Fixture::start(framed_response(&header));
     let mut logs = fixture
         .client()
-        .task_logs(TASK_ID, Some(ContainerLogsOptions::default()));
+        .task_logs(TASK_ID, Some(SwarmLogOptions::default()));
 
     let error = tokio::time::timeout(Duration::from_secs(5), logs.next())
         .await
@@ -224,7 +247,7 @@ async fn task_logs_refuses_an_empty_reference_without_sending() {
     let fixture = NoDispatch::start();
     let mut logs = fixture
         .client()
-        .task_logs("", Some(ContainerLogsOptions::default()));
+        .task_logs("", Some(SwarmLogOptions::default()));
     let error = tokio::time::timeout(Duration::from_secs(5), logs.next())
         .await
         .expect("the refusal was reported within the bound")
@@ -243,7 +266,7 @@ async fn cancelling_task_logs_closes_the_following_connection() {
     let (fixture, closed) = FollowFixture::start();
     let mut logs = fixture.client().task_logs(
         TASK_ID,
-        Some(ContainerLogsOptions {
+        Some(SwarmLogOptions {
             follow: true,
             stdout: true,
             ..Default::default()
@@ -273,7 +296,7 @@ async fn dropping_task_logs_closes_the_following_connection_without_retry() {
     let (fixture, closed) = FollowFixture::start();
     let mut logs = fixture.client().task_logs(
         TASK_ID,
-        Some(ContainerLogsOptions {
+        Some(SwarmLogOptions {
             follow: true,
             stdout: true,
             ..Default::default()
@@ -383,7 +406,7 @@ impl FollowFixture {
         let server = thread::spawn(move || {
             let mut stream = accept_tcp(&listener);
             let _ = line_tx.send(read_head(&mut stream));
-            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: keep-alive\r\n\r\n";
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: keep-alive\r\n\r\n";
             stream.write_all(header.as_bytes()).unwrap();
             stream.write_all(&frame(1, b"first\n")).unwrap();
             stream.flush().unwrap();
@@ -528,8 +551,17 @@ fn frame(stream: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 fn framed_response(body: &[u8]) -> Vec<u8> {
+    response_with("application/vnd.docker.multiplexed-stream", body)
+}
+
+/// A TTY response: `raw-stream` and an unframed body.
+fn raw_response(body: &[u8]) -> Vec<u8> {
+    response_with("application/vnd.docker.raw-stream", body)
+}
+
+fn response_with(content_type: &str, body: &[u8]) -> Vec<u8> {
     let mut response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
         body.len()
     )
     .into_bytes();

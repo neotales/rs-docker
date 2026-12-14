@@ -43,6 +43,7 @@ use crate::Error;
 /// contains a key, hostname, path or peer-supplied text. A refusal never
 /// provisions or changes trust; the administrator must reconcile it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ManagedSshHostKeyRejection {
     /// No applicable host entry exists; provision trust before connecting.
     Unknown,
@@ -270,6 +271,7 @@ impl From<String> for SshSecret {
 /// redact in their own `Debug`. Naming it in the variant means the type system
 /// says the difference out loud.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SshIdentity {
     /// A private key file, unencrypted.
     KeyFile(PathBuf),

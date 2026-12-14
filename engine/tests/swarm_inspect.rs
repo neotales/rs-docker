@@ -353,10 +353,12 @@ async fn inspect_swarm_redacts_join_tokens_and_unmodelled_members() {
     fixture.finish();
 }
 
-/// A daemon rejection keeps its status and message, and a failed owned request
-/// is not retried over the generated client.
+/// A daemon rejection keeps its status, and its text is withheld because a
+/// `GET /swarm` answer carries join tokens. A failed owned request is not
+/// retried over the generated client.
 #[tokio::test]
 async fn inspect_swarm_reports_a_rejection_and_does_not_retry() {
+    const WITHHELD: &str = "the Swarm read failed; the Engine response text is withheld";
     let message = "This node is not a swarm manager";
     let fixture = RejectingFixture::start(
         "503 Service Unavailable",
@@ -372,7 +374,8 @@ async fn inspect_swarm_reports_a_rejection_and_does_not_retry() {
     assert_eq!(error.kind(), ErrorKind::Docker);
     let api = error.api_error().expect("the daemon's own rejection");
     assert_eq!(api.status_code, 503);
-    assert_eq!(api.message, message);
+    assert_eq!(api.message, WITHHELD);
+    assert!(!api.message.contains(message));
     assert_eq!(
         fixture.request_line(),
         format!("GET {}/swarm HTTP/1.1", version_prefix()),

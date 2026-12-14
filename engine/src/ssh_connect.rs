@@ -155,7 +155,18 @@ pub(crate) async fn dial(
             .await
         };
     }
-    dial_resolved(tokio::net::lookup_host((host, port)), control).await
+    // `url::Url::host_str` serializes an IPv6 address with its URL brackets,
+    // but `lookup_host` wants the bare address. Stripping them here keeps a
+    // caller that still holds the URL spelling from handing the resolver
+    // `[::1]`, which fails to resolve.
+    dial_resolved(tokio::net::lookup_host((unbracket(host), port)), control).await
+}
+
+/// Returns an IPv6 host without its URL brackets.
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 async fn dial_resolved<F, I>(
@@ -258,7 +269,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::{DialError, dial, dial_resolved, dial_with};
+    use super::{DialError, dial, dial_resolved, dial_with, unbracket};
     use crate::ssh_cancellation::{EstablishmentControl, Refused};
 
     fn control(duration: Duration) -> EstablishmentControl {
@@ -358,6 +369,16 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(DialError::Refused(Refused::Deadline))));
+    }
+
+    #[test]
+    fn ipv6_url_brackets_are_stripped_before_resolution() {
+        assert_eq!(unbracket("[::1]"), "::1");
+        assert_eq!(unbracket("[2001:db8::1]"), "2001:db8::1");
+        // A domain or a bare address is unchanged, and a stray bracket is not
+        // silently removed.
+        assert_eq!(unbracket("example.test"), "example.test");
+        assert_eq!(unbracket("[unbalanced"), "[unbalanced");
     }
 
     #[tokio::test]

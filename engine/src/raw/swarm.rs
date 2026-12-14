@@ -147,14 +147,16 @@ use base64::{
     Engine as _,
     engine::{GeneralPurpose, GeneralPurposeConfig, general_purpose::STANDARD},
 };
+use bytes::Bytes;
 use hyper::Method;
 use serde::{
     Deserialize, Serialize,
     de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
+use zeroize::Zeroizing;
 
 use crate::Error;
-use crate::raw::body::FrameStream;
+use crate::raw::body::{FrameStream, RawBody};
 use crate::raw::containers::{Query, with_query};
 use crate::raw::image_transfer::{RegistryAuth, with_registry_auth};
 use crate::raw::logs::{LogDecoder, LogFrame};
@@ -338,9 +340,14 @@ fn leave_request(options: SwarmLeaveOptions) -> RawRequest {
 /// Returns an error when the daemon cannot be reached, when it rejects the
 /// request, or when the answer is not a Swarm document.
 pub async fn swarm_inspect(engine: &RawEngine) -> Result<SwarmInfo, Error> {
-    let response = engine.send(swarm_inspect_request()).await?;
-    let document = engine_result(response).await?;
-    decode(&document)
+    let response = engine
+        .send(swarm_inspect_request())
+        .await
+        .map_err(|error| withheld_document_read(error, SWARM_READ_WITHHELD))?;
+    let document = engine_result(response)
+        .await
+        .map_err(|error| withheld_document_read(error, SWARM_READ_WITHHELD))?;
+    decode(&document).map_err(withhold_secret_read_error)
 }
 
 /// Builds the `GET /swarm` request.
@@ -451,12 +458,37 @@ pub async fn swarm_unlock(engine: &RawEngine, options: &SwarmUnlockOptions) -> R
 }
 
 /// Builds the `POST /swarm/unlock` request.
+///
+/// The serialized document holds the manager unlock key, so the temporary byte
+/// buffer is wrapped in [`Zeroizing`] and wiped as soon as its copy has been
+/// handed to the transport. The request's own body is the one copy the wire
+/// requires and is dropped with the request.
 fn swarm_unlock_request(options: &SwarmUnlockOptions) -> RawRequest {
-    let body = json_body(&UnlockDocument {
+    let body = credential_json_body(&UnlockDocument {
         unlock_key: &options.key,
     })
     .expect("a document of one string always encodes");
     json_content_type(RawRequest::new(Method::POST, "/swarm/unlock")).with_body(body)
+}
+
+/// Serializes a credential-bearing document and wipes the serialization buffer.
+///
+/// [`json_body`] leaves its encoded `Vec<u8>` on the heap until the resulting
+/// [`RawBody`] drops. For a document carrying a secret or an unlock key that is
+/// an extra copy of a credential, so the temporary is zeroized here and only the
+/// transport's own `Bytes` copy survives.
+///
+/// # Errors
+///
+/// Returns an error when the value cannot be encoded.
+fn credential_json_body<T>(value: &T) -> Result<RawBody, Error>
+where
+    T: Serialize + ?Sized,
+{
+    let encoded = Zeroizing::new(serde_json::to_vec(value).map_err(|error| {
+        Error::invalid_input(format!("failed to encode the Engine request body: {error}"))
+    })?);
+    Ok(RawBody::from_bytes(Bytes::copy_from_slice(&encoded)))
 }
 
 /// The `POST /swarm/unlock` body, in the Engine's spelling.
@@ -718,11 +750,14 @@ pub async fn secret_list(
     engine: &RawEngine,
     options: &SwarmListOptions,
 ) -> Result<Vec<SwarmSecret>, Error> {
-    let response = engine.send(secret_list_request(options)?).await?;
+    let response = engine
+        .send(secret_list_request(options)?)
+        .await
+        .map_err(|error| withheld_document_read(error, crate::swarm::SECRET_READ_API_WITHHELD))?;
     let document = engine_result(response)
         .await
-        .map_err(withhold_secret_read_error)?;
-    let entries = decode::<Vec<SecretDocument>>(&document)?;
+        .map_err(|error| withheld_document_read(error, crate::swarm::SECRET_READ_API_WITHHELD))?;
+    let entries = decode::<Vec<SecretDocument>>(&document).map_err(withhold_secret_read_error)?;
     entries.into_iter().map(SwarmSecret::try_from).collect()
 }
 
@@ -2704,10 +2739,11 @@ pub async fn config_create(
 
 /// Builds the `POST /configs/create` request.
 fn config_create_request(options: &ConfigCreateOptions) -> RawRequest {
+    let encoded = options.data.as_deref().map(|data| STANDARD.encode(data));
     let body = json_body(&ResourceCreateDocument {
         name: &options.name,
         labels: options.labels.as_ref(),
-        data: options.data.as_deref().map(|data| STANDARD.encode(data)),
+        data: encoded.as_deref(),
     })
     .expect("a document of owned values always encodes");
     json_content_type(RawRequest::new(Method::POST, "/configs/create")).with_body(body)
@@ -2810,11 +2846,14 @@ fn config_remove_request(id: &str) -> Result<RawRequest, Error> {
 /// reached or rejects the request (status preserved, text withheld), or when the
 /// answer is not a secret.
 pub async fn secret_inspect(engine: &RawEngine, id: &str) -> Result<SwarmSecret, Error> {
-    let response = engine.send(secret_inspect_request(id)?).await?;
+    let response = engine
+        .send(secret_inspect_request(id)?)
+        .await
+        .map_err(|error| withheld_document_read(error, crate::swarm::SECRET_READ_API_WITHHELD))?;
     let document = engine_result(response)
         .await
-        .map_err(withhold_secret_read_error)?;
-    SwarmSecret::try_from(decode::<SecretDocument>(&document)?)
+        .map_err(|error| withheld_document_read(error, crate::swarm::SECRET_READ_API_WITHHELD))?;
+    SwarmSecret::try_from(decode::<SecretDocument>(&document).map_err(withhold_secret_read_error)?)
 }
 
 /// Builds the `GET /secrets/{id}` request.
@@ -2860,14 +2899,19 @@ pub async fn secret_create(
 }
 
 /// Builds the `POST /secrets/create` request.
+///
+/// The base64-encoded secret data and the serialized document are both held in
+/// [`Zeroizing`] buffers, so no temporary copy of the secret outlives this call
+/// un-wiped. The request's own body is the copy the wire requires.
 fn secret_create_request(options: &SecretCreateOptions) -> RawRequest {
-    let body = json_body(&ResourceCreateDocument {
+    let encoded = options
+        .data
+        .as_ref()
+        .map(|data| Zeroizing::new(STANDARD.encode(data.as_bytes())));
+    let body = credential_json_body(&ResourceCreateDocument {
         name: &options.name,
         labels: options.labels.as_ref(),
-        data: options
-            .data
-            .as_ref()
-            .map(|data| STANDARD.encode(data.as_bytes())),
+        data: encoded.as_ref().map(|data| data.as_str()),
     })
     .expect("a document of owned values always encodes");
     json_content_type(RawRequest::new(Method::POST, "/secrets/create")).with_body(body)
@@ -2970,7 +3014,7 @@ struct ResourceCreateDocument<'a> {
     /// Absent when the caller supplied no bytes, which the Engine reads as a
     /// request for an external object rather than for an empty one.
     #[serde(rename = "Data", skip_serializing_if = "Option::is_none")]
-    data: Option<String>,
+    data: Option<&'a str>,
 }
 
 /// Builds the update request the config and secret endpoints share.
@@ -3010,25 +3054,31 @@ struct IdDocument {
 
 /// Opens the service logs stream.
 ///
-/// The body is multiplexed exactly as a container's is — an eight-byte frame
-/// header per write — and is decoded by [`SwarmLogFrames`] with the same
-/// [`LogDecoder`] the container slice uses, so a service log is read by the same
-/// rules rather than by a second set of them.
+/// The body is decoded by [`SwarmLogFrames`] with the same [`LogDecoder`] the
+/// container slice uses, so a service log is read by the same rules rather than
+/// by a second set of them. Its framing comes from the response's
+/// `Content-Type`: `application/vnd.docker.multiplexed-stream` is the
+/// eight-byte-header framing, while a raw/TTY stream is returned unframed. A
+/// TTY service merges its streams, which is why the two need different decoders.
 ///
 /// `details` is **not** sent. The Engine declares the parameter's default as
 /// `false`, so omitting it uses the Engine default. Sending `true` would add task and service context to every
 /// record — an answer wider than the caller requested — and this client has no
 /// option type that can express that choice.
 ///
+/// `until` is sent but Moby's Swarm log handler ignores it; only `since` bounds
+/// the answer.
+///
 /// # Errors
 ///
-/// Returns an error when the reference is empty, when the daemon cannot be
-/// reached, or when it rejects the request. A body that is not multiplexed
-/// framing — or one carrying a frame over
+/// Returns an error when the reference is empty, when the options select neither
+/// stream, when the daemon cannot be reached, or when it rejects the request. A
+/// malformed multiplexed body — or one carrying a frame over
 /// [`MAX_FRAME_BYTES`](crate::raw::MAX_FRAME_BYTES) — is reported by
 /// [`SwarmLogFrames::next_frame`] rather than here, because one read cannot tell
 /// a valid stream from a corrupt one, and cannot tell whether the frames behind
-/// the refused one are still coming.
+/// the refused one are still coming. An unframed TTY body has no frame boundary
+/// to be malformed against.
 pub async fn service_logs(
     engine: &RawEngine,
     id: &str,
@@ -3046,11 +3096,14 @@ pub async fn service_logs(
 ///
 /// Returns an error when the reference is empty.
 fn service_log_request(id: &str, options: &SwarmLogOptions) -> Result<RawRequest, Error> {
+    reject_empty_log_selection(options)?;
     let mut query = Query::default();
     query.flag("follow", options.follow);
     query.flag("stdout", options.stdout);
     query.flag("stderr", options.stderr);
     query.value("since", &options.since.to_string());
+    // Moby's Swarm log handler accepts `until` but ignores it; only `since` is
+    // applied. It is sent for query parity with the generated route.
     query.value("until", &options.until.to_string());
     query.flag("timestamps", options.timestamps);
     query.value("tail", &options.tail);
@@ -3060,19 +3113,39 @@ fn service_log_request(id: &str, options: &SwarmLogOptions) -> Result<RawRequest
     ))
 }
 
+/// Refuses a log request that selects neither stream.
+///
+/// Unlike a container log request, whose all-false query is an empty body, the
+/// Swarm log handler treats a request selecting neither `stdout` nor `stderr` as
+/// invalid. Refusing it locally keeps a caller's mistake from reaching the wire
+/// and gives a diagnostic that names the two flags rather than a daemon response.
+fn reject_empty_log_selection(options: &SwarmLogOptions) -> Result<(), Error> {
+    if !options.stdout && !options.stderr {
+        return Err(Error::invalid_input(
+            "the Swarm log request selects neither stdout nor stderr; enable at least one stream",
+        ));
+    }
+    Ok(())
+}
+
 /// Opens the task logs stream.
 ///
 /// Sends the same query as the generated facade route, including `follow`,
 /// `stdout` and `stderr`, so callers retain their stream selections. `details`
-/// is omitted as it was by that route. Earlier raw calls omitted those three
-/// stream-selection parameters. The response status is checked before decoding,
-/// and failure text is withheld on direct and proxy routes because it can
-/// contain task output or proxy credentials. A failure retains its HTTP status.
+/// is omitted as it was by that route. An omitted option set uses
+/// [`SwarmLogOptions::default`], which selects both streams, because the Swarm
+/// log handler rejects a request that selects neither; a caller that explicitly
+/// disables both is refused before dispatch. `until` is sent but the Swarm log
+/// handler ignores it. The response status and `Content-Type` are inspected
+/// before decoding: a multiplexed stream uses the size-limited frame decoder and
+/// a raw/TTY stream is returned unframed. Failure text is withheld on direct and
+/// proxy routes because it can contain task output or proxy credentials. A
+/// failure retains its HTTP status.
 ///
 /// # Errors
 ///
-/// Returns an error when the reference is empty, when the daemon cannot be
-/// reached, or when it rejects the request.
+/// Returns an error when the reference is empty, when the options select neither
+/// stream, when the daemon cannot be reached, or when it rejects the request.
 pub async fn task_logs(
     engine: &RawEngine,
     id: &str,
@@ -3087,11 +3160,13 @@ pub(crate) async fn task_logs_optional(
     options: Option<&SwarmLogOptions>,
 ) -> Result<SwarmLogFrames, Error> {
     const MESSAGE: &str = "task log response text is withheld";
+    // An omitted option set is the usable default, not "no query": the Swarm log
+    // handler rejects a request that selects neither stream, so omitting the
+    // options must still ask for stdout and stderr.
+    let default_options = SwarmLogOptions::default();
+    let options = options.unwrap_or(&default_options);
     let response = engine
-        .send(match options {
-            Some(options) => task_log_request(id, options)?,
-            None => RawRequest::new(Method::GET, &resource_path("tasks", id, "/logs")?),
-        })
+        .send(task_log_request(id, options)?)
         .await
         .map_err(|error| {
             withheld_response_error(&error, MESSAGE, "task log transport deadline observed")
@@ -3101,9 +3176,10 @@ pub(crate) async fn task_logs_optional(
         drop(response);
         return Err(Error::engine_api_withheld(status, MESSAGE));
     }
+    let tty = log_response_is_tty(&response);
     Ok(SwarmLogFrames {
         frames: response.into_frames(),
-        decoder: LogDecoder::new(false),
+        decoder: LogDecoder::new(tty),
         ready: VecDeque::new(),
     })
 }
@@ -3114,11 +3190,14 @@ pub(crate) async fn task_logs_optional(
 ///
 /// Returns an error when the reference is empty.
 fn task_log_request(id: &str, options: &SwarmLogOptions) -> Result<RawRequest, Error> {
+    reject_empty_log_selection(options)?;
     let mut query = Query::default();
     query.flag("follow", options.follow);
     query.flag("stdout", options.stdout);
     query.flag("stderr", options.stderr);
     query.value("since", &options.since.to_string());
+    // Moby's Swarm log handler accepts `until` but ignores it; see
+    // [`service_log_request`].
     query.value("until", &options.until.to_string());
     query.flag("timestamps", options.timestamps);
     query.value("tail", &options.tail);
@@ -3142,11 +3221,36 @@ async fn open_logs(engine: &RawEngine, request: RawRequest) -> Result<SwarmLogFr
             .await
             .expect_err("a failure status is an error"));
     }
+    let tty = log_response_is_tty(&response);
     Ok(SwarmLogFrames {
         frames: response.into_frames(),
-        decoder: LogDecoder::new(false),
+        decoder: LogDecoder::new(tty),
         ready: VecDeque::new(),
     })
+}
+
+/// Decides how a Swarm log response body is framed.
+///
+/// Moby announces the framing in `Content-Type`:
+/// `application/vnd.docker.multiplexed-stream` for the eight-byte framed body
+/// and `application/vnd.docker.raw-stream` for a TTY task/service whose output
+/// is unframed. Any other value is treated as unframed, which is the safe
+/// direction: a body that is not explicitly multiplexed is returned verbatim
+/// rather than parsed as framing and failed at its first byte.
+///
+/// A missing or unrecognised header is treated as unframed. The only framing
+/// this client knows is the one Moby explicitly names, so an undeclared body is
+/// returned as it arrived rather than parsed against a structure the daemon did
+/// not state.
+fn log_response_is_tty(response: &crate::raw::body::RawResponse) -> bool {
+    let content_type = response
+        .headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    !content_type
+        .to_ascii_lowercase()
+        .contains("multiplexed-stream")
 }
 
 /// A stream of decoded Swarm log frames.
@@ -3158,13 +3262,18 @@ async fn open_logs(engine: &RawEngine, request: RawRequest) -> Result<SwarmLogFr
 /// [`LogDecoder`] and the same frame rules are used — so the two cannot disagree
 /// about what a frame is.
 ///
-/// The framing is always the multiplexed one. A Swarm task's container
-/// specification has no TTY option, so a task's output is always framed, and a
-/// body that is not framed is reported as an error rather than forwarded as
-/// plausible-looking garbage. Because every body here is framed, the
-/// [`MAX_FRAME_BYTES`](crate::raw::MAX_FRAME_BYTES) payload bound applies to
-/// every task and service log with no TTY exception: unlike the container slice,
-/// there is no unframed body for the bound not to cover.
+/// The framing follows the response's `Content-Type`, exactly as the container
+/// slice follows [`ContainerLogOptions::tty`](crate::raw::ContainerLogOptions::tty):
+/// a multiplexed stream is decoded into [`LogStream::Stdout`](crate::LogStream::Stdout)
+/// and [`LogStream::Stderr`](crate::LogStream::Stderr) frames, while a raw/TTY
+/// stream is returned as [`LogStream::Console`](crate::LogStream::Console) frames
+/// of whatever arrived. A TTY merges the two streams, so there is nothing to
+/// demultiplex.
+///
+/// The [`MAX_FRAME_BYTES`](crate::raw::MAX_FRAME_BYTES) payload bound applies
+/// only to a multiplexed frame. A TTY body declares no length, so it is bounded
+/// by the size of a single transport read, as the container slice's console path
+/// is.
 ///
 /// Dropping this closes the connection and ends the transfer, which is also how
 /// a `follow` stream is cancelled.
@@ -3186,11 +3295,13 @@ impl std::fmt::Debug for SwarmLogFrames {
     /// type duplicates: `decoder` holds the bytes of a partly-arrived frame and
     /// `ready` holds completed payloads, and both render in full. A task's
     /// output is whatever the task's image chose to print, so it is counted
-    /// rather than shown. The framing is not reported because it is always the
-    /// multiplexed one — a task specification has no TTY option.
+    /// rather than shown. The framing is reported because the two bodies are
+    /// decoded differently and the flag is the only way to tell which decoder a
+    /// stalled stream is using.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SwarmLogFrames")
+            .field("tty", &self.decoder.is_tty())
             .field("buffered", &self.decoder.buffered())
             .field("ready_frames", &self.ready.len())
             .finish_non_exhaustive()
@@ -3202,19 +3313,20 @@ impl SwarmLogFrames {
     ///
     /// # Errors
     ///
-    /// Returns an error when the connection fails mid-transfer, when the body is
-    /// not valid multiplexed framing, or when the body ends part-way through a
-    /// frame — which is how a truncated log would otherwise be
-    /// indistinguishable from a short one.
+    /// Returns an error when the connection fails mid-transfer, when a body the
+    /// response declared multiplexed is not valid framing, or when such a body
+    /// ends part-way through a frame — which is how a truncated log would
+    /// otherwise be indistinguishable from a short one. An unframed TTY body has
+    /// no frame boundary to be malformed against and ends wherever the transfer
+    /// ends.
     ///
-    /// A frame whose header declares more than
+    /// A multiplexed frame whose header declares more than
     /// [`MAX_FRAME_BYTES`](crate::raw::MAX_FRAME_BYTES) of payload is refused
     /// here as well, with the same kind and the same cause the container slice
     /// reports: the two use one [`LogDecoder`], so a task log cannot fail for a
-    /// reason a container log would not. It is stated on this method rather than
-    /// left to be discovered, because a Swarm task has no TTY and so no
-    /// unframed fallback to explain a large write — the only reason a real task
-    /// can produce such a frame is a task producing a single enormous one.
+    /// reason a container log would not. The bound does not apply to a TTY body,
+    /// which declares no length; that path is bounded by one transport read, as
+    /// the container console path is.
     ///
     /// Every frame the connection delivered is returned before that error. One
     /// read can complete several frames and then carry one this client refuses,
@@ -3270,6 +3382,36 @@ const RESOURCE_MUTATION_DEADLINE: &str = "a transport deadline was observed; the
 /// A deadline marker does not prove the node mutation itself timed out: a
 /// caller-supplied stream factory can propagate an earlier marked error.
 const NODE_MUTATION_DEADLINE_MESSAGE: &str = "a transport deadline was observed; the node mutation outcome is unknown; reconcile before retrying";
+
+/// Fixed text for a Swarm document read that can carry join tokens.
+///
+/// `GET /swarm` answers with `JoinTokens`, so a daemon or an unauthenticated
+/// forward proxy controls text that could echo a credential. The status survives
+/// in [`crate::Error::api_error`] and typed deadline markers are preserved; only
+/// the peer's words are replaced.
+const SWARM_READ_WITHHELD: &str = "the Swarm read failed; the Engine response text is withheld";
+
+/// Withholds a document-read failure while preserving an Engine status.
+///
+/// An API rejection keeps its status with fixed text; a non-deadline transport,
+/// decode, or cancel failure keeps its kind and typed markers with fixed text.
+/// This is the shared shape for reads whose successful answer carries a
+/// credential.
+///
+/// A request-deadline marker is left intact. Its message is generated locally
+/// from the caller's own budget (`timed out after … waiting for the Engine
+/// request to complete`), not by the peer, and replacing it would erase the one
+/// detail — which budget elapsed — that the caller set. The typed marker is why
+/// this is safe: text alone is never treated as a deadline.
+fn withheld_document_read(error: Error, message: &'static str) -> Error {
+    if error.api_error().is_some() {
+        error.withhold_api_message(message)
+    } else if error.is_transport_deadline() {
+        error
+    } else {
+        error.withhold_transport(message, message)
+    }
+}
 
 /// Replaces a transport or body-read failure with fixed, content-free text.
 ///
@@ -6487,19 +6629,39 @@ mod tests {
     }
 
     #[test]
-    fn a_logs_query_says_what_it_meant_even_when_nothing_is_selected() {
-        // The repository's log options default both streams to `false`, so a
-        // caller that only sets `tail` gets an empty body. That is the option
-        // type's choice, and it is visible in the request line rather than
-        // hidden, which is the point of spelling every parameter.
-        let request = service_log_request("web", &SwarmLogOptions::default()).expect("a request");
-        assert_eq!(
-            request_line(&request),
-            crate::raw::at_api_version(
-                "GET /v1.API/services/web/logs?follow=false&stdout=false&stderr=false\
-             &since=0&until=0&timestamps=false&tail=all HTTP/1.1"
-            )
-        );
+    fn a_default_logs_query_selects_both_streams() {
+        // Moby's Swarm log handler rejects a request that selects neither
+        // stream, so the default has to ask for both. `until` is still sent even
+        // though the handler ignores it, for query parity.
+        for request in [
+            service_log_request("web", &SwarmLogOptions::default()).expect("a request"),
+            task_log_request("web.1.abc", &SwarmLogOptions::default()).expect("a request"),
+        ] {
+            let line = request_line(&request);
+            assert!(line.contains("stdout=true"), "{line}");
+            assert!(line.contains("stderr=true"), "{line}");
+            assert!(!line.contains("stdout=false"), "{line}");
+            assert!(!line.contains("stderr=false"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_logs_query_that_selects_neither_stream_is_refused_before_dispatch() {
+        let options = SwarmLogOptions {
+            stdout: false,
+            stderr: false,
+            ..SwarmLogOptions::default()
+        };
+        for error in [
+            service_log_request("web", &options).expect_err("neither stream"),
+            task_log_request("web.1.abc", &options).expect_err("neither stream"),
+        ] {
+            assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+            assert!(
+                error.to_string().contains("neither stdout nor stderr"),
+                "{error}"
+            );
+        }
     }
 
     /// All five lifecycle operations preserve a propagated deadline marker and
