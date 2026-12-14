@@ -1,9 +1,9 @@
 //! Swarm task reads through a captured local endpoint.
 //!
 //! The parent test runs a child that stands up a Unix listener over the
-//! captured `DOCKER_HOST` and answers the task list and inspect routes, so the
-//! reads are proved against a real socket rather than a mock. Unix only: the
-//! fixture binds an `AF_UNIX` socket.
+//! captured `DOCKER_HOST` and answers the task list, inspect, and logs routes,
+//! so the reads are proved against a real socket rather than a mock. Unix only:
+//! the fixture binds an `AF_UNIX` socket.
 #![cfg(unix)]
 use neotales_docker::{API_VERSION, DockerClient};
 use std::{
@@ -51,10 +51,14 @@ async fn local_worker() {
     let listener = UnixListener::bind(std::env::var_os("TASK_SOCKET").unwrap()).unwrap();
     let server = thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
-        for (path, body) in [
-            ("/tasks", "[{\"Spec\":{\"Unknown\":true}}]"),
-            ("/tasks/id", "{\"Spec\":{\"Unknown\":true}}"),
-            ("/tasks/id/logs", "\u{1}\0\0\0\0\0\0\u{3}out"),
+        for (path, query, body) in [
+            ("/tasks", "", "[{\"Spec\":{\"Unknown\":true}}]"),
+            ("/tasks/id", "", "{\"Spec\":{\"Unknown\":true}}"),
+            (
+                "/tasks/id/logs",
+                "?follow=false&stdout=true&stderr=true&since=0&until=0&timestamps=false&tail=all",
+                "\u{1}\0\0\0\0\0\0\u{3}out",
+            ),
         ] {
             let deadline = Instant::now() + Duration::from_secs(10);
             let (mut stream, _) = loop {
@@ -82,13 +86,21 @@ async fn local_worker() {
             assert_eq!(
                 req.lines().next().unwrap(),
                 format!(
-                    "GET /v{}.{}{path} HTTP/1.1",
+                    "GET /v{}.{}{path}{query} HTTP/1.1",
                     API_VERSION.major, API_VERSION.minor
                 )
             );
+            // Moby announces the eight-byte framing in `Content-Type`; an
+            // undeclared body is returned verbatim, so the fixture has to state
+            // the framing it actually writes or the payload never decodes.
+            let content_type = if path.ends_with("/logs") {
+                "Content-Type: application/vnd.docker.multiplexed-stream\r\n"
+            } else {
+                "Content-Type: application/json\r\n"
+            };
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{content_type}Connection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();

@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-docker"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "base64",
  "bytes",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-docker-bake"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "indexmap",
  "neotales-dotenv",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-docker-buildkit"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-docker-compose"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "indexmap",
  "neotales-dotenv",
@@ -1088,7 +1088,7 @@ checksum = "b4f4cf027ceb834f614b4e1e64a207c794f7fa720d7f49136a8d3a83f3acb5a0"
 
 [[package]]
 name = "neotales-oci-distribution"
-version = "0.0.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "base64",
  "sha2",

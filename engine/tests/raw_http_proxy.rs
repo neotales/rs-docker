@@ -1947,9 +1947,11 @@ async fn unauthenticated_proxy_raw_secret_list_withholds_failure_text() {
 }
 
 /// `inspect_swarm` uses the owned route through an authenticated proxy, so a
-/// proxy rejection keeps its status and withholds the proxy's text. The
-/// versioned absolute-form request is what proves the facade did not fall back
-/// to Bollard, whose plain-HTTP proxy request has no version prefix.
+/// proxy rejection keeps its status and withholds the proxy's text. `GET /swarm`
+/// reports join tokens, so the owned read replaces the peer's words with fixed
+/// text in every case — proxied or not. The versioned absolute-form request is
+/// what proves the facade did not fall back to Bollard, whose plain-HTTP proxy
+/// request has no version prefix.
 #[tokio::test]
 async fn authenticated_proxy_withholds_inspect_swarm_failure_text() {
     let target = start_server(
@@ -1983,7 +1985,7 @@ async fn authenticated_proxy_withholds_inspect_swarm_failure_text() {
     assert_eq!(api.status_code, 500);
     assert_eq!(
         api.message,
-        "response text withheld for an authenticated forward proxy (HTTP 500)"
+        "the Swarm read failed; the Engine response text is withheld"
     );
     assert_withheld_without_canaries(&error, &canaries);
     for rendered in [
