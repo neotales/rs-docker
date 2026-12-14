@@ -616,8 +616,16 @@ impl SolveHandle {
         }
         match self.statuses.recv().await {
             Some(Ok(status)) => {
-                if let Some(outcome) = status.outcome() {
+                // A terminal status ends the solve. Record the *first* terminal
+                // outcome and close the receiver, so a misbehaving adapter that
+                // keeps the channel open cannot make the caller poll forever,
+                // and a second terminal status cannot overwrite the real
+                // result.
+                if self.terminal.is_none()
+                    && let Some(outcome) = status.outcome()
+                {
                     self.terminal = Some(outcome);
+                    self.closed = true;
                 }
                 Some(Ok(status))
             }
@@ -760,6 +768,51 @@ mod tests {
             !cancellation.is_requested(),
             "drop cancelled an ended solve"
         );
+    }
+
+    #[cfg(feature = "fixture")]
+    #[tokio::test]
+    async fn terminal_status_closes_the_receiver_and_keeps_the_first_outcome() {
+        let cancellation = SolveCancellation::new();
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let mut handle = SolveHandle::new(
+            SolveId::new("terminal-twice").expect("solve id"),
+            cancellation.clone(),
+            receiver,
+        );
+
+        sender
+            .send(Ok(SolveStatus::Completed {
+                image_refs: vec!["registry.example/first:latest".to_owned()],
+            }))
+            .await
+            .expect("first status");
+        // An adapter that ignores the terminal contract and keeps sending.
+        sender
+            .send(Ok(SolveStatus::Failed {
+                code: "late".to_owned(),
+                message: "after-terminal".to_owned(),
+            }))
+            .await
+            .expect("second status");
+
+        assert!(matches!(
+            handle.next_status().await,
+            Some(Ok(SolveStatus::Completed { .. }))
+        ));
+        // The receiver is closed after the terminal outcome, so the queued
+        // second status is never polled or observed.
+        assert_eq!(handle.next_status().await, None);
+        assert_eq!(
+            handle.outcome(),
+            Some(&SolveOutcome::Completed {
+                image_refs: vec!["registry.example/first:latest".to_owned()],
+            }),
+            "the first terminal outcome must be preserved"
+        );
+        drop(sender);
+        drop(handle);
+        assert!(!cancellation.is_requested());
     }
 
     #[cfg(feature = "fixture")]

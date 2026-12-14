@@ -336,6 +336,21 @@ fn parse_version_field(document: &serde_json::Value, member: &str) -> Result<Api
     parse_version_text(text)
 }
 
+/// Reads `MinAPIVersion`, distinguishing "absent" from "present but not a
+/// string".
+///
+/// A daemon that sends a number, object, boolean, or array for `MinAPIVersion`
+/// is speaking a document this client does not understand. Treating it as
+/// absent would negotiate against a lower bound the daemon never advertised, so
+/// it is a typed error instead.
+fn parse_minimum_version(document: &serde_json::Value) -> Result<Option<ApiVersion>, Error> {
+    match document.get("MinAPIVersion") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => parse_version_text(text).map(Some),
+        Some(_) => Err(Error::invalid_version()),
+    }
+}
+
 /// Parses a dotted `major.minor` version from the daemon's document.
 fn parse_version_text(text: &str) -> Result<ApiVersion, Error> {
     let mut parts = text.split('.');
@@ -1775,11 +1790,7 @@ impl DockerClient {
     pub async fn negotiate_version(mut self) -> Result<Self, Error> {
         let document = raw::negotiation_version(&self.raw_engine()?).await?;
         let advertised = parse_version_field(&document, "ApiVersion")?;
-        let minimum = document
-            .get("MinAPIVersion")
-            .and_then(|value| value.as_str())
-            .map(parse_version_text)
-            .transpose()?;
+        let minimum = parse_minimum_version(&document)?;
         if advertised.major != 1 {
             return Err(Error::invalid_version());
         }
@@ -1949,7 +1960,40 @@ fn connect_local_from_endpoint(endpoint: LocalEndpoint) -> DockerClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiVersion, DockerClient, Endpoint, Error, ErrorKind};
+    use super::{ApiVersion, DockerClient, Endpoint, Error, ErrorKind, parse_minimum_version};
+
+    #[test]
+    fn a_non_string_minimum_api_version_is_a_typed_error() {
+        // Present-but-wrong-type must not be treated as absent: that would
+        // negotiate against a lower bound the daemon never stated.
+        for value in [
+            serde_json::json!({ "MinAPIVersion": 1.40 }),
+            serde_json::json!({ "MinAPIVersion": true }),
+            serde_json::json!({ "MinAPIVersion": ["1", "40"] }),
+            serde_json::json!({ "MinAPIVersion": { "major": 1, "minor": 40 } }),
+        ] {
+            let error = parse_minimum_version(&value).expect_err("non-string MinAPIVersion");
+            assert_eq!(error.kind(), ErrorKind::InvalidVersion, "{value}");
+        }
+        // Absent and null stay "no lower bound"; a string parses normally.
+        assert!(
+            parse_minimum_version(&serde_json::json!({}))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_minimum_version(&serde_json::json!({ "MinAPIVersion": null }))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            parse_minimum_version(&serde_json::json!({ "MinAPIVersion": "1.40" })).unwrap(),
+            Some(ApiVersion {
+                major: 1,
+                minor: 40,
+            })
+        );
+    }
 
     #[tokio::test]
     async fn task_logs_fail_closed_without_an_owned_target() {

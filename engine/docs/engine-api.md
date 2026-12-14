@@ -63,10 +63,10 @@ Classic Engine `/build` remains the default. `BuildKit` is implemented through
 the `/session` h2c upgrade, HTTP/2 stream dispatch, `moby.filesync.v1`
 `DiffCopy` context transfer (including ordered include/exclude filters and
 `.dockerignore`), the secrets provider, and `Control.Solve`/`Status`.
-`BuildKitBuildOptions` is exposed by this crate. `ndocker build --buildkit`
-selects `BuildKit` and `--secret` supplies build secrets; neither path silently
-falls back to classic. Contexts remain bounded local inputs, not remote
-downloads. Registry cache imports and exports are supported, with `mode=min`
+`BuildKitBuildOptions` is exposed by this crate, and the library selects
+`BuildKit` only when the caller asks for it; neither path silently falls back to
+classic. Secrets travel through the same `/session` secrets provider used by the
+`BuildKit` route. Contexts remain bounded local inputs, not remote downloads. Registry cache imports and exports are supported, with `mode=min`
 or `mode=max` on exports; a valid mode on imports is ignored, as it is by the
 upstream registry importer. `gha` and `s3` attributes are forwarded to the
 daemon, which performs their transfers if its backend is enabled; neither has
@@ -104,9 +104,10 @@ it is **not** a claim that every field 1.54 or 1.55 defined is reachable through
 a type in this crate, and it is not a claim about v1.56.
 
 Build, load, and import use bounded owned request-body streams; save and
-export provide owned archive streams. Image deletion has no platform selector:
-Docker's `DELETE /images/{name}` endpoint accepts only `force` and `noprune`,
-both carried by `ImageRemoveOptions`.
+export provide owned archive streams. This client omits platform-scoped image
+deletion: `ImageRemoveOptions` carries only `force` and `noprune`. Docker's
+`DELETE /images/{name}` endpoint does accept an optional `platform` parameter
+from API 1.50, so the omission is the client's, not the daemon's.
 
 The image, network, volume, plugin, and system fixtures under
 `tests/fixtures/docker/engine/` (paths are relative to the crate root), together
@@ -141,11 +142,10 @@ one request answers the whole question:
   spelling also projects to `None` so the value is never a bare empty string.
 - `running: Option<bool>` is `State.Running`, or `None` when the daemon omits it.
 
-Generated-container state and health models stay private to this adapter,
-exactly like every other generated model. No existing field or behavior changes
-with the addition. The Compose adapter in this repository is the current
-consumer: it polls this projection to honor `depends_on` `service_healthy` and
-`service_completed_successfully`.
+The health and running projection is part of this crate's public container
+model. A caller that needs Compose-style dependency health (`service_healthy`,
+`service_completed_successfully`) reads `health` and `running` from the
+inspection result directly; this crate does not ship a Compose adapter.
 
 ## Container archive slice
 
@@ -639,8 +639,13 @@ Frames are decoded by the same `raw::SwarmLogFrames` the
 owned task log stream uses: Docker's eight-byte multiplexed headers stay
 internal, each poll yields at most one frame, a truncated frame or a declared
 payload over `raw::MAX_FRAME_BYTES` is an error item, and the payload is not
-buffered. A service task has no TTY option, so there is no unframed body to
-classify as `Console`. Cancellation is ownership: dropping the handle or calling
+buffered. A task whose container has a TTY answers with
+`application/vnd.docker.raw-stream`, which is delivered as `Console` frames
+rather than multiplexed `Stdout`/`Stderr` frames; a service/task is not assumed
+to be non-TTY. Because Moby only distinguished the multiplexed and raw
+`Content-Type` values from Engine API 1.42, a response below 1.42 that states
+neither is refused with a typed error instead of guessed at. Cancellation is
+ownership: dropping the handle or calling
 `cancel()` releases the response body and closes the socket, which is also how
 a `follow` stream ends; the handle is lazy and opens no connection until it is
 first polled.
@@ -656,10 +661,11 @@ is refused locally before dispatch.
 `task_logs` uses the owned transport, including the local socket captured at
 construction, with no generated fallback: generated failures can expose task
 output or proxy credentials. An endpoint without an owned target fails closed.
-The versioned `GET /v1.NN/tasks/{id}/logs` sends the generated route's `follow`,
-`stdout`, `stderr`, `since`, `until`, `timestamps` and `tail` parameters.
-It sends no query when the caller passes `None`; `Some(default())` explicitly
-sends all seven.
+The versioned `GET /v1.NN/tasks/{id}/logs` sends `follow`, `stdout`, `stderr`,
+`since`, `until`, `timestamps` and `tail`. A `None` option set is the usable
+default, not "no query": `logs(id, None)` selects `stdout: true, stderr: true`
+because the handler rejects a request that selects neither stream. Passing
+`Some(...)` sends the caller's selection.
 Neither route sends `details=true`. Status
 is observed before frames, including rejection of 101 and 304, and peer
 failure text is withheld on both direct and proxied routes while preserving
@@ -1708,8 +1714,10 @@ and resource-specific prune; volume operations cover list, inspect, create,
 remove, and resource-specific prune. Image build, load, import, high-level
 save/archive writing, and image deletion are exposed by the bounded
 image-transfer and image-operation boundaries. Image deletion carries the
-Engine's `force` and `noprune` flags; the delete endpoint has no platform
-selector. Cluster-volume objects and other daemon-specific nested fields remain
+Engine's `force` and `noprune` flags. This client does not expose the optional
+`platform` selector Moby added to `DELETE /images/{name}` at API 1.50, so
+platform-scoped deletion is omitted here rather than unsupported by Docker.
+Cluster-volume objects and other daemon-specific nested fields remain
 outside this slice. Attach and exec sessions are typed and caller-owned;
 `resize_exec` resizes an exec pseudo-TTY through repository-owned
 `ExecResizeOptions`. Container creation serializes
@@ -1757,10 +1765,13 @@ context, `DOCKER_HOST`, and platform defaults through the repository-owned
 resolver. Context-local TLS material is used when present, and contexts that
 request `SkipTLSVerify` are rejected.
 
-TLS verifies server trust, validity times, and hostname by default. Trust is
-the union of the platform root store and the CA bundle in `TlsMaterial`; the
-supplied bundle is required but is not an exclusive pin. With the `tls` feature,
-a caller can explicitly accept impersonation risk:
+TLS verifies server trust, validity times, and hostname by default. The default
+`TlsServerTrust::Verify` trusts **exclusively** the CA bundle supplied in
+`TlsMaterial` (`ca.pem`); the platform root store is not consulted. A caller who
+wants the system roots in addition must select
+`TlsServerTrust::VerifyWithSystemRoots` explicitly. No option widens trust
+silently. With the `tls` feature, a caller can explicitly accept impersonation
+risk:
 
 ```rust,ignore
 use neotales_docker::{DockerClient, Error, ProxyPolicy, TlsMaterial, TlsServerTrust};
@@ -2130,11 +2141,9 @@ let _version = version(&engine).await?;
 let containers =
     container_list(&engine, &ContainerListOptions { all: true, ..Default::default() }).await?;
 println!("{} containers", containers.len());
-let created = container_create(&engine, &ContainerCreateOptions {
-    image: "alpine:3.19".into(),
-    name: Some("slice".into()),
-    ..Default::default()
-}).await?;
+let mut options = ContainerCreateOptions::new("alpine:3.19");
+options.name = Some("slice".into());
+let created = container_create(&engine, &options).await?;
 container_start(&engine, &created.id, &ContainerStartOptions::default()).await?;
 # Ok(())
 # }

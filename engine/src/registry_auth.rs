@@ -1,9 +1,5 @@
 //! Engine registry authentication without exposing transport credentials.
 
-use http::{Method, header};
-use serde::Serialize;
-use zeroize::Zeroizing;
-
 use crate::{DockerClient, Error, RegistryCredentials};
 
 /// Result of authenticating with a registry through `POST /auth`.
@@ -26,20 +22,15 @@ impl RegistryAuthenticationResult {
     }
 }
 
-#[derive(Serialize)]
-struct AuthRequest<'a> {
-    username: &'a str,
-    password: &'a str,
-    serveraddress: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    identitytoken: Option<&'a str>,
-}
-
 impl DockerClient {
     /// Authenticates a registry through the Docker Engine API.
     ///
-    /// The owned transport sends a versioned JSON request and reads a bounded
-    /// response document.
+    /// The request body and its withholding policy are the same ones
+    /// [`registry_authenticate`](crate::raw::registry_authenticate) uses; this
+    /// method only adapts the raw result to the facade's credential type.
+    /// Centralizing the serialization and error handling keeps the two entry
+    /// points from drifting: every failure withholds peer and transport text
+    /// and retains only the HTTP status and locally typed timeout markers.
     ///
     /// # Errors
     ///
@@ -62,47 +53,26 @@ impl DockerClient {
         } else {
             configured_server
         };
-        let payload = Zeroizing::new(
-            serde_json::to_vec(&AuthRequest {
-                username: &username,
-                password: secret.as_str(),
-                serveraddress: &server_address,
-                identitytoken: identity_only.then_some(secret.as_str()),
-            })
-            .map_err(Error::serialization)?,
-        );
-        let request = crate::raw::RawRequest::new(Method::POST, "/auth")
-            .with_header(header::CONTENT_TYPE, "application/json")
-            .with_body(crate::raw::RawBody::from_bytes(payload.to_vec().into()));
-        let response = self.raw_engine()?.send(request).await?;
-        let body = crate::raw::engine_result(response)
-            .await
-            .map_err(|error| error.withhold_api_message("registry authentication failed"))?;
-        let document: serde_json::Value =
-            serde_json::from_slice(&body).map_err(Error::serialization)?;
-        let reported_status = document
-            .get("Status")
-            .and_then(serde_json::Value::as_str)
-            .filter(|status| !status.trim().is_empty())
-            .ok_or_else(|| {
-                Error::serialization(serde_json::Error::io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "registry authentication response has no Status",
-                )))
-            })?;
+        let engine = self.raw_engine()?;
+        let auth = crate::raw::RegistryAuthentication {
+            username: &username,
+            password: secret.as_str(),
+            serveraddress: &server_address,
+            identitytoken: identity_only.then_some(secret.as_str()),
+            registrytoken: None,
+        };
+        let result = crate::raw::registry_authenticate(&engine, &auth).await?;
         // The peer's status string is never returned. A caller learns success
         // from a fixed phrase, so a daemon or proxy cannot inject text into a
         // caller's log through this field.
-        let status = if reported_status.contains("Login Succeeded") {
+        let status = if result.status.contains("Login Succeeded") {
             "Login Succeeded".to_owned()
         } else {
             "Login failed".to_owned()
         };
-        let returned_identity = document
-            .get("IdentityToken")
-            .and_then(serde_json::Value::as_str)
-            .filter(|token| !token.is_empty());
-        let credentials = if let Some(token) = returned_identity {
+        let returned_identity =
+            (!result.identity_token.is_empty()).then_some(result.identity_token);
+        let credentials = if let Some(token) = returned_identity.as_deref() {
             RegistryCredentials::from_identity_token(token)
         } else if identity_only {
             RegistryCredentials::from_identity_token(secret.as_str())

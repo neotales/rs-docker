@@ -229,6 +229,31 @@ async fn save_images_sends_a_versioned_encoded_request_and_yields_the_archive() 
     server.join().expect("the fixture thread");
 }
 
+/// The async writer sink writes the whole archive on a current-thread runtime
+/// without `block_in_place`, which would panic there.
+#[tokio::test(flavor = "current_thread")]
+async fn save_images_to_async_writer_works_on_a_current_thread_runtime() {
+    let (endpoint, _requests, server) = serve_once(|mut stream| {
+        start_archive(&mut stream);
+        write_chunk(&mut stream, b"first");
+        write_chunk(&mut stream, b"-second");
+        end_archive(&mut stream);
+        let _ = stream.shutdown(Shutdown::Both);
+    });
+
+    let client = DockerClient::connect_http(&endpoint).expect("build the fixture client");
+    let mut archive = Vec::new();
+    let result = client
+        .save_images_to_async_writer(ImageSaveOptions::new(["alpine:3.20"]), &mut archive)
+        .await
+        .expect("the archive");
+    assert_eq!(archive, b"first-second");
+    assert_eq!(result.chunks, 2);
+    assert_eq!(result.bytes, 12);
+
+    server.join().expect("the fixture thread");
+}
+
 /// A single-name save uses the single-image path and keeps the reference in one
 /// escaped segment.
 #[tokio::test]

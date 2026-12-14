@@ -596,7 +596,9 @@ async fn caller_host_is_suppressed_and_only_the_target_authority_is_sent() {
 
     let request = RawRequest::new(hyper::Method::GET, "/info")
         .with_header(hyper::header::HOST, "attacker.example")
-        .with_header(hyper::header::CONNECTION, "close");
+        .unwrap()
+        .with_header(hyper::header::CONNECTION, "close")
+        .unwrap();
     let response = engine.send(request).await.expect("the proxy's answer");
     let _ignored = response.document().await.expect("the response body");
 

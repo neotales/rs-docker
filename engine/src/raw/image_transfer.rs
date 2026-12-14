@@ -129,8 +129,9 @@ use super::containers::{Query, escape_path_segment, with_query};
 use super::started;
 use super::transport::{RawEngine, RawRequest};
 use crate::image_transfer::{
-    IMAGE_IMPORT_PLATFORM_API_VERSION, IMAGE_PLATFORM_API_VERSION, image_platform_json,
-    image_platform_supported, import_platform_supported,
+    IMAGE_IMPORT_PLATFORM_API_VERSION, IMAGE_PLATFORM_API_VERSION, IMAGE_PUSH_PLATFORM_API_VERSION,
+    image_platform_json, image_platform_supported, image_push_platform_supported,
+    import_platform_supported,
 };
 use crate::raw::body::{FrameStream, RawBody};
 use crate::{
@@ -507,7 +508,11 @@ async fn open_progress(
                 IMAGE_CREDENTIAL_WITHHELD,
             ));
         }
-        return Ok(response.into_frames());
+        // A credentialed transfer that answers `200` can still carry an
+        // in-band error record or fail mid-body with peer text (a malformed
+        // chunk or header). Mark the stream so every such message is withheld,
+        // while the HTTP status stays visible.
+        return Ok(response.with_error_message_withheld().into_frames());
     }
     started(response).await
 }
@@ -590,22 +595,29 @@ pub(super) fn pull_request(
 /// [`raw::images::image_push_document`](super::images::image_push_document),
 /// which does that for a caller that wants a bounded answer.
 ///
+/// A platform is a JSON OCI object the daemon reads from API **1.46** onwards
+/// (`postImagesPush` gates the parameter on 1.46, earlier than the 1.48 load and
+/// save floor). Below 1.46 the daemon ignores it and pushes the host platform,
+/// so a transport speaking an older version refuses the request here.
+///
 /// # Errors
 ///
-/// Returns an error when the daemon cannot be reached, when it rejects the
-/// request before the stream starts, or when the credential cannot be encoded.
+/// Returns an error when the platform is malformed, when the transport speaks an
+/// API version below 1.46 and a platform was requested, when the daemon cannot
+/// be reached, when it rejects the request before the stream starts, or when the
+/// credential cannot be encoded.
 pub async fn push_stream(
     engine: &RawEngine,
     image: &str,
     options: &ImagePushOptions,
     auth: RegistryAuth<'_>,
 ) -> Result<FrameStream, Error> {
-    if options.platform.is_some() && !image_platform_supported(engine.version()) {
+    if options.platform.is_some() && !image_push_platform_supported(engine.version()) {
         return Err(Error::invalid_input(format!(
             "the Engine accepts a push platform from API {}.{}; this transport speaks {}.{}, \
              where the parameter is ignored and the push targets the host platform",
-            IMAGE_PLATFORM_API_VERSION.major,
-            IMAGE_PLATFORM_API_VERSION.minor,
+            IMAGE_PUSH_PLATFORM_API_VERSION.major,
+            IMAGE_PUSH_PLATFORM_API_VERSION.minor,
             engine.version().major,
             engine.version().minor
         )));
@@ -745,7 +757,10 @@ where
         )),
         query.finish(),
     );
-    with_registry_auth(request.with_header(CONTENT_TYPE, "application/x-tar"), auth)
+    with_registry_auth(
+        request.with_header(CONTENT_TYPE, "application/x-tar")?,
+        auth,
+    )
 }
 
 /// Downloads one or more images as a Docker archive.
@@ -1031,7 +1046,10 @@ where
         )),
         query.finish(),
     );
-    with_registry_auth(request.with_header(CONTENT_TYPE, "application/x-tar"), auth)
+    with_registry_auth(
+        request.with_header(CONTENT_TYPE, "application/x-tar")?,
+        auth,
+    )
 }
 
 /// Builds the `POST /images/create` request for an import from a URL.
@@ -1196,7 +1214,7 @@ where
                 source,
                 MAX_UPLOAD_BYTES,
             )))
-            .with_header(CONTENT_TYPE, "application/x-tar"),
+            .with_header(CONTENT_TYPE, "application/x-tar")?,
         query.finish(),
     );
     with_registry_config(request, &options.registry_credentials)
@@ -1497,7 +1515,7 @@ mod tests {
             RawTarget::Unix(std::path::PathBuf::from("/tmp/does-not-matter.sock")),
             ApiVersion {
                 major: 1,
-                minor: 47,
+                minor: 45,
             },
         );
         let error = super::push_stream(
@@ -1510,9 +1528,33 @@ mod tests {
             RegistryAuth::none(),
         )
         .await
-        .expect_err("v1.47 ignores the push platform");
+        .expect_err("v1.45 ignores the push platform");
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("1.48"), "{error}");
+        assert!(error.to_string().contains("1.46"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_push_platform_is_accepted_from_api_1_46() {
+        // 1.46 is the floor on the push handler; 1.47 must no longer be
+        // refused the way the load/save 1.48 floor would refuse it.
+        let engine = RawEngine::new(
+            RawTarget::Unix(std::path::PathBuf::from("/tmp/does-not-matter.sock")),
+            ApiVersion {
+                major: 1,
+                minor: 46,
+            },
+        );
+        let request = super::push_request(
+            "alpine:3.20",
+            &ImagePushOptions {
+                tag: None,
+                platform: Some("linux/arm64".to_owned()),
+            },
+            RegistryAuth::none(),
+        )
+        .expect("push request");
+        let _ = engine;
+        assert!(request_line(&request).contains("platform="));
     }
 
     #[test]

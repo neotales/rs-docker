@@ -51,8 +51,10 @@ The first published `0.1.0` release of all five crates:
 - **Engine:** the `tls` feature uses `rustls` with the `ring` provider. This is
   the provider the workspace already builds, and it avoids a second crypto
   backend in a consumer's graph.
-- **Engine:** documentation no longer claims platform-specific image deletion.
-  The Engine delete endpoint accepts only `force` and `noprune`.
+- **Engine:** platform-scoped image deletion is omitted by this client, not
+  absent from Docker. Moby's `DELETE /images/{name}` accepts an optional
+  `platform` parameter from API 1.50; `ImageRemoveOptions` carries only `force`
+  and `noprune`, and the documentation now says so.
 - **All crates:** upstream dependencies are at their `0.1.0` versions.
 
 ### Fixed

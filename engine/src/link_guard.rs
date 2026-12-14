@@ -65,18 +65,20 @@ pub fn path_is_link_or_reparse_point(path: &std::path::Path) -> bool {
 /// Opens a file for reading without following a final-component link.
 ///
 /// A stat-then-open pair is a time-of-check/time-of-use gap: the entry can be
-/// replaced between the two calls. On Linux the open itself refuses a symlink
-/// with `O_NOFOLLOW`, closing the gap for untrusted local files. Other
-/// platforms have no equivalent flag in the standard library, so the caller's
-/// `symlink_metadata` check remains the guard there.
+/// replaced between the two calls. On every Unix platform the open itself
+/// refuses a final-component symlink with `O_NOFOLLOW`, closing the gap for
+/// untrusted local files. Windows has no equivalent flag in the standard
+/// library, so the caller's `symlink_metadata` check remains the guard there.
 pub(crate) fn open_read_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     #[allow(unused_mut)]
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+        // `O_NOFOLLOW` is exact on Linux, macOS, and the BSDs. Reading the
+        // constant is safe Rust; only the flag value is used here.
+        options.custom_flags(libc::O_NOFOLLOW);
     }
     options.open(path)
 }

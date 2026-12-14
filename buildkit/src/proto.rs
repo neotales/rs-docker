@@ -352,14 +352,19 @@ impl<'a> Reader<'a> {
 /// A protobuf message with a pinned wire form.
 ///
 /// The trait is sealed: only the message types in this module implement it.
-/// Callers use the provided [`Message::encode`], [`Message::try_encode`], and
-/// [`Message::decode`] methods and never implement the trait themselves.
+/// Callers use the provided [`Message::encode`], [`Message::encode_to_vec`],
+/// and [`Message::decode`] methods and never implement the trait themselves.
+///
+/// Encoding is fallible on purpose. An earlier revision returned a silently
+/// empty payload when a message exceeded one frame, which made an oversized
+/// message indistinguishable from an absent one at the call site. Every
+/// encoder now reports that condition as [`ProtoError::Oversized`].
 pub trait Message: Sized + Default + private::Sealed {
     /// Appends this message's fields to `out`.
     ///
     /// # Errors
     /// Returns [`ProtoError::Oversized`] when the message cannot fit one frame.
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()>;
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()>;
 
     /// Merges one decoded field into this message.
     ///
@@ -367,25 +372,20 @@ pub trait Message: Sized + Default + private::Sealed {
     /// Returns a wire error for malformed input or an exhausted budget.
     fn merge_field(&mut self, field: u32, wire: u8, reader: &mut Reader<'_>) -> Result<()>;
 
-    /// Encodes this message, rejecting a result larger than one frame.
+    /// Encodes this message into a fresh buffer, rejecting a result larger than
+    /// one frame.
     ///
     /// # Errors
     /// Returns [`ProtoError::Oversized`] when the message cannot fit one frame.
-    fn try_encode(&self) -> Result<Vec<u8>> {
+    /// The error is never collapsed into an empty payload: a caller that wants
+    /// bytes either gets them or gets an error.
+    fn encode_to_vec(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.encode_to(&mut out)?;
+        self.encode(&mut out)?;
         if out.len() > MAX_MESSAGE_BYTES {
             return Err(ProtoError::Oversized);
         }
         Ok(out)
-    }
-
-    /// Encodes this message without reporting an oversized result.
-    ///
-    /// A message that cannot be represented within one frame encodes to an
-    /// empty buffer; use [`Message::try_encode`] to observe the failure.
-    fn encode(&self) -> Vec<u8> {
-        self.try_encode().unwrap_or_default()
     }
 
     /// Decodes one message with a fresh decoded item and byte budget.
@@ -411,7 +411,7 @@ fn decode_reader<M: Message>(reader: &mut Reader<'_>) -> Result<M> {
 }
 
 fn nested<M: Message>(field: u32, message: &M, out: &mut Vec<u8>) -> Result<()> {
-    let child = message.try_encode()?;
+    let child = message.encode_to_vec()?;
     bytes(field, &child, out)
 }
 
@@ -472,7 +472,7 @@ impl fmt::Debug for CacheOptionsEntry {
 }
 
 impl Message for CacheOptionsEntry {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.kind, out)?;
         map_encode(2, &self.attrs, out)?;
         Ok(())
@@ -489,7 +489,7 @@ impl Message for CacheOptionsEntry {
 }
 
 impl Message for CacheOptions {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         for export in &self.exports {
             nested(4, export, out)?;
         }
@@ -527,7 +527,7 @@ impl fmt::Debug for Exporter {
 }
 
 impl Message for Exporter {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.kind, out)?;
         map_encode(2, &self.attrs, out)?;
         Ok(())
@@ -544,7 +544,7 @@ impl Message for Exporter {
 }
 
 impl Message for SolveRequest {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.reference, out)?;
         string(5, &self.session, out)?;
         string(6, &self.frontend, out)?;
@@ -593,7 +593,7 @@ pub struct InfoResponse {
 }
 
 impl Message for InfoResponse {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         if let Some(version) = &self.version {
             nested(1, version, out)?;
         }
@@ -619,7 +619,7 @@ pub struct BuildkitVersion {
 }
 
 impl Message for BuildkitVersion {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.package, out)?;
         string(2, &self.version, out)?;
         string(3, &self.revision, out)?;
@@ -640,7 +640,7 @@ impl Message for BuildkitVersion {
 }
 
 impl Message for SolveResponse {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         map_encode(1, &self.exporter_response, out)
     }
 
@@ -660,7 +660,7 @@ pub struct Timestamp {
 }
 
 impl Message for Timestamp {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         if self.seconds != 0 {
             number(1, self.seconds.cast_unsigned(), out);
         }
@@ -689,7 +689,7 @@ pub struct StatusRequest {
 }
 
 impl Message for StatusRequest {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.reference, out)
     }
 
@@ -702,7 +702,7 @@ impl Message for StatusRequest {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct Vertex {
     pub digest: String,
     pub inputs: Vec<String>,
@@ -713,8 +713,29 @@ pub struct Vertex {
     pub error: String,
 }
 
+impl fmt::Debug for Vertex {
+    /// Prints metadata and lengths, never the raw `name` or `error` text.
+    ///
+    /// A vertex name and error can carry build arguments, secret paths, or a
+    /// registry credential echoed by a remote builder. `{:?}` appears in logs
+    /// and panic messages, so it must not reproduce peer-supplied text; callers
+    /// who need the exact string read the fields directly.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Vertex")
+            .field("digest", &self.digest)
+            .field("inputs", &self.inputs.len())
+            .field("name_len", &self.name.len())
+            .field("cached", &self.cached)
+            .field("started", &self.started)
+            .field("completed", &self.completed)
+            .field("error_len", &self.error.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Message for Vertex {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.digest, out)?;
         for input in &self.inputs {
             bytes(2, input.as_bytes(), out)?;
@@ -764,7 +785,7 @@ pub struct VertexStatus {
 }
 
 impl Message for VertexStatus {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.id, out)?;
         string(2, &self.vertex, out)?;
         string(3, &self.name, out)?;
@@ -823,7 +844,7 @@ impl fmt::Debug for VertexLog {
 }
 
 impl Message for VertexLog {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.vertex, out)?;
         if let Some(v) = &self.timestamp {
             nested(2, v, out)?;
@@ -868,7 +889,7 @@ impl fmt::Debug for StatusResponse {
 }
 
 impl Message for StatusResponse {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         for vertex in &self.vertexes {
             nested(1, vertex, out)?;
         }
@@ -909,7 +930,7 @@ impl fmt::Debug for GetSecretRequest {
 }
 
 impl Message for GetSecretRequest {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.id, out)?;
         map_encode(2, &self.annotations, out)?;
         Ok(())
@@ -935,7 +956,7 @@ pub struct CheckAgentRequest {
 }
 
 impl Message for CheckAgentRequest {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.id, out)
     }
 
@@ -953,7 +974,7 @@ impl Message for CheckAgentRequest {
 pub struct CheckAgentResponse;
 
 impl Message for CheckAgentResponse {
-    fn encode_to(&self, _out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, _out: &mut Vec<u8>) -> Result<()> {
         Ok(())
     }
 
@@ -994,7 +1015,7 @@ pub struct FileStat {
 }
 
 impl Message for FileStat {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.path, out)?;
         if self.mode != 0 {
             number(2, u64::from(self.mode), out);
@@ -1070,7 +1091,7 @@ impl fmt::Debug for FilePacket {
 }
 
 impl Message for FilePacket {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         if self.kind != 0 {
             number(1, i64::from(self.kind).cast_unsigned(), out);
         }
@@ -1102,7 +1123,7 @@ impl Message for FilePacket {
 }
 
 impl Message for BytesMessage {
-    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         if !self.data.is_empty() {
             bytes(1, &self.data, out)?;
         }
@@ -1163,7 +1184,7 @@ mod tests {
             b'r', b'e', b'g', b'i', b's', b't', b'r', b'y', 0x12, 0x08, 0x0a, 0x03, b'r', b'e',
             b'f', 0x12, 0x01, b'b',
         ];
-        assert_eq!(request.encode(), golden);
+        assert_eq!(request.encode_to_vec().unwrap(), golden);
         assert_eq!(SolveRequest::decode(&golden), Ok(request));
     }
 
@@ -1182,7 +1203,7 @@ mod tests {
             b'.', b'v', b'0', 0x3a, 6, 0x0a, 1, b'a', 0x12, 1, b'1', 0x3a, 6, 0x0a, 1, b'b', 0x12,
             1, b'2',
         ];
-        assert_eq!(request.encode(), golden);
+        assert_eq!(request.encode_to_vec().unwrap(), golden);
         assert_eq!(SolveRequest::decode(&golden), Ok(request));
         let framed = crate::grpc::encode_message(0, &golden, MAX_MESSAGE_BYTES).unwrap();
         let (_, payload, _) = crate::grpc::decode_message(&framed, MAX_MESSAGE_BYTES).unwrap();
@@ -1197,7 +1218,8 @@ mod tests {
         let mut input = StatusRequest {
             reference: "x".into(),
         }
-        .encode();
+        .encode_to_vec()
+        .unwrap();
         number(22, 300, &mut input);
         fixed64(23, 0x0102_0304_0506_0708, &mut input);
         bytes(24, b"unknown", &mut input).unwrap();
@@ -1283,7 +1305,7 @@ mod tests {
         let golden = [
             0x0a, 1, b'v', 0x12, 4, 8, 1, 16, 2, 0x18, 2, 0x22, 2, b'h', b'i',
         ];
-        assert_eq!(log.encode(), golden);
+        assert_eq!(log.encode_to_vec().unwrap(), golden);
         assert_eq!(VertexLog::decode(&golden).unwrap(), log);
         let status = StatusResponse {
             vertexes: vec![Vertex {
@@ -1299,7 +1321,10 @@ mod tests {
             }],
             logs: vec![log],
         };
-        assert_eq!(StatusResponse::decode(&status.encode()).unwrap(), status);
+        assert_eq!(
+            StatusResponse::decode(&status.encode_to_vec().unwrap()).unwrap(),
+            status
+        );
     }
 
     #[test]
@@ -1308,16 +1333,19 @@ mod tests {
             id: "token".into(),
             ..GetSecretRequest::default()
         };
-        assert_eq!(request.encode(), b"\x0a\x05token");
+        assert_eq!(request.encode_to_vec().unwrap(), b"\x0a\x05token");
         assert_eq!(
-            GetSecretRequest::decode(&request.encode()).unwrap(),
+            GetSecretRequest::decode(&request.encode_to_vec().unwrap()).unwrap(),
             request
         );
         let message = BytesMessage {
             data: b"hi".to_vec(),
         };
-        assert_eq!(message.encode(), b"\x0a\x02hi");
-        assert_eq!(BytesMessage::decode(&message.encode()).unwrap(), message);
+        assert_eq!(message.encode_to_vec().unwrap(), b"\x0a\x02hi");
+        assert_eq!(
+            BytesMessage::decode(&message.encode_to_vec().unwrap()).unwrap(),
+            message
+        );
     }
 
     #[test]
@@ -1325,18 +1353,19 @@ mod tests {
         let request = CheckAgentRequest {
             id: "default".into(),
         };
-        assert_eq!(request.encode(), b"\x0a\x07default");
+        assert_eq!(request.encode_to_vec().unwrap(), b"\x0a\x07default");
         assert_eq!(
-            CheckAgentRequest::decode(&request.encode()).unwrap(),
+            CheckAgentRequest::decode(&request.encode_to_vec().unwrap()).unwrap(),
             request
         );
-        assert_eq!(CheckAgentResponse.encode(), b"");
+        assert_eq!(CheckAgentResponse.encode_to_vec().unwrap(), b"");
         assert_eq!(CheckAgentResponse::decode(b"").unwrap(), CheckAgentResponse);
         assert_eq!(
             BytesMessage {
                 data: b"hi".to_vec()
             }
-            .encode(),
+            .encode_to_vec()
+            .unwrap(),
             b"\x0a\x02hi"
         );
     }
@@ -1354,25 +1383,37 @@ mod tests {
             ..FilePacket::default()
         };
         assert_eq!(
-            packet.encode(),
+            packet.encode_to_vec().unwrap(),
             [0x12, 8, 0x0a, 1, b'a', 0x10, 0xa4, 0x03, 0x28, 3]
         );
-        assert_eq!(FilePacket::decode(&packet.encode()).unwrap(), packet);
+        assert_eq!(
+            FilePacket::decode(&packet.encode_to_vec().unwrap()).unwrap(),
+            packet
+        );
         let request = FilePacket {
             kind: 1,
             id: 7,
             ..FilePacket::default()
         };
-        assert_eq!(request.encode(), [8, 1, 24, 7]);
-        assert_eq!(FilePacket::decode(&request.encode()).unwrap(), request);
+        assert_eq!(request.encode_to_vec().unwrap(), [8, 1, 24, 7]);
+        assert_eq!(
+            FilePacket::decode(&request.encode_to_vec().unwrap()).unwrap(),
+            request
+        );
         let data = FilePacket {
             kind: 2,
             id: 7,
             data: b"abc".to_vec(),
             ..FilePacket::default()
         };
-        assert_eq!(data.encode(), [8, 2, 24, 7, 34, 3, b'a', b'b', b'c']);
-        assert_eq!(FilePacket::decode(&data.encode()).unwrap(), data);
+        assert_eq!(
+            data.encode_to_vec().unwrap(),
+            [8, 2, 24, 7, 34, 3, b'a', b'b', b'c']
+        );
+        assert_eq!(
+            FilePacket::decode(&data.encode_to_vec().unwrap()).unwrap(),
+            data
+        );
         assert_eq!(FilePacket::decode(&[]).unwrap().stat, None);
     }
 
@@ -1386,8 +1427,14 @@ mod tests {
             exporters: vec![exporter],
             ..SolveRequest::default()
         };
-        assert_eq!(request.encode(), [0x6a, 6, 0x0a, 4, b'm', b'o', b'b', b'y']);
-        assert_eq!(SolveRequest::decode(&request.encode()).unwrap(), request);
+        assert_eq!(
+            request.encode_to_vec().unwrap(),
+            [0x6a, 6, 0x0a, 4, b'm', b'o', b'b', b'y']
+        );
+        assert_eq!(
+            SolveRequest::decode(&request.encode_to_vec().unwrap()).unwrap(),
+            request
+        );
     }
 
     #[test]
@@ -1424,7 +1471,7 @@ mod tests {
         let message = SolveResponse {
             exporter_response: [("k".to_owned(), value)].into(),
         };
-        let encoded = message.encode();
+        let encoded = message.encode_to_vec().unwrap();
         assert!(encoded.len() <= MAX_MESSAGE_BYTES);
         assert_eq!(SolveResponse::decode(&encoded).unwrap(), message);
     }
@@ -1435,8 +1482,48 @@ mod tests {
             frontend_attrs: [("k".to_owned(), "v".repeat(MAX_MESSAGE_BYTES))].into(),
             ..SolveRequest::default()
         };
-        assert_eq!(request.try_encode().map(|_| ()), Err(ProtoError::Oversized));
-        assert_eq!(request.encode(), Vec::<u8>::new());
+        // An oversized message is an error, never a silently empty payload: an
+        // empty frame would let the caller emit an unintended request.
+        assert_eq!(
+            request.encode_to_vec().map(|_| ()),
+            Err(ProtoError::Oversized)
+        );
+    }
+
+    #[test]
+    fn oversized_messages_return_an_error_not_an_empty_payload() {
+        let request = SolveRequest {
+            frontend_attrs: [("k".to_owned(), "v".repeat(MAX_MESSAGE_BYTES))].into(),
+            ..SolveRequest::default()
+        };
+        assert_eq!(request.encode_to_vec(), Err(ProtoError::Oversized));
+        // The regression this guards: the old encoder returned an empty vector,
+        // which a caller could not tell apart from a legitimately empty
+        // message. The fallible form must not produce that success value.
+        assert_ne!(request.encode_to_vec().ok(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn vertex_debug_redacts_name_and_error_text() {
+        const CANARY: &str = "canary-vertex-84f2ad";
+        let vertex = Vertex {
+            digest: "sha256:abc".into(),
+            inputs: vec![CANARY.into()],
+            name: CANARY.into(),
+            cached: true,
+            started: None,
+            completed: None,
+            error: CANARY.into(),
+        };
+        let rendered = format!("{vertex:?}");
+        assert!(
+            !rendered.contains(CANARY),
+            "Vertex Debug must not reproduce peer-supplied name/error text: {rendered}"
+        );
+        // Metadata stays visible so a log line is still useful.
+        assert!(rendered.contains("sha256:abc"));
+        assert!(rendered.contains("name_len"));
+        assert!(rendered.contains("error_len"));
     }
 
     #[test]

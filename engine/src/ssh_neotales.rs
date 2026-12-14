@@ -1790,7 +1790,7 @@ fn read_bounded(path: &Path, limit: usize, kind: &str) -> Result<Zeroizing<Vec<u
             "the {kind} must be a regular file"
         )));
     }
-    let file = std::fs::File::open(path)
+    let file = crate::link_guard::open_read_no_follow(path)
         .map_err(|error| Error::transport(format!("read {kind} {}: {error}", path.display())))?;
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
         return Err(Error::invalid_input(format!(

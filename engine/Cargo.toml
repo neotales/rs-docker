@@ -32,7 +32,7 @@ default = []
 #
 # This pulls the sibling `neotales-docker-buildkit` contract crate and the `h2`
 # server. The classic `/build` route does not depend on it.
-buildkit = ["dep:neotales-docker-buildkit", "dep:h2"]
+buildkit = ["dep:neotales-docker-buildkit", "dep:h2", "dep:getrandom"]
 # Bounded Docker context TAR/ZIP import and export.
 #
 # The ZIP reader and writer are the only reason the `zip` tree is in this
@@ -95,7 +95,9 @@ bytes.workspace = true
 neotales-docker-buildkit = { path = "../buildkit", version = "=0.1.0", optional = true }
 futures-core.workspace = true
 futures-util.workspace = true
-getrandom.workspace = true
+# Only the BuildKit session id (`raw/buildkit_grpc.rs`) needs OS randomness, so
+# it is optional and pulled in by the `buildkit` feature.
+getrandom = { workspace = true, optional = true }
 # The HTTP/2 server for the `/session` upgrade BuildKit opens. It is linked
 # only by the `buildkit` feature.
 h2 = { version = "0.4", optional = true }
@@ -103,9 +105,10 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 # The shared entry carries the client-legacy, http1 and tokio features that the
-# requesters in this workspace need. The proxy layer is this crate's own, so the
-# extra is declared here rather than forced on everyone through the shared table.
-hyper-util = { workspace = true, features = ["client-proxy"] }
+# requesters in this workspace need. The `client-proxy` feature is only needed by
+# the proxy test that constructs a hyper tunnel, so it is declared in
+# `[dev-dependencies]` rather than linked into every consumer.
+hyper-util.workspace = true
 # The TLS stack is declared here rather than in the workspace table because this
 # crate is its only consumer in this repository. A shared entry would read as a
 # decision the whole workspace made, and nobody else here has made one.
@@ -146,13 +149,17 @@ tempfile.workspace = true
 # `block_in_place` on a multi-thread runtime. That feature used to arrive through
 # the always-on SSH dependency; it is declared here now that SSH is optional.
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt-multi-thread"] }
-tokio-util.workspace = true
-tower-service.workspace = true
 url.workspace = true
 # ZIP is only needed by the bounded context archive; TAR-only use does not pull
 # the ZIP tree in.
 zip = { workspace = true, optional = true }
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# `O_NOFOLLOW` for the link guard's time-of-check/time-of-use-safe open. It is
+# already in the lockfile through `tokio`/`socket2`, and the constant is a plain
+# integer, so this adds no `unsafe` and no new crate to the graph.
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }
@@ -162,6 +169,11 @@ rustix = { version = "1.1.6", features = ["fs"] }
 # every platform the crate supports.
 
 [dev-dependencies]
+# Only the proxy test constructs a hyper legacy proxy tunnel (`Tunnel`), which
+# needs the `client-proxy` feature; `tower-service` is the `Service` bound that
+# tunnel requires. Both are test-only.
+hyper-util = { workspace = true, features = ["client-proxy"] }
+tower-service.workspace = true
 # The opt-in `test-support` feature exposes a read-only protected-packet
 # counter for shutdown tests and a controlled-peer rekey hook for pump tests.
 # Cargo feature unification depends on resolver and dependency kind; a

@@ -104,6 +104,20 @@ impl std::fmt::Display for EndpointError {
 
 impl std::error::Error for EndpointError {}
 
+/// Whether an endpoint string carries an ASCII control or whitespace character.
+///
+/// `Url::parse` strips tabs, carriage returns, and newlines before parsing, so a
+/// value carrying one would silently parse into something that was never
+/// written. Every endpoint entry point — the Docker endpoint, the SSH
+/// `dial-stdio` destination, and the managed SSH client (which parses through
+/// the same `SshDestination`) — uses this one predicate so the three cannot
+/// disagree about what is acceptable.
+pub(crate) fn endpoint_has_control_or_whitespace(value: &str) -> bool {
+    value
+        .chars()
+        .any(|character| character.is_ascii_control() || character.is_ascii_whitespace())
+}
+
 impl Endpoint {
     /// Parses a Docker endpoint URL into a typed endpoint.
     ///
@@ -120,10 +134,7 @@ impl Endpoint {
         // into something that was never written. Reject them (and every other
         // ASCII control or whitespace character) before the parser sees the
         // string.
-        if value
-            .chars()
-            .any(|character| character.is_ascii_control() || character.is_ascii_whitespace())
-        {
+        if endpoint_has_control_or_whitespace(value) {
             return Err(EndpointError::ControlCharacter);
         }
         let url = Url::parse(value).map_err(|_| EndpointError::InvalidUrl)?;

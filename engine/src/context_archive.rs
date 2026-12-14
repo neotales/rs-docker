@@ -509,7 +509,7 @@ impl ContextArchiveStore {
                 limit: self.limits.max_archive_bytes,
             });
         }
-        let mut file = File::open(path)
+        let mut file = crate::link_guard::open_read_no_follow(path)
             .map_err(|error| ContextArchiveError::Io(format!("{}: {error}", path.display())))?;
         self.import(context, &mut file)
     }
@@ -1642,7 +1642,7 @@ fn checked_source_file(
         });
     }
     reject_hard_link(&metadata, archive_name)?;
-    let file = File::open(path)
+    let file = crate::link_guard::open_read_no_follow(path)
         .map_err(|error| ContextArchiveError::Io(format!("{}: {error}", path.display())))?;
     let opened_metadata = file
         .metadata()
@@ -1874,8 +1874,8 @@ fn write_tar<W: Write>(
                     .map_err(map_output_error)?;
             }
             ExportPayload::File { path, size } => {
-                let mut input =
-                    File::open(path).map_err(|error| ContextArchiveError::Io(error.to_string()))?;
+                let mut input = crate::link_guard::open_read_no_follow(path)
+                    .map_err(|error| ContextArchiveError::Io(error.to_string()))?;
                 header.set_entry_type(tar::EntryType::Regular);
                 header.set_mode(entry.mode);
                 header.set_size(*size);
@@ -1918,8 +1918,8 @@ fn write_zip<W: Write + Seek>(
                 archive.write_all(bytes).map_err(map_output_error)?;
             }
             ExportPayload::File { path, size } => {
-                let mut input =
-                    File::open(path).map_err(|error| ContextArchiveError::Io(error.to_string()))?;
+                let mut input = crate::link_guard::open_read_no_follow(path)
+                    .map_err(|error| ContextArchiveError::Io(error.to_string()))?;
                 archive
                     .start_file(
                         &entry.archive_name,

@@ -279,8 +279,14 @@ pub struct ContainerEndpointSettings {
 }
 
 /// Repository-owned `POST /containers/create` body and query values.
+///
+/// The struct is `#[non_exhaustive]` because the Engine keeps adding create
+/// parameters: a new field must not be a breaking change for a caller who
+/// builds the request with [`ContainerCreateOptions::new`] and assigns the
+/// fields they need.
 #[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
+#[non_exhaustive]
 pub struct ContainerCreateOptions {
     /// Image reference.
     pub image: String,
@@ -332,6 +338,21 @@ pub struct ContainerCreateOptions {
     pub name: Option<String>,
     /// Optional target platform query value.
     pub platform: Option<String>,
+}
+
+impl ContainerCreateOptions {
+    /// Starts a create request for `image`.
+    ///
+    /// This is the supported constructor because the struct is
+    /// `#[non_exhaustive]`; assign the fields a caller needs on the returned
+    /// value.
+    #[must_use]
+    pub fn new(image: impl Into<String>) -> Self {
+        Self {
+            image: image.into(),
+            ..Self::default()
+        }
+    }
 }
 
 impl std::fmt::Debug for ContainerCreateOptions {
@@ -1380,12 +1401,16 @@ impl DockerClient {
         archive_path: &Path,
         options: ContainerArchiveUploadOptions,
     ) -> Result<(), Error> {
-        let file = tokio::fs::File::open(archive_path).await.map_err(|error| {
-            Error::invalid_input(format!(
-                "failed to open copy archive '{}': {error}",
-                archive_path.display()
-            ))
-        })?;
+        // Open without following a final-component link, then hand the standard
+        // file to tokio; `tokio::fs::File::open` would follow a planted symlink.
+        let file = crate::link_guard::open_read_no_follow(archive_path)
+            .map(tokio::fs::File::from_std)
+            .map_err(|error| {
+                Error::invalid_input(format!(
+                    "failed to open copy archive '{}': {error}",
+                    archive_path.display()
+                ))
+            })?;
         let bytes = stream::unfold(Some(file), |state| async move {
             let mut file = state?;
             let mut buffer = vec![0_u8; 64 * 1024];

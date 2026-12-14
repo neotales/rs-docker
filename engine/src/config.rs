@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
@@ -431,7 +431,7 @@ pub(crate) fn read_config_object(path: &Path) -> Result<Map<String, Value>, Dock
             path.display()
         )));
     }
-    let mut file = File::open(path)
+    let mut file = crate::link_guard::open_read_no_follow(path)
         .map_err(|error| DockerConfigError::Io(format!("{}: {error}", path.display())))?;
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)

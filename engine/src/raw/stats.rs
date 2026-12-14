@@ -31,13 +31,14 @@
 //! reads it out of the value; a caller that wants to forward the whole sample
 //! gets the whole sample.
 //!
-//! # `one-shot` is not sent
+//! # `one-shot` is sent only when the caller asks for it
 //!
-//! The Engine still accepts the `one-shot` parameter the current facade sends
-//! alongside `stream`, and ignores it: it was deprecated in favour of
-//! `stream=false` and the daemon's own answer no longer distinguishes the two.
-//! Sending both makes a recorded request say two things where one decides the
-//! answer, so only `stream` is sent.
+//! The Engine still accepts the deprecated `one-shot` parameter alongside
+//! `stream`, and ignores it in favour of `stream=false`. [`StatsOptions`] still
+//! exposes it and puts it on the wire when `one_shot` is set, because some
+//! daemons and proxies key on its presence. It is never sent with
+//! `stream=true`: that combination is refused locally, so a request cannot say
+//! two contradictory things.
 
 use hyper::Method;
 

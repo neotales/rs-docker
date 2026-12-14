@@ -1227,6 +1227,29 @@ pub(crate) fn image_platform_supported(version: ApiVersion) -> bool {
         )
 }
 
+/// The first Engine API version that reads `platform` on
+/// `POST /images/{name}/push`.
+///
+/// Moby's `postImagesPush` gates the whole platform block on API **1.46**
+/// (`api/server/router/image/image_routes.go`, Docker Engine 29.8.0), earlier
+/// than load and save because the push handler gained the parameter in its own
+/// change. Below 1.46 the daemon ignores it and pushes the host platform, so a
+/// transport speaking an older version refuses the request rather than sending
+/// a parameter the daemon will silently drop.
+pub(crate) const IMAGE_PUSH_PLATFORM_API_VERSION: ApiVersion = ApiVersion {
+    major: 1,
+    minor: 46,
+};
+
+/// Whether `version` is new enough for a platform-selective image push.
+pub(crate) fn image_push_platform_supported(version: ApiVersion) -> bool {
+    (version.major, version.minor)
+        >= (
+            IMAGE_PUSH_PLATFORM_API_VERSION.major,
+            IMAGE_PUSH_PLATFORM_API_VERSION.minor,
+        )
+}
+
 /// The first Engine API version that reads `platform` on `POST /images/create`.
 ///
 /// Moby's `postImagesCreate` reads the import/pull `platform` inside
@@ -2150,6 +2173,75 @@ impl fmt::Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
+/// Every variable-length string a retained build event owns.
+///
+/// The collector's aggregate budget must count all of them, not only the two
+/// fields that happen to be the longest. A daemon can send the same small
+/// `status` many times and put its bulk in `id`, `aux`, or `error`, so counting
+/// a subset would let a stream retain more than the documented limit.
+fn build_event_bytes(event: &ImageBuildEvent) -> usize {
+    let mut bytes = 0_usize;
+    for field in [
+        event.id.as_deref(),
+        event.status.as_deref(),
+        event.stream.as_deref(),
+        event.error.as_deref(),
+    ] {
+        bytes = bytes.saturating_add(field.map_or(0, str::len));
+    }
+    if let Some(aux) = event.aux.as_ref() {
+        for field in [
+            aux.image_id.as_deref(),
+            aux.digest.as_deref(),
+            aux.build_ref.as_deref(),
+        ] {
+            bytes = bytes.saturating_add(field.map_or(0, str::len));
+        }
+    }
+    bytes
+}
+
+/// Accumulates build events under both the record-count and aggregate-byte
+/// limits.
+#[derive(Default)]
+struct BuildCollector {
+    events: Vec<ImageBuildEvent>,
+    bytes: usize,
+    image_id: Option<String>,
+}
+
+impl BuildCollector {
+    fn limit(name: &'static str, limit: usize) -> ImageOperationError {
+        ImageOperationError::Transfer(ImageTransferError::InvalidOption {
+            name: "build",
+            detail: format!("the build progress report exceeds the {limit} {name} limit"),
+        })
+    }
+
+    fn push(&mut self, event: ImageBuildEvent) -> Result<(), ImageOperationError> {
+        if self.events.len() >= crate::raw::MAX_PROGRESS_RECORDS {
+            return Err(Self::limit("record", crate::raw::MAX_PROGRESS_RECORDS));
+        }
+        let bytes = self.bytes.saturating_add(build_event_bytes(&event));
+        if bytes > crate::raw::MAX_DOCUMENT_BYTES {
+            return Err(Self::limit("byte", crate::raw::MAX_DOCUMENT_BYTES));
+        }
+        self.bytes = bytes;
+        if let Some(image_id) = event.aux.as_ref().and_then(|aux| aux.image_id.clone()) {
+            self.image_id = Some(image_id);
+        }
+        self.events.push(event);
+        Ok(())
+    }
+
+    fn finish(self) -> ImageBuildResult {
+        ImageBuildResult {
+            image_id: self.image_id,
+            events: self.events,
+        }
+    }
+}
+
 /// Decode from original bytes, not `Value`, without retaining unknown trees.
 ///
 /// Do not expose serde's diagnostic: it can include daemon-supplied values.
@@ -2511,48 +2603,15 @@ impl DockerClient {
         let mut stream = self
             .build_image(context, options)
             .map_err(ImageOperationError::Transfer)?;
-        let mut result = ImageBuildResult::default();
-        let mut bytes = 0_usize;
+        let mut collector = BuildCollector::default();
         while let Some(item) = stream.next().await {
             let event = item.map_err(ImageOperationError::Docker)?;
             if let Some(error) = &event.error {
                 return Err(ImageOperationError::Daemon(error.clone()));
             }
-            bytes = bytes.saturating_add(
-                event
-                    .status
-                    .as_deref()
-                    .map_or(0, str::len)
-                    .saturating_add(event.stream.as_deref().map_or(0, str::len)),
-            );
-            if result.events.len() >= crate::raw::MAX_PROGRESS_RECORDS {
-                return Err(ImageOperationError::Transfer(
-                    ImageTransferError::InvalidOption {
-                        name: "build",
-                        detail: format!(
-                            "the build progress report exceeds the {}-record limit",
-                            crate::raw::MAX_PROGRESS_RECORDS
-                        ),
-                    },
-                ));
-            }
-            if bytes > crate::raw::MAX_DOCUMENT_BYTES {
-                return Err(ImageOperationError::Transfer(
-                    ImageTransferError::InvalidOption {
-                        name: "build",
-                        detail: format!(
-                            "the build progress report exceeds the {} byte limit",
-                            crate::raw::MAX_DOCUMENT_BYTES
-                        ),
-                    },
-                ));
-            }
-            if let Some(image_id) = event.aux.as_ref().and_then(|aux| aux.image_id.clone()) {
-                result.image_id = Some(image_id);
-            }
-            result.events.push(event);
+            collector.push(event)?;
         }
-        Ok(result)
+        Ok(collector.finish())
     }
 
     /// Imports an image from a remote source.
@@ -2920,6 +2979,13 @@ impl DockerClient {
     /// [`Self::save_images`]. Validate the complete archive and its expected
     /// contents before trusting it.
     ///
+    /// The writer is a **blocking** [`std::io::Write`]. On a multi-thread
+    /// runtime the write is moved to the blocking pool with `block_in_place`; on
+    /// a current-thread runtime there is no pool to offload to, so it is written
+    /// inline without panicking. A caller who is on a current-thread runtime and
+    /// cannot tolerate that stall should use [`Self::save_images_to_async_writer`]
+    /// instead.
+    ///
     /// # Errors
     ///
     /// Returns [`ImageOperationError`] for validation, API/transport, or output
@@ -2962,15 +3028,120 @@ impl DockerClient {
         }
         Ok(result)
     }
+
+    /// Saves all requested images into an asynchronous writer.
+    ///
+    /// This is the `tokio::io::AsyncWrite` counterpart of
+    /// [`Self::save_images_to_writer`]. It awaits each write on the current
+    /// task instead of calling `block_in_place`, so it is safe on a
+    /// current-thread runtime and never stalls an executor thread with a
+    /// blocking call.
+    ///
+    /// The archive semantics are the ones [`Self::save_images`] documents: an
+    /// `Ok` result means the bytes were written, not that they are a valid
+    /// archive, and a daemon error written into an already-started response is
+    /// indistinguishable from TAR bytes here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImageOperationError`] for validation, API/transport, or output
+    /// errors.
+    pub async fn save_images_to_async_writer<W>(
+        &self,
+        options: ImageSaveOptions,
+        writer: &mut W,
+    ) -> Result<ImageSaveResult, ImageOperationError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut stream = self
+            .save_images(options)
+            .map_err(ImageOperationError::Transfer)?;
+        let mut result = ImageSaveResult::default();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(ImageOperationError::Docker)?;
+            tokio::io::AsyncWriteExt::write_all(writer, &chunk)
+                .await
+                .map_err(|error| ImageOperationError::Io(error.to_string()))?;
+            result.chunks += 1;
+            result.bytes = result
+                .bytes
+                .checked_add(u64::try_from(chunk.len()).map_err(|_| {
+                    ImageOperationError::Io("saved chunk length does not fit u64".to_owned())
+                })?)
+                .ok_or_else(|| ImageOperationError::Io("saved byte count overflow".to_owned()))?;
+        }
+        Ok(result)
+    }
+
+    /// Saves one image into an asynchronous writer.
+    ///
+    /// Convenience wrapper around [`Self::save_images_to_async_writer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImageOperationError`] for validation, API/transport, or output
+    /// errors.
+    pub async fn save_image_to_async_writer<W>(
+        &self,
+        name: impl Into<String>,
+        platform: Option<String>,
+        writer: &mut W,
+    ) -> Result<ImageSaveResult, ImageOperationError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut options = ImageSaveOptions::new([name.into()]);
+        options.platform = platform;
+        self.save_images_to_async_writer(options, writer).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        IMAGE_PLATFORM_API_VERSION, ImageBuildContext, ImageBuildOptions, image_platform_json,
-        image_platform_supported,
+        BuildCollector, IMAGE_PLATFORM_API_VERSION, ImageBuildAux, ImageBuildContext,
+        ImageBuildEvent, ImageBuildOptions, image_platform_json, image_platform_supported,
     };
     use crate::ApiVersion;
+
+    #[test]
+    fn build_collector_enforces_the_record_count_cap() {
+        let mut collector = BuildCollector::default();
+        for _ in 0..crate::raw::MAX_PROGRESS_RECORDS {
+            collector
+                .push(ImageBuildEvent::default())
+                .expect("within the record cap");
+        }
+        let error = collector
+            .push(ImageBuildEvent::default())
+            .expect_err("past the record cap");
+        assert!(error.to_string().contains("record"), "{error}");
+    }
+
+    #[test]
+    fn build_collector_counts_every_retained_string_against_the_byte_cap() {
+        // Seven fields, each slightly over an eighth of the aggregate cap: no
+        // six of them exceed it, so the error proves all seven are counted.
+        let part = crate::raw::MAX_DOCUMENT_BYTES / 7 + 1;
+        let event = ImageBuildEvent {
+            id: Some("i".repeat(part)),
+            status: Some("s".repeat(part)),
+            stream: Some("t".repeat(part)),
+            error: Some("e".repeat(part)),
+            aux: Some(ImageBuildAux {
+                image_id: Some("a".repeat(part)),
+                digest: Some("d".repeat(part)),
+                build_ref: Some("b".repeat(part)),
+            }),
+            progress: None,
+        };
+        let mut collector = BuildCollector::default();
+        let error = collector
+            .push(event)
+            .expect_err("the aggregate byte cap must include id, status, stream, error and aux");
+        assert!(error.to_string().contains("byte"), "{error}");
+    }
 
     #[test]
     fn a_build_context_cannot_render_its_archive_or_arguments() {

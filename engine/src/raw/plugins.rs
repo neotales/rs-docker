@@ -256,7 +256,7 @@ fn plugin_create_request(name: &str, archive: Vec<u8>) -> Result<RawRequest, Err
     query.value("name", name);
     Ok(with_query(
         RawRequest::new(Method::POST, "/plugins/create")
-            .with_header(CONTENT_TYPE, "application/x-tar")
+            .with_header(CONTENT_TYPE, "application/x-tar")?
             .with_body(RawBody::from_stream(stream::once(async move {
                 Ok::<_, std::io::Error>(Bytes::from(archive))
             }))),

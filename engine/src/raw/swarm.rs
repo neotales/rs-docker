@@ -3176,7 +3176,7 @@ pub(crate) async fn task_logs_optional(
         drop(response);
         return Err(Error::engine_api_withheld(status, MESSAGE));
     }
-    let tty = log_response_is_tty(&response);
+    let tty = log_framing(&response, engine.version())?;
     Ok(SwarmLogFrames {
         frames: response.into_frames(),
         decoder: LogDecoder::new(tty),
@@ -3221,7 +3221,7 @@ async fn open_logs(engine: &RawEngine, request: RawRequest) -> Result<SwarmLogFr
             .await
             .expect_err("a failure status is an error"));
     }
-    let tty = log_response_is_tty(&response);
+    let tty = log_framing(&response, engine.version())?;
     Ok(SwarmLogFrames {
         frames: response.into_frames(),
         decoder: LogDecoder::new(tty),
@@ -3229,28 +3229,51 @@ async fn open_logs(engine: &RawEngine, request: RawRequest) -> Result<SwarmLogFr
     })
 }
 
-/// Decides how a Swarm log response body is framed.
+/// Decides how a Swarm log response body is framed, or refuses an ambiguous
+/// legacy body.
 ///
 /// Moby announces the framing in `Content-Type`:
 /// `application/vnd.docker.multiplexed-stream` for the eight-byte framed body
 /// and `application/vnd.docker.raw-stream` for a TTY task/service whose output
-/// is unframed. Any other value is treated as unframed, which is the safe
-/// direction: a body that is not explicitly multiplexed is returned verbatim
-/// rather than parsed as framing and failed at its first byte.
+/// is unframed. It only began distinguishing those two values at API **1.42**.
 ///
-/// A missing or unrecognised header is treated as unframed. The only framing
-/// this client knows is the one Moby explicitly names, so an undeclared body is
-/// returned as it arrived rather than parsed against a structure the daemon did
-/// not state.
-fn log_response_is_tty(response: &crate::raw::body::RawResponse) -> bool {
+/// An explicitly named value is honoured on any version. A missing or
+/// unrecognised header is treated as unframed on API `>= 1.42`, which is the
+/// safe direction: a body that is not explicitly multiplexed is returned
+/// verbatim rather than parsed against a structure the daemon did not state.
+/// On API `< 1.42` that same missing/raw header is genuinely ambiguous — the
+/// daemon had no way to say whether the body is framed — so it is refused with a
+/// typed error rather than guessed, because guessing wrong corrupts every log
+/// line.
+fn log_framing(
+    response: &crate::raw::body::RawResponse,
+    version: crate::ApiVersion,
+) -> Result<bool, Error> {
     let content_type = response
         .headers
         .get(hyper::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    !content_type
-        .to_ascii_lowercase()
-        .contains("multiplexed-stream")
+    log_framing_from_header(content_type, version)
+}
+
+/// Pure form of [`log_framing`], taking the `Content-Type` value directly so the
+/// ambiguity rule is unit-testable without a live response.
+fn log_framing_from_header(content_type: &str, version: crate::ApiVersion) -> Result<bool, Error> {
+    let content_type = content_type.to_ascii_lowercase();
+    if content_type.contains("multiplexed-stream") {
+        return Ok(false);
+    }
+    if content_type.contains("raw-stream") {
+        return Ok(true);
+    }
+    if (version.major, version.minor) < (1, 42) {
+        return Err(Error::invalid_input(
+            "the daemon did not state the Swarm log framing and speaks an Engine API version \
+             below 1.42; unambiguous TTY/multiplexed Swarm log framing requires API >= 1.42",
+        ));
+    }
+    Ok(true)
 }
 
 /// A stream of decoded Swarm log frames.
@@ -6643,6 +6666,32 @@ mod tests {
             assert!(!line.contains("stdout=false"), "{line}");
             assert!(!line.contains("stderr=false"), "{line}");
         }
+    }
+
+    #[test]
+    fn legacy_swarm_log_framing_without_a_content_type_is_refused() {
+        let old = ApiVersion {
+            major: 1,
+            minor: 41,
+        };
+        let modern = ApiVersion {
+            major: 1,
+            minor: 42,
+        };
+        // Moby only distinguished the two framing values from 1.42. Below it, an
+        // absent `Content-Type` is genuinely ambiguous and must be refused
+        // rather than guessed.
+        let error = super::log_framing_from_header("", old).expect_err("ambiguous framing");
+        assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("1.42"), "{error}");
+        // An explicitly stated value is honoured on any version.
+        assert!(
+            !super::log_framing_from_header("application/vnd.docker.multiplexed-stream", old)
+                .unwrap()
+        );
+        assert!(super::log_framing_from_header("application/vnd.docker.raw-stream", old).unwrap());
+        // A modern daemon with no header keeps the existing unframed default.
+        assert!(super::log_framing_from_header("", modern).unwrap());
     }
 
     #[test]

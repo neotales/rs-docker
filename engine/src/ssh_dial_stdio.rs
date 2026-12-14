@@ -98,13 +98,14 @@ impl SshDestination {
     /// host. The port falls back to 22, which is the IANA-assigned SSH port and
     /// what every other implementation in this repository assumes.
     pub(crate) fn parse(address: &str) -> Result<Self, Error> {
-        // Reject raw control bytes before `url` can strip some of them (tabs
-        // and newlines are removed by the URL parser) or percent-encode others.
-        // A control byte in an endpoint has no legitimate meaning and could hide
-        // a second host or option from a reader.
-        if address.chars().any(char::is_control) {
+        // Reject raw control bytes and whitespace before `url` can strip some of
+        // them (tabs and newlines are removed by the URL parser) or
+        // percent-encode others. The predicate is shared with the Docker
+        // endpoint parser so the two entry points cannot diverge; the managed
+        // SSH client parses through this same function.
+        if crate::endpoint::endpoint_has_control_or_whitespace(address) {
             return Err(Error::invalid_input(
-                "the SSH endpoint contains a control character",
+                "the SSH endpoint contains a control character or whitespace",
             ));
         }
         let url = url::Url::parse(address).map_err(|error| match error {

@@ -10,7 +10,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use neotales_docker_buildkit::{
     grpc::{self, GrpcError, MAX_MESSAGE_BYTES},
-    proto::{Message, SolveRequest, SolveResponse, StatusRequest, StatusResponse},
+    proto::{Message, ProtoError, SolveRequest, SolveResponse, StatusRequest, StatusResponse},
 };
 use tokio::task::JoinHandle;
 
@@ -89,7 +89,9 @@ impl BuildSession {
 async fn connect(engine: &RawEngine) -> Result<(h2::client::SendRequest<Bytes>, Driver), RpcError> {
     let request = RawRequest::new(Method::POST, "/grpc")
         .with_header(header::CONNECTION, "Upgrade")
-        .with_header(header::UPGRADE, "h2c");
+        .map_err(|_| RpcError::Protocol)?
+        .with_header(header::UPGRADE, "h2c")
+        .map_err(|_| RpcError::Protocol)?;
     let response = engine
         .send_upgrading_grpc(request)
         .await
@@ -282,7 +284,11 @@ pub(crate) async fn solve_with_exporter(
         exporters,
         cache,
     };
-    let mut stream = request(engine, "/moby.buildkit.v1.Control/Solve", &message.encode()).await?;
+    let payload = message.encode_to_vec().map_err(|error| match error {
+        ProtoError::Oversized => RpcError::Oversized,
+        _ => RpcError::Protocol,
+    })?;
+    let mut stream = request(engine, "/moby.buildkit.v1.Control/Solve", &payload).await?;
     let body = stream.next().await?.ok_or(RpcError::Protocol)?;
     let result = SolveResponse::decode(&body).map_err(|_| RpcError::Protocol)?;
     if stream.next().await?.is_some() {
@@ -305,12 +311,11 @@ pub(crate) async fn status_stream_for(
     let message = StatusRequest {
         reference: session_id.to_owned(),
     };
-    request(
-        engine,
-        "/moby.buildkit.v1.Control/Status",
-        &message.encode(),
-    )
-    .await
+    let payload = message.encode_to_vec().map_err(|error| match error {
+        ProtoError::Oversized => RpcError::Oversized,
+        _ => RpcError::Protocol,
+    })?;
+    request(engine, "/moby.buildkit.v1.Control/Status", &payload).await
 }
 
 impl RpcStream {
@@ -461,7 +466,8 @@ mod tests {
         let expected = SolveResponse {
             exporter_response: [("image".into(), "digest".into())].into(),
         };
-        let (engine, server) = fixture(vec![frame(&expected.encode())], Some("0")).await;
+        let (engine, server) =
+            fixture(vec![frame(&expected.encode_to_vec().unwrap())], Some("0")).await;
         let (session, _client, peer) = mock_session().await;
         assert_eq!(
             solve(
@@ -525,7 +531,10 @@ mod tests {
             ..Default::default()
         };
         let (engine, server) = fixture(
-            vec![frame(&first.encode()), frame(&second.encode())],
+            vec![
+                frame(&first.encode_to_vec().unwrap()),
+                frame(&second.encode_to_vec().unwrap()),
+            ],
             Some("0"),
         )
         .await;

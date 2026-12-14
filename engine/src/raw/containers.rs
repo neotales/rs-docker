@@ -737,7 +737,7 @@ where
     );
     Ok(with_query(
         RawRequest::new(Method::PUT, &container_path(container, "/archive")?)
-            .with_header(CONTENT_TYPE, "application/x-tar")
+            .with_header(CONTENT_TYPE, "application/x-tar")?
             .with_body(RawBody::from_stream(source)),
         query.finish(),
     ))

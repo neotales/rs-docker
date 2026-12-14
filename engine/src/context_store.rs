@@ -1,7 +1,7 @@
 //! Local Docker context listing and mutation.
 
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -147,8 +147,10 @@ impl ContextStore {
             let entry =
                 entry.map_err(|error| ContextError::Io(format!("{}: {error}", root.display())))?;
             let path = entry.path();
-            let metadata = entry
-                .metadata()
+            // `DirEntry::metadata` follows a final-component symlink on Unix,
+            // so a link would report its target's file type and the link check
+            // below would always be `false`. Ask about the entry itself.
+            let metadata = fs::symlink_metadata(&path)
                 .map_err(|error| ContextError::Io(format!("{}: {error}", path.display())))?;
             if super::is_link_or_reparse_point(&metadata) || !metadata.is_dir() {
                 return Err(ContextError::UnsafeConfigurationPath(
@@ -182,8 +184,20 @@ impl ContextStore {
         validate_name(name, false)?;
         let hash = context_hash(name);
         let path = self.metadata_directory(name).join("meta.json");
-        if !path.is_file() {
-            return Err(ContextError::ContextNotFound(name.to_owned()));
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ContextError::ContextNotFound(name.to_owned()));
+            }
+            Err(error) => {
+                return Err(ContextError::Io(format!("{}: {error}", path.display())));
+            }
+        };
+        // `Path::is_file` follows a symlink; `symlink_metadata` does not.
+        if super::is_link_or_reparse_point(&metadata) || !metadata.is_file() {
+            return Err(ContextError::UnsafeConfigurationPath(
+                path.display().to_string(),
+            ));
         }
         read_context(&self.config_directory, &path, &hash)
     }
@@ -639,8 +653,9 @@ fn copy_context_tls(
         ));
     }
     for entry in files {
-        let metadata = entry
-            .metadata()
+        // Ask about the entry, not its target: `DirEntry::metadata` follows a
+        // symlink and would hide it from the link check.
+        let metadata = fs::symlink_metadata(entry.path())
             .map_err(|error| ContextError::Io(error.to_string()))?;
         if super::is_link_or_reparse_point(&metadata) || !metadata.is_file() {
             return Err(ContextError::UnsafeConfigurationPath(
@@ -667,25 +682,32 @@ fn copy_bounded(
     limit: u64,
     mode: u32,
 ) -> Result<(), ContextError> {
-    if let Some(parent) = destination.parent() {
-        create_private_directory(parent)?;
-    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| ContextError::UnsafeConfigurationPath(destination.display().to_string()))?;
+    create_private_directory(parent)?;
     let mut input = crate::link_guard::open_read_no_follow(source)
         .map_err(|error| ContextError::Io(format!("{}: {error}", source.display())))?;
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    // Create the destination at the requested mode, atomically. Doing this with
-    // a later `chmod` leaves the private key readable under the process umask
-    // for the window between the two calls. The mode is only advisory on
-    // non-Unix hosts, which have no POSIX permission bits.
+    // Write to a fresh temporary file in the destination directory and rename it
+    // into place. `tempfile` creates it with `create_new(true)`, so an existing
+    // file *or symlink* at `destination` is never followed or truncated: the
+    // entry is replaced atomically instead. Opening the destination directly
+    // with `truncate(true)` would write through a planted symlink.
+    let mut temporary = TempFileBuilder::new()
+        .prefix(".neotales-context-tls-")
+        .tempfile_in(parent)
+        .map_err(|error| ContextError::Io(error.to_string()))?;
+    // The temporary file is private (0600) as created. Set the final mode
+    // before writing, so a private key is never briefly world-readable under
+    // the process umask. The mode is only advisory on non-Unix hosts.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode);
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(mode))
+            .map_err(|error| ContextError::Io(error.to_string()))?;
     }
-    let mut output = options
-        .open(destination)
-        .map_err(|error| ContextError::Io(format!("{}: {error}", destination.display())))?;
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut total = 0_u64;
     loop {
@@ -704,10 +726,14 @@ fn copy_bounded(
                 source.display()
             )));
         }
-        output
+        temporary
+            .as_file_mut()
             .write_all(&buffer[..read])
             .map_err(|error| ContextError::Io(error.to_string()))?;
     }
+    temporary
+        .persist(destination)
+        .map_err(|error| ContextError::Io(format!("{}: {}", destination.display(), error.error)))?;
     Ok(())
 }
 
@@ -845,5 +871,79 @@ fn map_config_error(error: crate::DockerConfigError) -> ContextError {
         crate::DockerConfigError::InvalidConfig(message) => ContextError::InvalidJson(message),
         crate::DockerConfigError::Io(message) => ContextError::Io(message),
         crate::DockerConfigError::Credential(error) => ContextError::Io(error.to_string()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{ContextStore, copy_bounded, copy_context_tls};
+    use crate::{ContextError, context::context_hash};
+    use std::fs;
+
+    #[test]
+    fn list_rejects_a_symlinked_context_directory() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        fs::create_dir_all(root.join("contexts/meta")).expect("meta root");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).expect("outside directory");
+        fs::write(outside.join("meta.json"), b"{}").expect("metadata");
+        std::os::unix::fs::symlink(&outside, root.join("contexts/meta/deadbeef")).expect("symlink");
+
+        let store = ContextStore::new(root);
+        let error = store
+            .list()
+            .expect_err("a symlinked context must be rejected");
+        assert!(matches!(error, ContextError::UnsafeConfigurationPath(_)));
+    }
+
+    #[test]
+    fn copy_context_tls_rejects_a_symlinked_tls_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let name = "remote";
+        let hash = context_hash(name);
+        let source = root.join("contexts/tls").join(&hash);
+        fs::create_dir_all(&source).expect("tls source");
+        let target = root.join("secret.pem");
+        fs::write(&target, b"secret").expect("secret");
+        std::os::unix::fs::symlink(&target, source.join("ca.pem")).expect("symlink");
+
+        let destination = root.join("destination").join(&hash);
+        let error = copy_context_tls(root, name, &destination)
+            .expect_err("a symlinked TLS file must be rejected");
+        assert!(matches!(error, ContextError::UnsafeConfigurationPath(_)));
+        assert!(
+            !destination.join("docker/ca.pem").exists(),
+            "nothing may be copied through a symlinked source"
+        );
+    }
+
+    #[test]
+    fn copy_bounded_replaces_a_destination_symlink_without_writing_through_it() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let source = root.join("source.pem");
+        fs::write(&source, b"replacement").expect("source");
+        let victim = root.join("victim.pem");
+        fs::write(&victim, b"must survive").expect("victim");
+        let destination = root.join("destination.pem");
+        std::os::unix::fs::symlink(&victim, &destination).expect("symlink");
+
+        copy_bounded(&source, &destination, 1024, 0o644).expect("copy");
+
+        assert_eq!(
+            fs::read(&victim).expect("victim"),
+            b"must survive",
+            "the copy must not follow the destination symlink"
+        );
+        assert_eq!(fs::read(&destination).expect("destination"), b"replacement");
+        assert!(
+            !fs::symlink_metadata(&destination)
+                .expect("metadata")
+                .file_type()
+                .is_symlink(),
+            "the destination symlink must be replaced by a regular file"
+        );
     }
 }

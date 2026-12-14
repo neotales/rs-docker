@@ -526,6 +526,19 @@ impl RawResponse {
         self
     }
 
+    /// Requires every failure message from this response to be replaced with
+    /// fixed text, without marking the headers proxy-controlled.
+    ///
+    /// Used for a request that carries a registry credential on a successful
+    /// `200` stream: the response is success-shaped, but any in-band or
+    /// transport failure text can echo the credential, so it is withheld while
+    /// the headers remain ordinary response data.
+    #[must_use]
+    pub(crate) fn with_error_message_withheld(mut self) -> Self {
+        self.withhold_error_message = true;
+        self
+    }
+
     pub(crate) fn with_transport_timeout(
         mut self,
         timeout: crate::TransportTimeoutObservation,

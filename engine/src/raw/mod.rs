@@ -241,12 +241,9 @@
 //! // repository-owned models rather than generated ones.
 //! let containers = container_list(&engine, &ContainerListOptions { all: true, ..Default::default() }).await?;
 //! println!("{} containers", containers.len());
-//! let created = container_create(&engine, &ContainerCreateOptions {
-//!     image: "alpine:3.19".to_owned(),
-//!     name: Some("slice".to_owned()),
-//!     ..Default::default()
-//! })
-//! .await?;
+//! let mut create = ContainerCreateOptions::new("alpine:3.19");
+//! create.name = Some("slice".to_owned());
+//! let created = container_create(&engine, &create).await?;
 //! container_start(&engine, &created.id, &ContainerStartOptions::default()).await?;
 //! # Ok(())
 //! # }

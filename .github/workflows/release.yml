@@ -59,6 +59,23 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
+      # `--all-features` can hide a crate that only builds because a sibling
+      # turned one of its optional features on. Check every engine feature on
+      # its own, plus each sibling crate's default build, so a tagged release
+      # verifies the same isolated matrix the branch CI does.
+      - name: Isolated feature matrix
+        run: |
+          set -euo pipefail
+          for features in tls ssh buildkit context-archive; do
+            cargo clippy -p neotales-docker --all-targets --no-default-features \
+              --features "$features" --locked -- -D warnings
+          done
+          cargo clippy -p neotales-docker --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy -p neotales-docker --all-targets --all-features --locked -- -D warnings
+          cargo clippy -p neotales-docker-buildkit --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy -p neotales-docker-bake --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy -p neotales-docker-compose --all-targets --no-default-features --locked -- -D warnings
+
       - name: Test
         run: cargo test --workspace --all-targets --all-features --locked
 
@@ -276,6 +293,38 @@ jobs:
             esac
           }
 
+          # Verifies that an already-present version on crates.io was built
+          # from the same `.crate` this checkout produces. A bare HTTP 200 only
+          # says *a* build of that version exists; the sparse-index `cksum`
+          # proves it is *this* build. A mismatch fails the release.
+          verify_index_checksum() {
+            local package="$1" version="$2" crate_path index index_sum local_crate local_sum
+            case ${#package} in
+              1) crate_path="1/${package}" ;;
+              2) crate_path="2/${package}" ;;
+              3) crate_path="3/${package:0:1}/${package}" ;;
+              *) crate_path="${package:0:2}/${package:2:2}/${package}" ;;
+            esac
+            if ! index=$(curl -sS -f \
+              -H 'User-Agent: neotales-release (https://github.com/neotales)' \
+              "https://index.crates.io/${crate_path}"); then
+              echo "::error::could not read the crates.io sparse index for ${package}"
+              return 1
+            fi
+            index_sum=$(printf '%s\n' "$index" \
+              | jq -r --arg v "$version" 'select(.vers == $v) | .cksum' | tail -n 1)
+            local_crate="target/package/${package}-${version}.crate"
+            if [ ! -f "$local_crate" ]; then
+              cargo package -p "$package" --locked --no-verify >/dev/null
+            fi
+            local_sum=$(sha256sum "$local_crate" | awk '{print $1}')
+            if [ -z "$index_sum" ] || [ "$index_sum" != "$local_sum" ]; then
+              echo "::error::${package} ${version} is on crates.io but its index checksum (${index_sum:-missing}) does not match the local artifact (${local_sum}); refusing to continue"
+              return 1
+            fi
+            echo "${package} ${version} index checksum matches the local artifact"
+          }
+
           # Cargo names the failing requirement two ways: `crate` alone when the
           # package is absent, and `crate = "req"` when the crate exists but no
           # published version satisfies the requirement. A sibling being
@@ -330,6 +379,7 @@ jobs:
                 # reported "already uploaded" and is not on the index would make
                 # every later crate's dependency resolution fail.
                 if registry_has "$package" "$version"; then
+                  verify_index_checksum "$package" "$version" || return 1
                   echo "$package $version is listed on crates.io; not publishing again"
                   return 0
                 fi
@@ -355,6 +405,7 @@ jobs:
 
           while IFS=$'\t' read -r package version manifest deps; do
             if registry_has "$package" "$version"; then
+              verify_index_checksum "$package" "$version"
               echo "$package $version is already on crates.io; not publishing again"
               continue
             fi

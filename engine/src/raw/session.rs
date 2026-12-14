@@ -385,7 +385,8 @@ async fn ssh_bridge<T: AsyncRead + AsyncWrite + Unpin>(
             let message = BytesMessage {
                 data: buffer[..count].to_vec(),
             }
-            .encode();
+            .encode_to_vec()
+            .map_err(|_| StreamError::InvalidArgument)?;
             let frame =
                 neotales_docker_buildkit::grpc::encode_message(0, &message, MAX_MESSAGE_BYTES)
                     .map_err(StreamError::Wire)?;
@@ -578,7 +579,9 @@ async fn diffcopy(
                 encoded = Bytes::from(
                     neotales_docker_buildkit::grpc::encode_message(
                         0,
-                        &packet.encode(),
+                        &packet
+                            .encode_to_vec()
+                            .map_err(|_| StreamError::InvalidArgument)?,
                         MAX_MESSAGE_BYTES,
                     )
                     .map_err(StreamError::Wire)?,
@@ -647,7 +650,11 @@ fn dispatch(
             return Err(StreamError::InvalidArgument);
         }
         return if ssh.is_some_and(|registry| registry.forwards.contains_key(id)) {
-            Ok(Zeroizing::new(CheckAgentResponse.encode()))
+            Ok(Zeroizing::new(
+                CheckAgentResponse
+                    .encode_to_vec()
+                    .map_err(|_| StreamError::InvalidArgument)?,
+            ))
         } else {
             if let Some(registry) = ssh
                 && let Ok(mut missing) = registry.missing.lock()
@@ -672,7 +679,9 @@ fn dispatch(
     let mut message = BytesMessage {
         data: value.to_vec(),
     };
-    let encoded = message.encode();
+    let encoded = message
+        .encode_to_vec()
+        .map_err(|_| StreamError::InvalidArgument)?;
     message.data.zeroize();
     Ok(Zeroizing::new(encoded))
 }
@@ -897,10 +906,10 @@ pub(crate) async fn upgrade(
     expose_ssh: bool,
 ) -> Result<SwitchedConnection, Error> {
     let mut request = RawRequest::new(Method::POST, "/session")
-        .with_header(CONNECTION, "Upgrade, HTTP2-Settings")
-        .with_header(UPGRADE, "h2c")
-        .with_header(HeaderName::from_static("http2-settings"), "AAMAAABk")
-        .with_header(HeaderName::from_static("x-docker-expose-session-uuid"), id);
+        .with_header(CONNECTION, "Upgrade, HTTP2-Settings")?
+        .with_header(UPGRADE, "h2c")?
+        .with_header(HeaderName::from_static("http2-settings"), "AAMAAABk")?
+        .with_header(HeaderName::from_static("x-docker-expose-session-uuid"), id)?;
     // BuildKit's client always serves the gRPC health service and lists it
     // among the exposed methods, because the daemon health-checks the session
     // every five seconds. Append so it is not replaced by the provider methods
@@ -1004,7 +1013,9 @@ pub(crate) async fn check_missing_default_for_test() {
     let (response, mut send) = client
         .send_request(http::Request::post(SSH_CHECK_PATH).body(()).unwrap(), false)
         .unwrap();
-    let request = CheckAgentRequest { id: String::new() }.encode();
+    let request = CheckAgentRequest { id: String::new() }
+        .encode_to_vec()
+        .unwrap();
     let frame =
         neotales_docker_buildkit::grpc::encode_message(0, &request, MAX_MESSAGE_BYTES).unwrap();
     send.send_data(Bytes::from(frame), true).unwrap();
@@ -1221,9 +1232,12 @@ mod tests {
             id: 0,
             ..FilePacket::default()
         };
-        let frame =
-            neotales_docker_buildkit::grpc::encode_message(0, &packet.encode(), MAX_MESSAGE_BYTES)
-                .unwrap();
+        let frame = neotales_docker_buildkit::grpc::encode_message(
+            0,
+            &packet.encode_to_vec().unwrap(),
+            MAX_MESSAGE_BYTES,
+        )
+        .unwrap();
         send.send_data(Bytes::from(frame), false).unwrap();
         let data = FilePacket::decode(&reader.next(&mut incoming).await.unwrap().unwrap()).unwrap();
         assert_eq!(data.kind, 2);
@@ -1236,9 +1250,12 @@ mod tests {
             kind: 3,
             ..FilePacket::default()
         };
-        let frame =
-            neotales_docker_buildkit::grpc::encode_message(0, &fin.encode(), MAX_MESSAGE_BYTES)
-                .unwrap();
+        let frame = neotales_docker_buildkit::grpc::encode_message(
+            0,
+            &fin.encode_to_vec().unwrap(),
+            MAX_MESSAGE_BYTES,
+        )
+        .unwrap();
         send.send_data(Bytes::from(frame), true).unwrap();
         assert_eq!(
             FilePacket::decode(&reader.next(&mut incoming).await.unwrap().unwrap())
@@ -1300,9 +1317,12 @@ mod tests {
             kind: 99,
             ..FilePacket::default()
         };
-        let frame =
-            neotales_docker_buildkit::grpc::encode_message(0, &packet.encode(), MAX_MESSAGE_BYTES)
-                .unwrap();
+        let frame = neotales_docker_buildkit::grpc::encode_message(
+            0,
+            &packet.encode_to_vec().unwrap(),
+            MAX_MESSAGE_BYTES,
+        )
+        .unwrap();
         send.send_data(Bytes::from(frame), true).unwrap();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), server)
@@ -1376,7 +1396,8 @@ mod tests {
                 id: id.into(),
                 ..GetSecretRequest::default()
             }
-            .encode();
+            .encode_to_vec()
+            .unwrap();
             let frame =
                 neotales_docker_buildkit::grpc::encode_message(0, &message, MAX_MESSAGE_BYTES)
                     .unwrap();
@@ -1494,7 +1515,8 @@ mod tests {
                 id: "token".into(),
                 ..GetSecretRequest::default()
             }
-            .encode();
+            .encode_to_vec()
+            .unwrap();
             let frame =
                 neotales_docker_buildkit::grpc::encode_message(0, &message, MAX_MESSAGE_BYTES)
                     .unwrap();
@@ -1508,7 +1530,9 @@ mod tests {
             let (_, payload, _) = decode_message(&body, MAX_MESSAGE_BYTES).unwrap();
             assert_eq!(BytesMessage::decode(payload).unwrap().data, b"test-value");
 
-            let message = CheckAgentRequest { id: String::new() }.encode();
+            let message = CheckAgentRequest { id: String::new() }
+                .encode_to_vec()
+                .unwrap();
             let frame =
                 neotales_docker_buildkit::grpc::encode_message(0, &message, MAX_MESSAGE_BYTES)
                     .unwrap();
@@ -1625,7 +1649,7 @@ mod tests {
                 ("missing", 5),
                 ("", if has_default { 0 } else { 5 }),
             ] {
-                let message = CheckAgentRequest { id: id.into() }.encode();
+                let message = CheckAgentRequest { id: id.into() }.encode_to_vec().unwrap();
                 let frame =
                     neotales_docker_buildkit::grpc::encode_message(0, &message, MAX_MESSAGE_BYTES)
                         .unwrap();
@@ -1711,7 +1735,8 @@ mod tests {
             let message = BytesMessage {
                 data: input.to_vec(),
             }
-            .encode();
+            .encode_to_vec()
+            .unwrap();
             let frame =
                 neotales_docker_buildkit::grpc::encode_message(0, &message, MAX_MESSAGE_BYTES)
                     .unwrap();
@@ -1844,7 +1869,7 @@ mod tests {
                     data = read.read(&mut buffer) => {
                         let count = data.unwrap();
                         if count == 0 { let _ = send.send_data(Bytes::new(), true); break; }
-                        let payload = BytesMessage { data: buffer[..count].to_vec() }.encode();
+                        let payload = BytesMessage { data: buffer[..count].to_vec() }.encode_to_vec().unwrap();
                         let frame = neotales_docker_buildkit::grpc::encode_message(0, &payload, MAX_MESSAGE_BYTES).unwrap();
                         send.send_data(Bytes::from(frame), false).unwrap();
                     }

@@ -879,7 +879,8 @@ fn read_json(path: &Path) -> Result<Value, ContextError> {
             "configuration file is a link or is not a regular file".to_owned(),
         ));
     }
-    let file = fs::File::open(path).map_err(|error| ContextError::Io(error.to_string()))?;
+    let file = crate::link_guard::open_read_no_follow(path)
+        .map_err(|error| ContextError::Io(error.to_string()))?;
     let mut bytes = Vec::new();
     file.take(MAX_CONTEXT_FILE_BYTES + 1)
         .read_to_end(&mut bytes)

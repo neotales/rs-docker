@@ -758,8 +758,8 @@ fn attach_request(container: &str, options: &ContainerAttachOptions) -> Result<R
         // `attach_stream` reads it. Measured against Engine 29.8.0 on a running
         // container, both with and without.
         RawRequest::new(Method::POST, &container_path(container, "/attach")?)
-            .with_header(hyper::header::CONNECTION, "Upgrade")
-            .with_header(hyper::header::UPGRADE, "tcp"),
+            .with_header(hyper::header::CONNECTION, "Upgrade")?
+            .with_header(hyper::header::UPGRADE, "tcp")?,
         query.finish(),
     ))
 }

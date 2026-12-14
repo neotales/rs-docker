@@ -200,16 +200,34 @@ impl<T> Stream for DockerStream<T> {
 /// the definition site otherwise.
 type RecordDecoder<T> = Box<dyn FnMut(&[u8]) -> Result<T, Error> + Send>;
 
-/// Replaces a Docker-kind in-band error on a route that withholds peer text.
+/// Replaces peer-controlled error text on a route that withholds it.
 ///
-/// Serialization and transport errors are left alone: they describe the record
-/// shape or the connection, not text the proxy chose. Direct and unauthenticated
-/// proxy streams keep their daemon message.
-fn withhold_in_band_error(error: Error, frames: &raw::FrameStream) -> Error {
-    if frames.withholds_error_message() && error.kind() == crate::ErrorKind::Docker {
-        frames.withheld_error()
+/// A Docker-kind failure keeps its HTTP status but loses the daemon's message.
+/// A transport-kind failure can carry a malformed HTTP chunk/header
+/// `hyper::Error` whose text the peer influenced, so it is withheld too, while
+/// locally typed timeout and managed SSH markers are preserved by
+/// [`Error::withhold_transport`]. Other kinds describe the record shape or the
+/// caller's request, not text the peer chose, and are left alone.
+fn withhold_error(error: &Error, frames: &raw::FrameStream) -> Error {
+    if error.kind() == crate::ErrorKind::Transport {
+        error.withhold_transport(
+            crate::raw::WITHHELD_IN_BAND_MESSAGE,
+            "Engine response transport deadline; peer text withheld",
+        )
     } else {
-        error
+        frames.withheld_error()
+    }
+}
+
+/// Withholds peer text on a route whose policy requires it; otherwise passes
+/// the error through unchanged.
+fn withhold_in_band_error(error: Error, frames: &raw::FrameStream) -> Error {
+    if !frames.withholds_error_message() {
+        return error;
+    }
+    match error.kind() {
+        crate::ErrorKind::Docker | crate::ErrorKind::Transport => withhold_error(&error, frames),
+        _ => error,
     }
 }
 
@@ -293,7 +311,7 @@ impl<T> OwnedResponse<T> {
                 .await
                 .map_err(|error| {
                     if *withhold {
-                        frames.withheld_error()
+                        withhold_error(&error, frames)
                     } else {
                         withhold_in_band_error(error, frames)
                     }
@@ -301,7 +319,7 @@ impl<T> OwnedResponse<T> {
             Self::Chunks { frames, into_item } => Ok(frames
                 .next_data()
                 .await
-                .map_err(Error::from)?
+                .map_err(|error| withhold_in_band_error(Error::from(error), frames))?
                 .map(into_item)),
             Self::LogFrames { frames, map } => Ok(frames.next_frame().await?.map(map)),
             Self::Once(item) => Ok(item.take()),
@@ -1324,10 +1342,11 @@ impl DockerClient {
             // "no credentials were sent" has to stay distinguishable from
             // "credentials were sent and were refused".
             let auth = raw::RegistryAuth::credentials(&registry, &credentials)?;
+            let confidential = auth.is_present();
             let frames = raw::pull_stream(&engine, &image, &options, auth).await?;
             Ok(OwnedResponse::Records {
                 frames,
-                map: Box::new(|record| Ok(map_image_event(&record))),
+                map: Box::new(move |record| Ok(map_image_event_withheld(&record, confidential))),
             })
         }))
     }
@@ -1558,6 +1577,66 @@ mod tests {
     use std::future::Future;
     use std::mem::size_of;
     use std::pin::Pin;
+
+    #[tokio::test]
+    async fn a_withheld_chunks_stream_withholds_a_transport_failure() {
+        use crate::raw::{RawEngine, RawRequest, RawTarget};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const CANARY: &str = "canary-chunk-transport-4d8f2a";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fixture");
+        let address = listener.local_addr().expect("the fixture address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut head = [0_u8; 1024];
+            let _ = stream.read(&mut head).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                      5\r\nhello\r\n",
+                )
+                .await
+                .expect("first chunk");
+            // An invalid chunk-size line carrying the canary, then a close. A
+            // transport that echoed the line would leak it.
+            let _ = stream.write_all(format!("{CANARY}\r\n").as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let engine = RawEngine::new(
+            RawTarget::Tcp {
+                host: "127.0.0.1".to_owned(),
+                port: address.port(),
+            },
+            crate::API_VERSION,
+        );
+        let response = engine
+            .send(RawRequest::new(hyper::Method::GET, "/"))
+            .await
+            .expect("the response head");
+        // This is the policy a managed SSH or authenticated proxy route applies.
+        let frames = response.with_error_message_withheld().into_frames();
+        let mut chunks = OwnedResponse::Chunks {
+            frames,
+            into_item: |bytes| bytes.to_vec(),
+        };
+
+        assert_eq!(
+            chunks.next().await.expect("first item"),
+            Some(b"hello".to_vec())
+        );
+        let error = chunks
+            .next()
+            .await
+            .expect_err("a malformed chunk is a transport error");
+        assert_eq!(error.kind(), crate::ErrorKind::Transport);
+        assert!(!error.to_string().contains(CANARY), "{error}");
+        assert!(!format!("{error:?}").contains(CANARY), "{error:?}");
+
+        server.await.expect("the fixture task");
+    }
 
     #[test]
     fn the_container_log_default_selects_both_streams() {

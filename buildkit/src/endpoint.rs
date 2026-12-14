@@ -139,6 +139,17 @@ impl BuilderEndpoint {
         if value.is_empty() || value.trim() != value {
             return Err(BuilderError::InvalidEndpointText);
         }
+        // `Url::parse` strips tabs, carriage returns, and newlines before
+        // parsing, so a value carrying one would silently parse into text that
+        // was never written. Reject every ASCII control character (and stray
+        // internal whitespace) before the parser sees the string. This matches
+        // the Engine endpoint parser's guard.
+        if value
+            .chars()
+            .any(|character| character.is_ascii_control() || character.is_ascii_whitespace())
+        {
+            return Err(BuilderError::InvalidEndpointText);
+        }
         let url = Url::parse(value).map_err(|_| BuilderError::InvalidEndpointUrl)?;
         if !url.username().is_empty() || url.password().is_some() {
             return Err(BuilderError::EndpointCredentials);
@@ -348,6 +359,25 @@ mod tests {
             BuilderEndpoint::parse("https://builder.example:9443?token=secret"),
             Err(BuilderError::EndpointQuery)
         );
+    }
+
+    #[test]
+    fn rejects_ascii_control_characters_before_url_parsing() {
+        // `Url::parse` strips these and would otherwise accept a value that
+        // was never written; each must be rejected explicitly.
+        for value in [
+            "tcp://builder.example:1234\n",
+            "tcp://builder.example:1234\t",
+            "tcp://builder.example\r:1234",
+            "tcp://builder\u{0000}.example:1234",
+            "https://builder.example:9443 with-space",
+        ] {
+            assert_eq!(
+                BuilderEndpoint::parse(value),
+                Err(BuilderError::InvalidEndpointText),
+                "{value:?}"
+            );
+        }
     }
 
     #[test]

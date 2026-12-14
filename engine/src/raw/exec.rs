@@ -694,9 +694,9 @@ fn exec_start_request(exec: &str, options: ExecStartOptions) -> Result<RawReques
 /// answers `200` with an ordinary response body instead of handing the
 /// connection over, and [`exec_start_session`] refuses that answer.
 fn exec_start_session_request(exec: &str, options: ExecStartOptions) -> Result<RawRequest, Error> {
-    Ok(exec_start_request(exec, options)?
-        .with_header(CONNECTION, "Upgrade")
-        .with_header(UPGRADE, "tcp"))
+    exec_start_request(exec, options)?
+        .with_header(CONNECTION, "Upgrade")?
+        .with_header(UPGRADE, "tcp")
 }
 
 /// Returns whether a status means the daemon accepted the request.

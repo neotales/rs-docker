@@ -644,7 +644,7 @@ impl RawRequest {
         self
     }
 
-    /// Adds one header.
+    /// Adds one header, reporting an invalid value instead of dropping it.
     ///
     /// `Host` is ignored on the configured forward-proxy route, which always
     /// sends the daemon's authority; direct and custom targets forward it as
@@ -653,23 +653,15 @@ impl RawRequest {
     /// sending two proxy credentials. See [`RawRequest`]'s "Transport-owned
     /// headers" section.
     ///
-    /// An invalid header value is silently dropped. Use [`Self::try_with_header`]
-    /// when the caller needs to observe that failure rather than lose a header.
-    #[must_use]
-    pub fn with_header(mut self, name: hyper::header::HeaderName, value: &str) -> Self {
-        if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
-            self.headers.insert(name, value);
-        }
-        self
-    }
-
-    /// Adds one header, reporting an invalid value instead of dropping it.
+    /// This is the only header setter. An earlier revision had an infallible
+    /// form that silently discarded an invalid value, which let a caller believe
+    /// a header would be sent when it would not.
     ///
     /// # Errors
     ///
     /// Returns an invalid-input error when `value` is not a legal HTTP header
     /// value.
-    pub fn try_with_header(
+    pub fn with_header(
         mut self,
         name: hyper::header::HeaderName,
         value: &str,
@@ -1579,8 +1571,15 @@ fn describe(error: &Error) -> String {
 }
 
 /// Sets a JSON `Content-Type` on a request.
-pub fn json_content_type(request: RawRequest) -> RawRequest {
-    request.with_header(CONTENT_TYPE, "application/json")
+///
+/// The value is a valid `HeaderValue` constant, so this cannot fail and does
+/// not go through the fallible [`RawRequest::with_header`].
+pub fn json_content_type(mut request: RawRequest) -> RawRequest {
+    request.headers.insert(
+        CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    request
 }
 
 /// Serializes a value as a JSON request body.
@@ -2910,7 +2909,9 @@ mod response_head_tests {
         let engine = engine_at(address);
         let request = RawRequest::new(Method::GET, "/info")
             .with_header(hyper::header::PROXY_AUTHORIZATION, "Basic dXNlcjpwYXNz")
-            .with_header(hyper::header::HOST, "caller.example");
+            .unwrap()
+            .with_header(hyper::header::HOST, "caller.example")
+            .unwrap();
         let debug = format!("{request:?}");
         assert!(debug.contains("<redacted>"), "{debug}");
         assert!(!debug.contains("dXNlcjpwYXNz"), "{debug}");
@@ -2967,7 +2968,9 @@ mod response_head_tests {
 
         let request = RawRequest::new(Method::GET, "/info")
             .with_header(hyper::header::PROXY_AUTHORIZATION, "Basic dXNlcjpwYXNz")
-            .with_header(hyper::header::HOST, "caller.example");
+            .unwrap()
+            .with_header(hyper::header::HOST, "caller.example")
+            .unwrap();
         let response = engine.send(request).await?;
         let _ignored = response.document().await?;
         let head = server.await??;
