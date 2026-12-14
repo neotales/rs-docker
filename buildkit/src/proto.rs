@@ -87,27 +87,65 @@ impl std::error::Error for ProtoError {}
 
 type Result<T> = std::result::Result<T, ProtoError>;
 
-fn varint(mut n: u64, out: &mut Vec<u8>) {
+/// Appends a varint, refusing to cross the one-frame bound.
+///
+/// Every writer in this module goes through this or [`tag`], so the frame cap is
+/// enforced on the smallest write as well as on a length-delimited field. A
+/// buffer is checked before it is extended, so an error never leaves a partial
+/// field behind.
+fn varint(mut n: u64, out: &mut Vec<u8>) -> Result<()> {
+    let total = out
+        .len()
+        .checked_add(varint_len(n))
+        .ok_or(ProtoError::Oversized)?;
+    if total > MAX_MESSAGE_BYTES {
+        return Err(ProtoError::Oversized);
+    }
     while n >= 128 {
         out.push(n.to_le_bytes()[0] | 0x80);
         n >>= 7;
     }
     out.push(n.to_le_bytes()[0]);
+    Ok(())
 }
 
-fn tag(field: u32, wire: u8, out: &mut Vec<u8>) {
-    varint((u64::from(field) << 3) | u64::from(wire), out);
+/// Appends a field key, subject to the same frame bound as [`varint`].
+fn tag(field: u32, wire: u8, out: &mut Vec<u8>) -> Result<()> {
+    varint((u64::from(field) << 3) | u64::from(wire), out)
 }
 
-fn number(field: u32, value: u64, out: &mut Vec<u8>) {
-    tag(field, 0, out);
-    varint(value, out);
+/// Appends a varint-encoded numeric field, bounded to one frame.
+///
+/// A direct numeric write (`bool`, `int64`, `uint32`) is small, but it is still
+/// a write into a caller-supplied buffer. Checking the exact encoded size before
+/// appending means a buffer already near [`MAX_MESSAGE_BYTES`] cannot be grown
+/// past it by a field this helper adds.
+fn number(field: u32, value: u64, out: &mut Vec<u8>) -> Result<()> {
+    let total = out
+        .len()
+        .checked_add(varint_len(u64::from(field) << 3))
+        .and_then(|total| total.checked_add(varint_len(value)))
+        .ok_or(ProtoError::Oversized)?;
+    if total > MAX_MESSAGE_BYTES {
+        return Err(ProtoError::Oversized);
+    }
+    tag(field, 0, out)?;
+    varint(value, out)
 }
 
 #[allow(dead_code)] // Primitive available for future verified messages.
-fn fixed64(field: u32, value: u64, out: &mut Vec<u8>) {
-    tag(field, 1, out);
+fn fixed64(field: u32, value: u64, out: &mut Vec<u8>) -> Result<()> {
+    let total = out
+        .len()
+        .checked_add(varint_len((u64::from(field) << 3) | 1))
+        .and_then(|total| total.checked_add(8))
+        .ok_or(ProtoError::Oversized)?;
+    if total > MAX_MESSAGE_BYTES {
+        return Err(ProtoError::Oversized);
+    }
+    tag(field, 1, out)?;
     out.extend_from_slice(&value.to_le_bytes());
+    Ok(())
 }
 
 fn varint_len(mut value: u64) -> usize {
@@ -132,8 +170,8 @@ fn bytes(field: u32, value: &[u8], out: &mut Vec<u8>) -> Result<()> {
     if total > MAX_MESSAGE_BYTES {
         return Err(ProtoError::Oversized);
     }
-    tag(field, 2, out);
-    varint(len, out);
+    tag(field, 2, out)?;
+    varint(len, out)?;
     out.extend_from_slice(value);
     Ok(())
 }
@@ -364,6 +402,9 @@ pub trait Message: Sized + Default + private::Sealed {
     ///
     /// # Errors
     /// Returns [`ProtoError::Oversized`] when the message cannot fit one frame.
+    /// Every field writer checks the bound before extending `out`, so a failed
+    /// encode leaves the caller's buffer as it found it rather than partially
+    /// written.
     fn encode(&self, out: &mut Vec<u8>) -> Result<()>;
 
     /// Merges one decoded field into this message.
@@ -662,10 +703,10 @@ pub struct Timestamp {
 impl Message for Timestamp {
     fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         if self.seconds != 0 {
-            number(1, self.seconds.cast_unsigned(), out);
+            number(1, self.seconds.cast_unsigned(), out)?;
         }
         if self.nanos != 0 {
-            number(2, i64::from(self.nanos).cast_unsigned(), out);
+            number(2, i64::from(self.nanos).cast_unsigned(), out)?;
         }
         Ok(())
     }
@@ -714,16 +755,18 @@ pub struct Vertex {
 }
 
 impl fmt::Debug for Vertex {
-    /// Prints metadata and lengths, never the raw `name` or `error` text.
+    /// Prints metadata and lengths, never the raw `digest`, `name` or `error`
+    /// text.
     ///
-    /// A vertex name and error can carry build arguments, secret paths, or a
-    /// registry credential echoed by a remote builder. `{:?}` appears in logs
-    /// and panic messages, so it must not reproduce peer-supplied text; callers
-    /// who need the exact string read the fields directly.
+    /// A vertex digest, name and error can carry build arguments, secret paths,
+    /// or a registry credential echoed by a remote builder. `{:?}` appears in
+    /// logs and panic messages, so it must not reproduce peer-supplied text;
+    /// callers who need the exact string read the fields directly.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Vertex")
-            .field("digest", &self.digest)
+            .field("digest_len", &self.digest.len())
+            .field("has_digest", &!self.digest.is_empty())
             .field("inputs", &self.inputs.len())
             .field("name_len", &self.name.len())
             .field("cached", &self.cached)
@@ -742,7 +785,7 @@ impl Message for Vertex {
         }
         string(3, &self.name, out)?;
         if self.cached {
-            number(4, 1, out);
+            number(4, 1, out)?;
         }
         if let Some(v) = &self.started {
             nested(5, v, out)?;
@@ -790,10 +833,10 @@ impl Message for VertexStatus {
         string(2, &self.vertex, out)?;
         string(3, &self.name, out)?;
         if self.current != 0 {
-            number(4, self.current.cast_unsigned(), out);
+            number(4, self.current.cast_unsigned(), out)?;
         }
         if self.total != 0 {
-            number(5, self.total.cast_unsigned(), out);
+            number(5, self.total.cast_unsigned(), out)?;
         }
         if let Some(v) = &self.timestamp {
             nested(6, v, out)?;
@@ -850,7 +893,7 @@ impl Message for VertexLog {
             nested(2, v, out)?;
         }
         if self.stream != 0 {
-            number(3, self.stream.cast_unsigned(), out);
+            number(3, self.stream.cast_unsigned(), out)?;
         }
         if !self.msg.is_empty() {
             bytes(4, &self.msg, out)?;
@@ -1018,26 +1061,26 @@ impl Message for FileStat {
     fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         string(1, &self.path, out)?;
         if self.mode != 0 {
-            number(2, u64::from(self.mode), out);
+            number(2, u64::from(self.mode), out)?;
         }
         if self.uid != 0 {
-            number(3, u64::from(self.uid), out);
+            number(3, u64::from(self.uid), out)?;
         }
         if self.gid != 0 {
-            number(4, u64::from(self.gid), out);
+            number(4, u64::from(self.gid), out)?;
         }
         if self.size != 0 {
-            number(5, self.size.cast_unsigned(), out);
+            number(5, self.size.cast_unsigned(), out)?;
         }
         if self.mod_time != 0 {
-            number(6, self.mod_time.cast_unsigned(), out);
+            number(6, self.mod_time.cast_unsigned(), out)?;
         }
         string(7, &self.linkname, out)?;
         if self.devmajor != 0 {
-            number(8, self.devmajor.cast_unsigned(), out);
+            number(8, self.devmajor.cast_unsigned(), out)?;
         }
         if self.devminor != 0 {
-            number(9, self.devminor.cast_unsigned(), out);
+            number(9, self.devminor.cast_unsigned(), out)?;
         }
         for (key, value) in &self.xattrs {
             let mut entry = Vec::new();
@@ -1093,13 +1136,13 @@ impl fmt::Debug for FilePacket {
 impl Message for FilePacket {
     fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         if self.kind != 0 {
-            number(1, i64::from(self.kind).cast_unsigned(), out);
+            number(1, i64::from(self.kind).cast_unsigned(), out)?;
         }
         if let Some(stat) = &self.stat {
             nested(2, stat, out)?;
         }
         if self.id != 0 {
-            number(3, u64::from(self.id), out);
+            number(3, u64::from(self.id), out)?;
         }
         if !self.data.is_empty() {
             bytes(4, &self.data, out)?;
@@ -1220,10 +1263,10 @@ mod tests {
         }
         .encode_to_vec()
         .unwrap();
-        number(22, 300, &mut input);
-        fixed64(23, 0x0102_0304_0506_0708, &mut input);
+        number(22, 300, &mut input).unwrap();
+        fixed64(23, 0x0102_0304_0506_0708, &mut input).unwrap();
         bytes(24, b"unknown", &mut input).unwrap();
-        tag(25, 5, &mut input);
+        tag(25, 5, &mut input).unwrap();
         input.extend_from_slice(&42_u32.to_le_bytes());
         assert_eq!(StatusRequest::decode(&input).unwrap().reference, "x");
     }
@@ -1231,10 +1274,10 @@ mod tests {
     #[test]
     fn numeric_wire_primitives() {
         let mut encoded = Vec::new();
-        varint(u64::MAX, &mut encoded);
+        varint(u64::MAX, &mut encoded).unwrap();
         assert_eq!(Reader::new(&encoded).unwrap().varint(), Ok(u64::MAX));
         encoded.clear();
-        fixed64(3, 0x0102_0304_0506_0708, &mut encoded);
+        fixed64(3, 0x0102_0304_0506_0708, &mut encoded).unwrap();
         let mut reader = Reader::new(&encoded).unwrap();
         assert_eq!(reader.next(), Ok(Some((3, 1))));
         assert_eq!(reader.fixed64(1), Ok(0x0102_0304_0506_0708));
@@ -1443,8 +1486,8 @@ mod tests {
         // otherwise materialise one decoded item per two input bytes.
         let mut input = Vec::with_capacity((MAX_DECODED_ITEMS + 1) * 2);
         for _ in 0..=MAX_DECODED_ITEMS {
-            tag(1, 2, &mut input);
-            varint(0, &mut input);
+            tag(1, 2, &mut input).unwrap();
+            varint(0, &mut input).unwrap();
         }
         assert_eq!(
             StatusResponse::decode(&input).map(|_| ()),
@@ -1504,10 +1547,10 @@ mod tests {
     }
 
     #[test]
-    fn vertex_debug_redacts_name_and_error_text() {
+    fn vertex_debug_redacts_digest_name_and_error_text() {
         const CANARY: &str = "canary-vertex-84f2ad";
         let vertex = Vertex {
-            digest: "sha256:abc".into(),
+            digest: CANARY.into(),
             inputs: vec![CANARY.into()],
             name: CANARY.into(),
             cached: true,
@@ -1518,12 +1561,42 @@ mod tests {
         let rendered = format!("{vertex:?}");
         assert!(
             !rendered.contains(CANARY),
-            "Vertex Debug must not reproduce peer-supplied name/error text: {rendered}"
+            "Vertex Debug must not reproduce peer-supplied digest/name/error text: {rendered}"
         );
         // Metadata stays visible so a log line is still useful.
-        assert!(rendered.contains("sha256:abc"));
+        assert!(rendered.contains("digest_len"));
+        assert!(rendered.contains("has_digest"));
         assert!(rendered.contains("name_len"));
         assert!(rendered.contains("error_len"));
+        // The digest is peer text, not metadata: its value must not appear and
+        // only its length and presence may.
+        let rendered_empty = format!("{:?}", Vertex::default());
+        assert!(!rendered_empty.contains("sha256:"));
+        assert!(rendered_empty.contains("has_digest: false"));
+    }
+
+    #[test]
+    fn numeric_encoders_enforce_the_frame_bound() {
+        // A caller-supplied buffer one byte short of a frame: the vertex's
+        // `cached` field is a tag plus one-byte varint, so encoding it would
+        // cross `MAX_MESSAGE_BYTES`. `encode` itself must refuse, not only
+        // `encode_to_vec`, and must leave the buffer as it found it.
+        let mut out = vec![0_u8; MAX_MESSAGE_BYTES - 1];
+        let vertex = Vertex {
+            cached: true,
+            ..Vertex::default()
+        };
+        assert_eq!(vertex.encode(&mut out), Err(ProtoError::Oversized));
+        assert_eq!(out.len(), MAX_MESSAGE_BYTES - 1);
+
+        // At exactly the frame cap even a one-byte numeric field is refused.
+        let mut full = vec![0_u8; MAX_MESSAGE_BYTES];
+        let timestamp = Timestamp {
+            seconds: 1,
+            nanos: 0,
+        };
+        assert_eq!(timestamp.encode(&mut full), Err(ProtoError::Oversized));
+        assert_eq!(full.len(), MAX_MESSAGE_BYTES);
     }
 
     #[test]

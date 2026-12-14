@@ -25,7 +25,7 @@ The default feature set is the lean Engine API client: Unix sockets, named pipes
 | --- | --- | --- |
 | `buildkit` | off | The explicit `BuildKit` build route: the `/session` h2c upgrade, filesync context transfer, secrets, `SshForward`, and `Control.Solve`/`Status`. Context snapshots are Linux-only. Pulls `neotales-docker-buildkit` and `h2`. |
 | `context-archive` | off | `ContextArchiveStore` and bounded Docker context TAR/ZIP import and export. Pulls `zip`. |
-| `ssh` | off | Native `ssh` support for `connect_ssh` and `ssh://` endpoints on Unix, the managed `neotales-ssh` transport (`connect_ssh_managed`, `connect_ssh_with_known_hosts`), also Unix-only, and `SshForward::Key` when `buildkit` is also on. |
+| `ssh` | off | Native `ssh` support for `connect_ssh` and `ssh://` endpoints on Unix, the managed `neotales-ssh` transport (`connect_ssh_managed`, `connect_ssh_with_known_hosts`), also Unix-only, and `SshForward::Key` when `buildkit` is also on (Unix only). |
 | `tls` | off | HTTPS with a caller-supplied CA bundle and client identity (`connect_https_with_trust`, and `https://` endpoints). |
 
 ```sh
@@ -41,7 +41,7 @@ The `tls` feature uses `rustls` with the `ring` provider deliberately: it is the
 
 - **Native `ssh`** — `connect_ssh` and `ssh://` endpoints. Unix-only, `ssh` feature only. The transport spawns the system `ssh` binary for `docker system dial-stdio`, so the invoking user's `ssh_config`, known-hosts files, identity discovery, and host-key policy apply. The caller's timeout becomes `-o ConnectTimeout=<secs>`.
 - **Managed `neotales-ssh`** — `connect_ssh_managed` and `connect_ssh_with_known_hosts`. Unix-only, and requires the `ssh` feature but no system binary. A caller supplies a known-hosts path and a credential; managed failures never downgrade to native `ssh`.
-- **`SshForward`** — available with `buildkit`. `SshForward::Socket` needs only `buildkit`; `SshForward::Key` needs both `buildkit` and `ssh`.
+- **`SshForward`** — available with `buildkit`. `SshForward::Socket` needs only `buildkit`; `SshForward::Key` needs both `buildkit` and `ssh`, and is Unix-only.
 
 ## What you can do
 

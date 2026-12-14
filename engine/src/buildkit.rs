@@ -19,7 +19,9 @@ pub enum SshForward {
     Socket(PathBuf),
     /// Serve these explicit signers using a read-only agent.
     /// Supported Ed25519 and RSA private keys wipe their secret material on drop.
-    #[cfg(feature = "ssh")]
+    ///
+    /// Unix only: the key-backed provider is served over the Unix SSH bridge.
+    #[cfg(all(feature = "ssh", unix))]
     Key(Vec<neotales_ssh::auth::PublicKeySigner>),
 }
 
@@ -217,7 +219,7 @@ fn ssh_registry(
         }
         let source = match source {
             SshForward::Socket(path) => session::SshForward::Socket(path),
-            #[cfg(feature = "ssh")]
+            #[cfg(all(feature = "ssh", unix))]
             SshForward::Key(signers) => session::SshForward::Key(std::sync::Mutex::new(
                 neotales_ssh::agent_server::AgentServer::from_signers(signers)
                     .map_err(|_| BuildKitBuildError::InvalidInput)?,
@@ -556,7 +558,7 @@ mod registry_test;
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "ssh")]
+    #[cfg(all(feature = "ssh", unix))]
     #[tokio::test]
     #[ignore = "opt-in: requires a BuildKit-enabled Docker daemon and network"]
     async fn live_buildkit_ssh_key_and_missing() {

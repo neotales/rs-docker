@@ -339,13 +339,14 @@ fn parse_version_field(document: &serde_json::Value, member: &str) -> Result<Api
 /// Reads `MinAPIVersion`, distinguishing "absent" from "present but not a
 /// string".
 ///
-/// A daemon that sends a number, object, boolean, or array for `MinAPIVersion`
-/// is speaking a document this client does not understand. Treating it as
-/// absent would negotiate against a lower bound the daemon never advertised, so
-/// it is a typed error instead.
+/// Only a complete absence of the member means "no stated lower bound". A
+/// daemon that sends `null`, a number, object, boolean, or array for
+/// `MinAPIVersion` is speaking a document this client does not understand;
+/// treating any of those as absent would negotiate against a lower bound the
+/// daemon never advertised, so it is a typed error instead.
 fn parse_minimum_version(document: &serde_json::Value) -> Result<Option<ApiVersion>, Error> {
     match document.get("MinAPIVersion") {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(serde_json::Value::String(text)) => parse_version_text(text).map(Some),
         Some(_) => Err(Error::invalid_version()),
     }
@@ -1963,10 +1964,12 @@ mod tests {
     use super::{ApiVersion, DockerClient, Endpoint, Error, ErrorKind, parse_minimum_version};
 
     #[test]
-    fn a_non_string_minimum_api_version_is_a_typed_error() {
+    fn a_present_non_string_minimum_api_version_is_a_typed_error() {
         // Present-but-wrong-type must not be treated as absent: that would
-        // negotiate against a lower bound the daemon never stated.
+        // negotiate against a lower bound the daemon never stated. `null` is
+        // present, so it is included with every other non-string type.
         for value in [
+            serde_json::json!({ "MinAPIVersion": null }),
             serde_json::json!({ "MinAPIVersion": 1.40 }),
             serde_json::json!({ "MinAPIVersion": true }),
             serde_json::json!({ "MinAPIVersion": ["1", "40"] }),
@@ -1975,14 +1978,13 @@ mod tests {
             let error = parse_minimum_version(&value).expect_err("non-string MinAPIVersion");
             assert_eq!(error.kind(), ErrorKind::InvalidVersion, "{value}");
         }
-        // Absent and null stay "no lower bound"; a string parses normally.
+    }
+
+    #[test]
+    fn an_absent_minimum_api_version_is_not_a_lower_bound() {
+        // Only a complete absence of the member bypasses parsing.
         assert!(
             parse_minimum_version(&serde_json::json!({}))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            parse_minimum_version(&serde_json::json!({ "MinAPIVersion": null }))
                 .unwrap()
                 .is_none()
         );

@@ -78,7 +78,10 @@ service plus client-side OCI index and blob-store management (see
 `client/solve.go` at `BuildKit` commit 6aebc64bd145fdf0bc27d439a75a47890fee80ba).
 A single Dockerfile can be supplied as the context; it is sent as
 the requested Dockerfile name through the same bounded filesync session.
-SSH mounts and backslash-escaped followpaths are refused.
+SSH agent forwarding is explicit: a `--mount=type=ssh` request is served only
+from an agent the caller supplied as `SshForward`; no ambient agent is
+discovered. A socket source needs only `buildkit`, while the key-backed source
+also needs `ssh` on Unix. Backslash-escaped followpaths are refused.
 
 `DockerClient` exposes the repository-owned image operations
 `list_images`, `inspect_image` (plus `inspect_image_with_options`),
@@ -106,7 +109,7 @@ a type in this crate, and it is not a claim about v1.56.
 Build, load, and import use bounded owned request-body streams; save and
 export provide owned archive streams. This client omits platform-scoped image
 deletion: `ImageRemoveOptions` carries only `force` and `noprune`. Docker's
-`DELETE /images/{name}` endpoint does accept an optional `platform` parameter
+`DELETE /images/{name}` endpoint does accept an optional `platforms` parameter
 from API 1.50, so the omission is the client's, not the daemon's.
 
 The image, network, volume, plugin, and system fixtures under
@@ -416,14 +419,13 @@ value, or an unexpected `Data`. `SecretUpdateOptions` inherits the
 specification's impl.
 
 `Serialize` is **not** redacted. `serde_json::to_string(&secret)` carries the
-peer's document, and so do `ndocker secret inspect` and `--format json secret
-ls` — **both list and inspect JSON output are secret-bearing** when a peer sends
-an unexpected `Data`. That is the explicit-output contract; treat that output as
-secret material and do not pipe it into a log. The text `ndocker secret ls`
-table prints only the short id, name, driver, and timestamps, so it does not
-print `Spec.Data`; it is **not** a blanket guarantee, because those are peer
-values too and a peer can put secret bytes in the id, name, driver, or
-timestamps it already prints.
+peer's document, so any caller that serializes a listed or inspected secret
+produces **secret-bearing JSON** when a peer sends an unexpected `Data`. That is
+the explicit-output contract; treat that output as secret material and do not
+pipe it into a log. The `SwarmSecret` text projection prints only the short id,
+name, driver, and timestamps, so it does not print `Spec.Data`; it is **not** a
+blanket guarantee, because those are peer values too and a peer can put secret
+bytes in the id, name, driver, or timestamps it already prints.
 
 The write path refuses a reserved member in `additional` before dispatch, in
 **both** `update_secret` and `raw::secret_update`. `Data` is the security case: a
@@ -642,10 +644,13 @@ payload over `raw::MAX_FRAME_BYTES` is an error item, and the payload is not
 buffered. A task whose container has a TTY answers with
 `application/vnd.docker.raw-stream`, which is delivered as `Console` frames
 rather than multiplexed `Stdout`/`Stderr` frames; a service/task is not assumed
-to be non-TTY. Because Moby only distinguished the multiplexed and raw
-`Content-Type` values from Engine API 1.42, a response below 1.42 that states
-neither is refused with a typed error instead of guessed at. Cancellation is
-ownership: dropping the handle or calling
+to be non-TTY. Because Moby sent `application/vnd.docker.raw-stream` for both
+TTY and multiplexed Swarm logs before it added
+`application/vnd.docker.multiplexed-stream` in Engine API 1.42, a response below
+1.42 that states no content type, or states `raw-stream`, is refused with a
+typed error instead of guessed at. `multiplexed-stream` is unambiguous on any
+version, and `raw-stream` is accepted as TTY output at 1.42 and above.
+Cancellation is ownership: dropping the handle or calling
 `cancel()` releases the response body and closes the socket, which is also how
 a `follow` stream ends; the handle is lazy and opens no connection until it is
 first polled.
@@ -1279,9 +1284,9 @@ inspect answer does not contain secret bytes; an unexpected `Spec.Data` a peer
 sends anyway is retained at the `Spec` object level in
 `SwarmSecretSpec::additional` without being printed by `Debug`, as described
 under [config `Data` versus secret
-`Data`](#config-data-versus-secret-data). Both `ndocker secret inspect` and
-`--format json secret ls` serialize that value, so their JSON output is
-secret-bearing. Secret reads have no generated fallback and fail closed when no
+`Data`](#config-data-versus-secret-data). Both the list and inspect documents
+serialize that value, so their JSON projection is secret-bearing. Secret reads
+have no generated fallback and fail closed when no
 owned target exists. Update methods require the version read by the caller and
 preserve a daemon `409 Conflict`'s status as an API error while withholding its
 text. Callers must inspect again and decide whether to retry; the facade does
@@ -1715,7 +1720,7 @@ remove, and resource-specific prune. Image build, load, import, high-level
 save/archive writing, and image deletion are exposed by the bounded
 image-transfer and image-operation boundaries. Image deletion carries the
 Engine's `force` and `noprune` flags. This client does not expose the optional
-`platform` selector Moby added to `DELETE /images/{name}` at API 1.50, so
+`platforms` selector Moby added to `DELETE /images/{name}` at API 1.50, so
 platform-scoped deletion is omitted here rather than unsupported by Docker.
 Cluster-volume objects and other daemon-specific nested fields remain
 outside this slice. Attach and exec sessions are typed and caller-owned;
@@ -1748,10 +1753,12 @@ Engine API client and links none of the optional dependencies below:
 neotales-docker = { path = "../engine", features = ["buildkit", "context-archive", "ssh", "tls"] }
 ```
 
-`SshForward::Socket` needs only `buildkit`; `SshForward::Key` needs `buildkit`
-and `ssh` together. The managed `connect_ssh_managed` and
-`connect_ssh_with_known_hosts` constructors need `ssh`; the native
-`connect_ssh` and `ssh://` endpoints also require Unix.
+`SshForward::Socket` needs only `buildkit`. `SshForward::Key` needs both
+`buildkit` and `ssh`, and is Unix-only because the key-backed provider is served
+over the Unix SSH bridge; the variant does not exist on other platforms even
+when the feature is enabled. The managed `connect_ssh_managed` and
+`connect_ssh_with_known_hosts` constructors need `ssh`; the native `connect_ssh`
+and `ssh://` endpoints also require Unix.
 
 The `tls` feature selects `rustls` with the `ring` provider. That is deliberate
 rather than incidental: the workspace already builds `rustls` and `ring` for its

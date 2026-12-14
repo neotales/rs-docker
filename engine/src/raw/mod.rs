@@ -430,6 +430,11 @@ impl From<RawBodyError> for Error {
                 "Engine response transport timeout; peer text withheld",
             );
         }
+        if let RawBodyError::Withheld(message) = error {
+            // The message was already replaced with the route's fixed local
+            // diagnostic at the response boundary; it carries no peer text.
+            return Error::transport(message);
+        }
         if let Some(kind) = crate::transport_timeout_in(&error) {
             return Error::transport_timeout(
                 kind,

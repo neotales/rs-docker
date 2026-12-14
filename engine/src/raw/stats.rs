@@ -34,7 +34,9 @@
 //! # `one-shot` is sent only when the caller asks for it
 //!
 //! The Engine still accepts the deprecated `one-shot` parameter alongside
-//! `stream`, and ignores it in favour of `stream=false`. [`StatsOptions`] still
+//! `stream`, and honours it: Moby's `daemon/stats.go` selects a single sample
+//! when `stream` is false **or** `one-shot` is set, so `one-shot=true` is
+//! redundant with `stream=false` rather than ignored. [`StatsOptions`] still
 //! exposes it and puts it on the wire when `one_shot` is set, because some
 //! daemons and proxies key on its presence. It is never sent with
 //! `stream=true`: that combination is refused locally, so a request cannot say

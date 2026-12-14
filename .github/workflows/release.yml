@@ -76,6 +76,34 @@ jobs:
           cargo clippy -p neotales-docker-bake --all-targets --no-default-features --locked -- -D warnings
           cargo clippy -p neotales-docker-compose --all-targets --no-default-features --locked -- -D warnings
 
+      # `--all-features` can also hide a feature combination that only fails
+      # when it is the only one enabled, and a tagged release must be tested the
+      # way a branch is. This mirrors the branch CI's per-package, per-feature
+      # test matrix, including the combined production features.
+      - name: Isolated feature tests
+        run: |
+          set -euo pipefail
+          cargo test -p neotales-docker-bake --all-targets --locked
+          cargo test -p neotales-docker-bake --all-targets --features templates --locked
+          cargo test -p neotales-docker-bake --all-targets --no-default-features --locked
+          cargo test -p neotales-docker-compose --all-targets --locked
+          cargo test -p neotales-docker-compose --all-targets --features templates --locked
+          cargo test -p neotales-docker-compose --all-targets --no-default-features --locked
+          # BuildKit's default is the fixture adapter, so both it and the
+          # removable default are exercised.
+          cargo test -p neotales-docker-buildkit --all-targets --locked
+          cargo test -p neotales-docker-buildkit --all-targets --no-default-features --locked
+          cargo test -p neotales-oci-distribution --all-targets --locked
+          cargo test -p neotales-docker --all-targets --locked
+          cargo test -p neotales-docker --all-targets --no-default-features --locked
+          for features in buildkit context-archive ssh tls; do
+            cargo test -p neotales-docker --all-targets --features "$features" --locked
+          done
+          for features in buildkit,ssh tls,buildkit tls,ssh; do
+            cargo test -p neotales-docker --all-targets --features "$features" --locked
+          done
+          cargo test -p neotales-docker --all-targets --all-features --locked
+
       - name: Test
         run: cargo test --workspace --all-targets --all-features --locked
 

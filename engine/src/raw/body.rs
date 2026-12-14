@@ -548,9 +548,21 @@ impl RawResponse {
     }
 
     fn body_error(&self, error: hyper::Error) -> RawBodyError {
-        self.transport_timeout
-            .kind()
-            .map_or_else(|| RawBodyError::Transport(error), RawBodyError::Timeout)
+        // A locally observed timeout stays typed and is returned first, even on
+        // a withholding route: the marker is this crate's, not the peer's, and
+        // it is what lets a caller distinguish an unknown outcome from a
+        // rejection.
+        if let Some(kind) = self.transport_timeout.kind() {
+            return RawBodyError::Timeout(kind);
+        }
+        // Withhold at the source. A managed SSH or authenticated proxy route can
+        // carry arbitrary peer text in a malformed HTTP chunk or header, so the
+        // text is replaced here rather than by each facade consumer. The fixed
+        // message is local and keeps the managed-SSH operation marker.
+        if self.withholds_error_message() {
+            return RawBodyError::Withheld(self.withheld_error_message());
+        }
+        RawBodyError::Transport(error)
     }
 
     pub(crate) fn withheld_error_message(&self) -> String {
@@ -1613,6 +1625,13 @@ pub enum RawBodyError {
         /// The limit that was exceeded.
         limit: usize,
     },
+    /// A transport failure whose peer-supplied text is withheld.
+    ///
+    /// The message is the route's fixed local diagnostic, never bytes the peer
+    /// sent. A response whose policy withholds error text produces this instead
+    /// of [`RawBodyError::Transport`], at the point the transport failure is
+    /// observed, so no consumer can print the peer's text first.
+    Withheld(String),
     /// The connection failed or the body was malformed.
     Transport(hyper::Error),
 }
@@ -1626,6 +1645,7 @@ impl std::fmt::Display for RawBodyError {
             Self::TooLarge { limit } => {
                 write!(formatter, "Engine response exceeds the {limit}-byte limit")
             }
+            Self::Withheld(message) => formatter.write_str(message),
             Self::Transport(error) => {
                 write!(formatter, "Engine response transport error: {error}")
             }
@@ -1637,7 +1657,7 @@ impl std::error::Error for RawBodyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Transport(error) => Some(error),
-            Self::TooLarge { .. } | Self::Timeout(_) => None,
+            Self::TooLarge { .. } | Self::Timeout(_) | Self::Withheld(_) => None,
         }
     }
 }

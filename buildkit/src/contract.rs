@@ -626,6 +626,12 @@ impl SolveHandle {
                 {
                     self.terminal = Some(outcome);
                     self.closed = true;
+                    // Close the receiver as soon as the terminal outcome is
+                    // observed. `closed` already makes this handle stop
+                    // polling, but closing is what tells a misbehaving adapter
+                    // its next `send` has failed instead of queueing a status
+                    // nobody will ever read.
+                    self.statuses.close();
                 }
                 Some(Ok(status))
             }
@@ -811,6 +817,47 @@ mod tests {
             "the first terminal outcome must be preserved"
         );
         drop(sender);
+        drop(handle);
+        assert!(!cancellation.is_requested());
+    }
+
+    #[cfg(feature = "fixture")]
+    #[tokio::test]
+    async fn observing_a_terminal_status_closes_the_sender_channel() {
+        let cancellation = SolveCancellation::new();
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let mut handle = SolveHandle::new(
+            SolveId::new("terminal-closes-sender").expect("solve id"),
+            cancellation.clone(),
+            receiver,
+        );
+
+        sender
+            .send(Ok(SolveStatus::Completed {
+                image_refs: vec!["registry.example/done:latest".to_owned()],
+            }))
+            .await
+            .expect("terminal status");
+
+        assert!(matches!(
+            handle.next_status().await,
+            Some(Ok(SolveStatus::Completed { .. }))
+        ));
+        // The receiver is closed at the boundary, so the adapter's next send
+        // fails immediately instead of being queued into a channel that no one
+        // will read. That is the signal that makes a late terminal status
+        // impossible to observe after the first one.
+        assert!(
+            sender
+                .send(Ok(SolveStatus::Failed {
+                    code: "late".to_owned(),
+                    message: "after-terminal".to_owned(),
+                }))
+                .await
+                .is_err(),
+            "a send after a terminal outcome must be refused"
+        );
+        assert_eq!(handle.next_status().await, None);
         drop(handle);
         assert!(!cancellation.is_requested());
     }

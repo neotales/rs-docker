@@ -25,7 +25,8 @@ The first published `0.1.0` release of all five crates:
   CA verification, and client identity). The default feature set links none of
   those dependency trees.
 - **Engine:** `SshForward::Socket` for explicit BuildKit SSH-agent forwarding.
-  `SshForward::Key` is available when both `buildkit` and `ssh` are enabled.
+  `SshForward::Key` is available when both `buildkit` and `ssh` are enabled on
+  Unix; the key-backed provider has no non-Unix bridge.
 - **Engine:** native `ssh` connect timeouts now reach the child process as
   `-o ConnectTimeout=<secs>` instead of being validated and discarded.
 - **Engine:** BuildKit `Health/Check`, bounded HTTP/2 streams, and explicit
@@ -53,7 +54,7 @@ The first published `0.1.0` release of all five crates:
   backend in a consumer's graph.
 - **Engine:** platform-scoped image deletion is omitted by this client, not
   absent from Docker. Moby's `DELETE /images/{name}` accepts an optional
-  `platform` parameter from API 1.50; `ImageRemoveOptions` carries only `force`
+  `platforms` parameter from API 1.50; `ImageRemoveOptions` carries only `force`
   and `noprune`, and the documentation now says so.
 - **All crates:** upstream dependencies are at their `0.1.0` versions.
 

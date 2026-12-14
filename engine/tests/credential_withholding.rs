@@ -122,9 +122,16 @@ async fn a_credentialed_pull_withholds_an_in_band_200_error_echo() {
 async fn a_credentialed_pull_withholds_a_transport_failure() {
     let (endpoint, server) = serve_once(|stream| {
         start_chunked(stream);
-        // One complete record, then a cut connection: the body ends without its
-        // terminating chunk, which is a transport failure on the next poll.
+        // One complete record, then a malformed chunk size line. The canary is
+        // transmitted by the server in those bytes, so the assertion below is
+        // about withholding a credential that really reached the wire rather
+        // than about a fixture that never sent it. Hyper reports the malformed
+        // chunk as a transport failure on the next poll.
         write_chunk(stream, b"{\"status\":\"starting\"}\n");
+        stream
+            .write_all(format!("{CANARY}\r\n").as_bytes())
+            .expect("malformed chunk size carrying the canary");
+        stream.flush().expect("flush the malformed chunk");
         let _ = stream.shutdown(Shutdown::Both);
     });
     let client = DockerClient::connect_http(&endpoint).expect("fixture client");
@@ -143,6 +150,10 @@ async fn a_credentialed_pull_withholds_a_transport_failure() {
         .expect("the transport failure is an item")
         .expect_err("an incomplete body is a transport error");
     assert_eq!(error.kind(), ErrorKind::Transport);
+    assert!(
+        error.to_string().contains("withheld"),
+        "the transport failure must be replaced with fixed withholding text: {error}"
+    );
     assert!(!error.to_string().contains(CANARY), "{error}");
     assert!(!format!("{error:?}").contains(CANARY), "{error:?}");
 
@@ -187,8 +198,21 @@ async fn authenticate_registry_withholds_an_http_error_body() {
 
 #[tokio::test]
 async fn authenticate_registry_withholds_a_transport_failure() {
-    // Accept, read the request, then close without writing any response.
+    // The server really transmits the canary, inside the malformed bytes of a
+    // chunked body, rather than closing an empty connection. That makes the
+    // absence assertion meaningful: the credential reached the wire and was
+    // still withheld from the caller.
     let (endpoint, server) = serve_once(|stream| {
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                  Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .expect("response head");
+        stream
+            .write_all(format!("{CANARY}\r\n").as_bytes())
+            .expect("malformed chunk size carrying the canary");
+        stream.flush().expect("flush the malformed response");
         let _ = stream.shutdown(Shutdown::Both);
     });
     let client = DockerClient::connect_http(&endpoint).expect("fixture client");
@@ -198,9 +222,13 @@ async fn authenticate_registry_withholds_a_transport_failure() {
     )
     .await
     .expect("the fixture answered")
-    .expect_err("a closed connection is a transport error");
+    .expect_err("a malformed chunked body is a transport error");
 
     assert_eq!(error.kind(), ErrorKind::Transport);
+    assert!(
+        error.to_string().contains("withheld"),
+        "the transport failure must be replaced with fixed withholding text: {error}"
+    );
     assert!(!error.to_string().contains(CANARY), "{error}");
     assert!(!format!("{error:?}").contains(CANARY), "{error:?}");
 

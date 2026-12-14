@@ -1401,6 +1401,23 @@ impl DockerClient {
         archive_path: &Path,
         options: ContainerArchiveUploadOptions,
     ) -> Result<(), Error> {
+        // A link or Windows reparse point is rejected before the open, on every
+        // platform: on Unix the open's `O_NOFOLLOW` is the enforcing guard, and
+        // on Windows a junction reports `is_symlink() == false` and would
+        // otherwise be followed. Inspecting `symlink_metadata` asks about the
+        // entry itself, not its target.
+        let metadata = std::fs::symlink_metadata(archive_path).map_err(|error| {
+            Error::invalid_input(format!(
+                "failed to inspect copy archive '{}': {error}",
+                archive_path.display()
+            ))
+        })?;
+        if crate::is_link_or_reparse_point(&metadata) {
+            return Err(Error::invalid_input(format!(
+                "refusing to upload copy archive '{}' because it is a link or reparse point",
+                archive_path.display()
+            )));
+        }
         // Open without following a final-component link, then hand the standard
         // file to tokio; `tokio::fs::File::open` would follow a planted symlink.
         let file = crate::link_guard::open_read_no_follow(archive_path)

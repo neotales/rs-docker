@@ -15,6 +15,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+#[cfg(unix)]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
 use zeroize::{Zeroize, Zeroizing};
@@ -56,7 +57,7 @@ pub(crate) struct Secrets(BTreeMap<String, Zeroizing<Vec<u8>>>);
 #[allow(dead_code)]
 pub(crate) enum SshForward {
     Socket(std::path::PathBuf),
-    #[cfg(feature = "ssh")]
+    #[cfg(all(feature = "ssh", unix))]
     Key(std::sync::Mutex<neotales_ssh::agent_server::AgentServer>),
 }
 
@@ -144,6 +145,11 @@ enum StreamError {
     InvalidArgument,
     NotFound,
     PermissionDenied,
+    /// The forwarding source could not be reached or the agent I/O failed.
+    ///
+    /// Only constructed by the Unix SSH bridge, which is why the variant is
+    /// absent on hosts that have no Unix-domain socket to forward to.
+    #[cfg(unix)]
     Unavailable,
 }
 
@@ -206,8 +212,28 @@ where
                             let context = context.clone();
                             let ssh = ssh.clone();
                             streams.spawn(async move {
-                                if request.method() == Method::POST && request.uri().path() == SSH_FORWARD_PATH {
-                                    return serve_ssh_forward(request, response, budget, ssh.as_deref()).await;
+                                // The SSH forward path takes a different shape
+                                // per platform: Unix has a live async bridge to
+                                // an agent socket, while Windows has no
+                                // Unix-domain agent and refuses the request
+                                // synchronously.
+                                #[cfg(unix)]
+                                if request.method() == Method::POST
+                                    && request.uri().path() == SSH_FORWARD_PATH
+                                {
+                                    return serve_ssh_forward(
+                                        request,
+                                        response,
+                                        budget,
+                                        ssh.as_deref(),
+                                    )
+                                    .await;
+                                }
+                                #[cfg(not(unix))]
+                                if request.method() == Method::POST
+                                    && request.uri().path() == SSH_FORWARD_PATH
+                                {
+                                    return serve_ssh_forward(request, response, ssh.as_deref());
                                 }
                                 if request.method() == Method::POST && request.uri().path() == FILESYNC_PATH
                                     && let Some(context) = context.as_deref() {
@@ -353,6 +379,11 @@ async fn write_body(
 // sshforward carries arbitrary agent bytes in protobuf BytesMessage frames.
 // The two directions must progress independently: an agent may answer while
 // BuildKit is still holding its request stream open.
+//
+// Unix only: the bridge is used for a Unix-domain agent socket (`Socket`) and
+// for the key-backed agent, which is itself Unix-only. Windows has neither, so
+// compiling the bridge there would be dead code.
+#[cfg(unix)]
 async fn ssh_bridge<T: AsyncRead + AsyncWrite + Unpin>(
     incoming: h2::RecvStream,
     outgoing: &mut h2::SendStream<Bytes>,
@@ -403,7 +434,7 @@ async fn ssh_bridge<T: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-#[cfg(feature = "ssh")]
+#[cfg(all(feature = "ssh", unix))]
 async fn ssh_key_agent(
     mut io: tokio::io::DuplexStream,
     server: &std::sync::Mutex<neotales_ssh::agent_server::AgentServer>,
@@ -435,6 +466,8 @@ async fn ssh_key_agent(
     }
 }
 
+/// Serves one `sshforward.SSH/ForwardAgent` stream on a Unix host.
+#[cfg(unix)]
 async fn serve_ssh_forward(
     request: http::Request<h2::RecvStream>,
     mut response: h2::server::SendResponse<Bytes>,
@@ -461,7 +494,6 @@ async fn serve_ssh_forward(
         .map_err(|_| StreamError::Closed)?;
     let result = match selected {
         Err(error) => Err(error),
-        #[cfg(unix)]
         Ok(SshForward::Socket(path)) => {
             match tokio::time::timeout(budget, tokio::net::UnixStream::connect(path)).await {
                 Ok(Ok(socket)) => ssh_bridge(request.into_body(), &mut send, socket, budget).await,
@@ -469,9 +501,7 @@ async fn serve_ssh_forward(
                 Err(_) => Err(StreamError::Timeout),
             }
         }
-        #[cfg(not(unix))]
-        Ok(SshForward::Socket(_)) => Err(StreamError::Unimplemented),
-        #[cfg(feature = "ssh")]
+        #[cfg(all(feature = "ssh", unix))]
         Ok(SshForward::Key(server)) => {
             let (bridge, agent) = tokio::io::duplex(32 * 1024);
             tokio::select! {
@@ -480,6 +510,38 @@ async fn serve_ssh_forward(
             }
         }
     };
+    finish_ssh_forward(&mut send, result)
+}
+
+/// Refuses `sshforward.SSH/ForwardAgent` on a host without Unix-domain sockets.
+///
+/// Windows has neither a Unix-domain agent socket nor the Unix-only key-backed
+/// agent, so there is no forwarding source to select. The response is a uniform
+/// "unavailable" status and the request body is not read. This is synchronous on
+/// purpose: there is no I/O to await, and an `async fn` here would be a function
+/// with no await point.
+#[cfg(not(unix))]
+fn serve_ssh_forward(
+    _request: http::Request<h2::RecvStream>,
+    mut response: h2::server::SendResponse<Bytes>,
+    _forwards: Option<&SshRegistry>,
+) -> Result<(), StreamError> {
+    let mut head = http::Response::new(());
+    head.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/grpc"),
+    );
+    let mut send = response
+        .send_response(head, false)
+        .map_err(|_| StreamError::Closed)?;
+    finish_ssh_forward(&mut send, Err(StreamError::Unimplemented))
+}
+
+/// Writes the gRPC status trailer and message for a forward result.
+fn finish_ssh_forward(
+    send: &mut h2::SendStream<Bytes>,
+    result: Result<(), StreamError>,
+) -> Result<(), StreamError> {
     let (code, message) = match &result {
         Ok(()) => ("0", ""),
         Err(StreamError::NotFound) => ("5", "SSH agent not found"),
@@ -490,7 +552,7 @@ async fn serve_ssh_forward(
         Err(StreamError::Unimplemented) => ("12", "SSH agent unavailable"),
         Err(_) => ("14", "SSH agent unavailable"),
     };
-    send_status(&mut send, code, message)?;
+    send_status(send, code, message)?;
     result
 }
 
@@ -995,8 +1057,7 @@ pub(crate) async fn handshake(
     ))
 }
 
-#[cfg(test)]
-#[cfg(feature = "ssh")]
+#[cfg(all(test, feature = "ssh", unix))]
 pub(crate) async fn check_missing_default_for_test() {
     let (client_io, server_io) = tokio::io::duplex(65536);
     let server = tokio::spawn(async move { h2::server::handshake(server_io).await.unwrap() });

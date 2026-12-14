@@ -3235,16 +3235,24 @@ async fn open_logs(engine: &RawEngine, request: RawRequest) -> Result<SwarmLogFr
 /// Moby announces the framing in `Content-Type`:
 /// `application/vnd.docker.multiplexed-stream` for the eight-byte framed body
 /// and `application/vnd.docker.raw-stream` for a TTY task/service whose output
-/// is unframed. It only began distinguishing those two values at API **1.42**.
+/// is unframed. It only began distinguishing those two values at API **1.42**:
+/// before that it wrote `raw-stream` for both shapes.
 ///
-/// An explicitly named value is honoured on any version. A missing or
-/// unrecognised header is treated as unframed on API `>= 1.42`, which is the
-/// safe direction: a body that is not explicitly multiplexed is returned
-/// verbatim rather than parsed against a structure the daemon did not state.
-/// On API `< 1.42` that same missing/raw header is genuinely ambiguous — the
-/// daemon had no way to say whether the body is framed — so it is refused with a
-/// typed error rather than guessed, because guessing wrong corrupts every log
-/// line.
+/// On API `>= 1.42` an explicitly named value is honoured. A missing or
+/// unrecognised header is treated as unframed there, which is the safe
+/// direction: a body that is not explicitly multiplexed is returned verbatim
+/// rather than parsed against a structure the daemon did not state. On API
+/// `< 1.42` both a missing header and `raw-stream` are genuinely ambiguous — the
+/// daemon had no way to say whether the body is framed — so they are refused
+/// with a typed error rather than guessed, because guessing wrong corrupts every
+/// log line. `multiplexed-stream` is only sent by daemons that know about it,
+/// so it is honoured on any version.
+///
+/// `application/vnd.docker.raw-stream` is also ambiguous below 1.42: Moby sent
+/// that value for **both** TTY and multiplexed Swarm logs until it added
+/// `multiplexed-stream` in 1.42 (`api/server/router/swarm/helpers.go:66-71`), so
+/// below 1.42 it is refused for the same reason. At 1.42 and above it means a
+/// TTY/unframed body.
 fn log_framing(
     response: &crate::raw::body::RawResponse,
     version: crate::ApiVersion,
@@ -3261,10 +3269,20 @@ fn log_framing(
 /// ambiguity rule is unit-testable without a live response.
 fn log_framing_from_header(content_type: &str, version: crate::ApiVersion) -> Result<bool, Error> {
     let content_type = content_type.to_ascii_lowercase();
+    // `multiplexed-stream` is the unambiguous framed value and was introduced
+    // with API 1.42; it may be honoured on any version that states it.
     if content_type.contains("multiplexed-stream") {
         return Ok(false);
     }
     if content_type.contains("raw-stream") {
+        if (version.major, version.minor) < (1, 42) {
+            return Err(Error::invalid_input(
+                "the daemon answered a Swarm log request with \
+                 application/vnd.docker.raw-stream below Engine API 1.42, where Moby sent that \
+                 value for both TTY and multiplexed logs; unambiguous TTY/multiplexed framing \
+                 requires API >= 1.42",
+            ));
+        }
         return Ok(true);
     }
     if (version.major, version.minor) < (1, 42) {
@@ -6669,7 +6687,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_swarm_log_framing_without_a_content_type_is_refused() {
+    fn legacy_swarm_log_framing_is_refused_before_1_42() {
         let old = ApiVersion {
             major: 1,
             minor: 41,
@@ -6678,18 +6696,25 @@ mod tests {
             major: 1,
             minor: 42,
         };
-        // Moby only distinguished the two framing values from 1.42. Below it, an
-        // absent `Content-Type` is genuinely ambiguous and must be refused
-        // rather than guessed.
-        let error = super::log_framing_from_header("", old).expect_err("ambiguous framing");
-        assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("1.42"), "{error}");
-        // An explicitly stated value is honoured on any version.
+        // Moby sent `raw-stream` for BOTH TTY and multiplexed Swarm logs below
+        // API 1.42 (helpers.go:66-71), so it states nothing about framing there
+        // and must be refused rather than guessed. A missing `Content-Type` is
+        // ambiguous for the same reason.
+        for header in ["", "application/vnd.docker.raw-stream"] {
+            let error = super::log_framing_from_header(header, old)
+                .expect_err("ambiguous framing below 1.42");
+            assert_eq!(error.kind(), crate::ErrorKind::InvalidInput, "{header}");
+            assert!(error.to_string().contains("1.42"), "{error}");
+        }
+        // `multiplexed-stream` is unambiguous on any version; `raw-stream` is a
+        // TTY body once 1.42 distinguishes the two values.
         assert!(
             !super::log_framing_from_header("application/vnd.docker.multiplexed-stream", old)
                 .unwrap()
         );
-        assert!(super::log_framing_from_header("application/vnd.docker.raw-stream", old).unwrap());
+        assert!(
+            super::log_framing_from_header("application/vnd.docker.raw-stream", modern).unwrap()
+        );
         // A modern daemon with no header keeps the existing unframed default.
         assert!(super::log_framing_from_header("", modern).unwrap());
     }

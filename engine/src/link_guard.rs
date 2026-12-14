@@ -64,12 +64,24 @@ pub fn path_is_link_or_reparse_point(path: &std::path::Path) -> bool {
 
 /// Opens a file for reading without following a final-component link.
 ///
-/// A stat-then-open pair is a time-of-check/time-of-use gap: the entry can be
-/// replaced between the two calls. On every Unix platform the open itself
-/// refuses a final-component symlink with `O_NOFOLLOW`, closing the gap for
-/// untrusted local files. Windows has no equivalent flag in the standard
-/// library, so the caller's `symlink_metadata` check remains the guard there.
+/// On every Unix platform the open itself refuses a final-component symlink with
+/// `O_NOFOLLOW`, so there is no time-of-check/time-of-use gap. Windows has no
+/// equivalent flag, and a directory junction (`IO_REPARSE_TAG_MOUNT_POINT`)
+/// reports `is_symlink() == false`, so the entry is inspected with
+/// `symlink_metadata` and rejected before the open there. That pre-open check is
+/// the only guard a non-Unix host has; it is deliberately applied to every
+/// non-Unix platform, not just Windows.
 pub(crate) fn open_read_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(not(unix))]
+    {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if is_link_or_reparse_point(&metadata) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to open a path that is a link or reparse point",
+            ));
+        }
+    }
     #[allow(unused_mut)]
     let mut options = std::fs::OpenOptions::new();
     options.read(true);

@@ -625,7 +625,6 @@ fn write_provided_tls(tls_root: &Path, tls: Option<&ContextTlsFiles>) -> Result<
     ] {
         if let Some(source) = source {
             copy_bounded(source, &directory.join(name), MAX_TLS_FILE_BYTES, mode)?;
-            set_unix_mode(&directory.join(name), mode)?;
         }
     }
     Ok(())
@@ -669,9 +668,6 @@ fn copy_context_tls(
             0o644
         };
         copy_bounded(&entry.path(), &target, MAX_TLS_FILE_BYTES, mode)?;
-        if entry.file_name() == "key.pem" {
-            set_unix_mode(&target, 0o600)?;
-        }
     }
     Ok(())
 }
@@ -698,16 +694,11 @@ fn copy_bounded(
         .tempfile_in(parent)
         .map_err(|error| ContextError::Io(error.to_string()))?;
     // The temporary file is private (0600) as created. Set the final mode
-    // before writing, so a private key is never briefly world-readable under
-    // the process umask. The mode is only advisory on non-Unix hosts.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(mode))
-            .map_err(|error| ContextError::Io(error.to_string()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
+    // through the open handle before writing or publishing, so a private key is
+    // never briefly world-readable under the process umask, and so a pathname
+    // swap between a `chmod` and the rename cannot move the mode to another
+    // entry. The mode is only advisory on non-Unix hosts.
+    set_temporary_mode(&temporary, mode)?;
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut total = 0_u64;
     loop {
@@ -782,7 +773,7 @@ fn write_json_bounded(
         .prefix(".neotales-context-metadata-")
         .tempfile_in(parent)
         .map_err(|error| ContextError::Io(error.to_string()))?;
-    set_unix_mode(temporary.path(), 0o644)?;
+    set_temporary_mode(&temporary, 0o644)?;
     serde_json::to_writer_pretty(temporary.as_file_mut(), value)
         .map_err(|error| ContextError::InvalidMetadata(error.to_string()))?;
     temporary
@@ -835,6 +826,36 @@ fn reject_symlink(path: &Path) -> Result<(), ContextError> {
     } else {
         Ok(())
     }
+}
+
+/// Sets a temporary file's mode through its open handle, before publication.
+///
+/// A pathname `chmod` before a rename is a time-of-check/time-of-use gap: the
+/// entry at that path can be replaced between the two calls. The handle here is
+/// the file this module writes and then `persist`s, so the mode cannot land on
+/// a different entry. Non-Unix hosts have no mode bits, and the mode is
+/// advisory there.
+#[cfg_attr(
+    not(unix),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "Windows has no mode bits; the Result stays so the unix body and its callers share one signature"
+    )
+)]
+fn set_temporary_mode(temporary: &tempfile::NamedTempFile, mode: u32) -> Result<(), ContextError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|error| ContextError::Io(error.to_string()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (temporary, mode);
+    }
+    Ok(())
 }
 
 #[cfg_attr(
