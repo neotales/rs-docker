@@ -55,7 +55,7 @@ jobs:
         run: cargo install cargo-deny --version 0.20.2 --locked
 
       - name: Check advisories, licences, bans, and sources
-        run: cargo deny check
+        run: cargo deny --locked check
 
   audit:
     name: cargo audit
@@ -77,9 +77,13 @@ jobs:
 
       # `cargo audit` reads no config file. An advisory ignore lives in
       # deny.toml with its reason and delete condition, and has to be repeated
-      # here as `--ignore RUSTSEC-XXXX-YYYY`. These two are the entries in
-      # deny.toml, and the reason for each is there. Do not add a third to make
-      # a red build green: fix it, or write the reason and the delete condition
-      # in deny.toml first.
+      # here as `--ignore RUSTSEC-XXXX-YYYY`. The one entry today is in
+      # deny.toml, and its reason and delete condition are there. Do not add
+      # another to make a red build green: fix it, or write the reason and the
+      # delete condition in deny.toml first.
+      #
+      # `--deny yanked` matches `yanked = "deny"` in deny.toml: a resolve that
+      # keeps a yanked crate in the graph fails here too, instead of surfacing
+      # as a warning the run does not act on.
       - name: Check the lockfile against the advisory database
-        run: cargo audit --ignore RUSTSEC-2024-0449
+        run: cargo audit --ignore RUSTSEC-2024-0449 --deny yanked

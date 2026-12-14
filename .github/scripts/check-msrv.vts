@@ -1,7 +1,7 @@
 #!/usr/bin/env vjs
 // Verify every workspace package in metadata.json declares rust-version = "1.100".
 
-import { readTextFile } from "vael:fs";
+import { isNotFoundError, readTextFileSync } from "vael:fs";
 import process from "node:process";
 
 interface CargoPackage {
@@ -13,12 +13,31 @@ interface CargoMetadata {
   readonly packages?: readonly CargoPackage[];
 }
 
-function main(): void {
-  const metadata = JSON.parse(readTextFile("metadata.json")) as CargoMetadata;
+// `metadata.json` is written by the caller with `cargo metadata`; a missing one
+// is a usage error, and a stack trace is not a report. Say what to run instead.
+function readMetadata(): CargoMetadata | null {
+  try {
+    return JSON.parse(readTextFileSync("metadata.json")) as CargoMetadata;
+  } catch (error) {
+    if (isNotFoundError(error)) {
+      console.error(
+        "::error::metadata.json is missing; run `cargo metadata --no-deps --format-version 1 > metadata.json` first",
+      );
+      return null;
+    }
+    throw error;
+  }
+}
+
+function main(): number {
+  const metadata = readMetadata();
+  if (!metadata) {
+    return 1;
+  }
   const packages = metadata.packages;
   if (!packages || packages.length === 0) {
     console.error("cargo metadata listed no packages");
-    process.exit(1);
+    return 1;
   }
 
   let failed = false;
@@ -33,9 +52,7 @@ function main(): void {
     }
   }
 
-  if (failed) {
-    process.exit(1);
-  }
+  return failed ? 1 : 0;
 }
 
-main();
+process.exitCode = main();

@@ -68,35 +68,38 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
+      # `--locked` on every workspace command: CI must build the dependency
+      # graph in the committed Cargo.lock, so a resolution change arrives as a
+      # lockfile diff rather than as a silently different build.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets --all-features --locked
 
       # A skip is a result, not a silence. On macOS and Windows this lists the
       # tests marked ignored, including the Linux-only SSH pressure fixtures;
       # the Linux job has no platform ignore and lists only the opt-in suites.
       - name: Report ignored tests
         shell: bash
-        run: cargo test --workspace --all-targets --all-features -- --ignored --list
+        run: cargo test --workspace --all-targets --all-features --locked -- --ignored --list
 
       # Separate from the test step above, because `--all-targets` selects the
       # unit, integration, example and benchmark targets and not doctests.
       - name: Doctests
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --doc --all-features --locked
 
       # The default feature set again, without `--all-features`: the docs have
       # to build for a caller who takes the crate as published, and a doctest
       # that only compiles because another crate in the workspace turned a
       # feature on is not evidence for that caller.
       - name: Doctests with the default features
-        run: cargo test --workspace --doc
+        run: cargo test --workspace --doc --locked
 
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --workspace --all-features --no-deps --locked
 
   msrv:
     name: msrv
@@ -124,10 +127,83 @@ jobs:
           vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets --all-features --locked
 
       # The same split as the matrix job: `--all-targets` does not include
       # doctests, and a doctest that uses a newer API breaks the declared
       # minimum just as a unit test does.
       - name: Doctests on the minimum supported Rust version
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --doc --all-features --locked
+
+  # `--all-features` in the check job turns every optional feature on at once,
+  # and cargo may unify a feature across packages in one build. That can hide a
+  # package that only compiles because a sibling turned a feature on. This job
+  # names one package and one feature set per matrix entry, so no union can mask
+  # a broken combination. Each optional feature is exercised alone and together
+  # with the others. Every crate's `default` list is empty today, so
+  # `--no-default-features` would run the same build as the default entry and is
+  # not listed; add it here if a crate ever gains a default feature.
+  features:
+    name: features (${{ matrix.package }} ${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: neotales-docker-bake
+            name: default
+            args: ""
+          - package: neotales-docker-bake
+            name: templates
+            args: "--features templates"
+          - package: neotales-docker-compose
+            name: default
+            args: ""
+          - package: neotales-docker-compose
+            name: templates
+            args: "--features templates"
+          - package: neotales-docker-buildkit
+            name: default
+            args: ""
+          - package: neotales-oci-distribution
+            name: default
+            args: ""
+          - package: neotales-docker
+            name: default
+            args: ""
+          - package: neotales-docker
+            name: ssh
+            args: "--features ssh"
+          - package: neotales-docker
+            name: tls
+            args: "--features tls"
+          - package: neotales-docker
+            name: ssh-tls
+            args: "--features ssh,tls"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          # One cache per entry, and no commas in the key: GitHub rejects a
+          # cache key that contains one, and the `ssh,tls` entry needs two.
+          cache-key: features-${{ matrix.package }}-${{ matrix.name }}
+
+      - name: Clippy
+        env:
+          PACKAGE: ${{ matrix.package }}
+          ARGS: ${{ matrix.args }}
+        run: |
+          # ARGS is a list of cargo flags, so it must split into words; quoting
+          # it would pass `--features templates` as one argument.
+          # shellcheck disable=SC2086
+          cargo clippy -p "$PACKAGE" --all-targets $ARGS --locked -- -D warnings
+
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+          ARGS: ${{ matrix.args }}
+        run: |
+          # shellcheck disable=SC2086
+          cargo test -p "$PACKAGE" --all-targets $ARGS --locked

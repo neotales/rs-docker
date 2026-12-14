@@ -1,30 +1,27 @@
 name: Setup VaelJS
-description: Install the pinned vjs v0.0.0-alpha.13 binary with SHA256 verification.
+description: Install the pinned vjs v0.0.0-alpha.15 binary with SHA256 verification.
 
 runs:
   using: composite
   steps:
-    - name: Install vjs v0.0.0-alpha.13
+    - name: Download and verify vjs v0.0.0-alpha.15
       shell: bash
       run: |
         set -euo pipefail
-        version="v0.0.0-alpha.13"
-        url="https://github.com/neotales/vaeljs/releases/download/${version}/vjs-${version}-linux-amd64.tar.gz"
-        expected_sha256="087eb239de58be0d57aeb31c8fbf132c6f4ee3e35838501052a485b193c9d0df"
-        install_dir="${RUNNER_TEMP}/vjs/bin"
-        archive="${RUNNER_TEMP}/vjs-${version}-linux-amd64.tar.gz"
+        version="v0.0.0-alpha.15"
+        asset="vjs-${version}-linux-amd64.tar.gz"
+        url="https://github.com/neotales/vaeljs/releases/download/${version}/${asset}"
+        expected_sha256="293562f6b019ede75eb2f2ff1432553311af3d99c0c48dfbd28ca6601ae33a88"
 
-        if [ -x "${install_dir}/vjs" ]; then
-          echo "${install_dir}" >> "${GITHUB_PATH}"
-          "${install_dir}/vjs" --version
-          exit 0
-        fi
+        archive="${RUNNER_TEMP}/${asset}"
+        bin_dir="${RUNNER_TEMP}/vjs/bin"
 
-        mkdir -p "${install_dir}"
-        curl -fsSL "${url}" -o "${archive}"
+        curl -fsSL -o "${archive}" "${url}"
         echo "${expected_sha256}  ${archive}" | sha256sum -c -
-        tar -xzf "${archive}" -C "${install_dir}" vjs
+
+        mkdir -p "${bin_dir}"
+        tar -xzf "${archive}" -C "${bin_dir}" vjs
+        chmod +x "${bin_dir}/vjs"
         rm -f "${archive}"
-        chmod +x "${install_dir}/vjs"
-        echo "${install_dir}" >> "${GITHUB_PATH}"
-        "${install_dir}/vjs" --version
+
+        echo "${bin_dir}" >> "$GITHUB_PATH"

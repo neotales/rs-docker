@@ -57,20 +57,20 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets --all-features --locked
 
       # `--all-targets` skips doctests, so they are a step of their own. Every
       # job that runs tests runs them, including this one, because a doctest
       # that no longer compiles is a broken crate on crates.io. Both feature
       # sets: a caller who takes the crates as published gets the default one.
       - name: Doctests
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --doc --all-features --locked
 
       - name: Doctests with the default features
-        run: cargo test --workspace --doc
+        run: cargo test --workspace --doc --locked
 
       # The artifact, not the checkout. Each crate is packaged without
       # verification, extracted, and tested with its workspace siblings patched
@@ -141,13 +141,57 @@ jobs:
             exit 1
           done < packages.tsv
 
+  # The dependencies that were resolved for the tagged commit, not whatever the
+  # lockfile resolves to today. A tag that is clean now but picks up an advisory
+  # later is caught by the daily audit workflow, not here. Only a tag push can
+  # publish, so this job runs only for a tag push as well: a manual dispatch can
+  # never reach the publish job, and it does not duplicate the work either.
+  audit:
+    name: audit tagged dependencies
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-audit
+
+      - name: Install audit tools
+        run: |
+          cargo install cargo-deny --version 0.20.2 --locked
+          cargo install cargo-audit --version 0.22.2 --locked
+
+      # `cargo audit` reads no config file. An advisory ignore lives in
+      # deny.toml with its reason and delete condition, and has to be repeated
+      # here as `--ignore RUSTSEC-XXXX-YYYY`. RUSTSEC-2024-0449 is the
+      # `serde_yaml`/`unsafe-libyaml` entry in deny.toml, ignored until that
+      # parser leaves the graph in Wave 2E. Keep this list synced with
+      # deny.toml, and do not add a third to make a red build green: fix it, or
+      # write the reason and the delete condition in deny.toml first.
+      #
+      # `--deny yanked` matches `yanked = "deny"` in deny.toml, so a tagged
+      # lockfile that keeps a yanked crate in the graph cannot publish.
+      - name: Check the lockfile against the advisory database
+        run: cargo audit --ignore RUSTSEC-2024-0449 --deny yanked
+
+      - name: Check advisories, licences, bans, and sources
+        run: cargo deny --locked check
+
   version:
     name: tag matches every crate version
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # `cargo metadata` needs the pinned toolchain before the script reads the
+      # metadata it writes.
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-version
 
       - uses: ./.github/actions/setup-vjs
 
@@ -164,8 +208,8 @@ jobs:
 
   publish:
     name: publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, version]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, version, audit]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # No GitHub environment, deliberately. The trusted publisher stored on
@@ -214,8 +258,23 @@ jobs:
             local crate="$1" version="$2" code
             code=$(curl -sS -o /dev/null -w '%{http_code}' \
               -H 'User-Agent: neotales-release (https://github.com/neotales)' \
-              "https://crates.io/api/v1/crates/${crate}/${version}" || echo 000)
-            [ "$code" = "200" ]
+              "https://crates.io/api/v1/crates/${crate}/${version}") || code="000"
+            case "$code" in
+              200)
+                return 0
+                ;;
+              404)
+                return 1
+                ;;
+              *)
+                # 5xx, 429, a connection failure (000) and anything else leave
+                # it unknown whether the version is published. Guessing "absent"
+                # would republish; guessing "present" would skip a crate. Both
+                # are wrong, so fail the run and let a re-run decide.
+                echo "::error::crates.io returned HTTP ${code} checking ${crate} ${version}; refusing to guess whether it is already published"
+                exit 1
+                ;;
+            esac
           }
 
           # Cargo names the failing requirement two ways: `crate` alone when the
@@ -266,8 +325,17 @@ jobs:
                 return 0
               fi
               if printf '%s\n' "$output" | grep -F 'already uploaded' >/dev/null; then
-                echo "$package $version already uploaded; not publishing again"
-                return 0
+                # "already uploaded" means the registry accepted an upload, but
+                # the response can be the only evidence. Confirm the version is
+                # actually listed before treating it as success; a version that
+                # reported "already uploaded" and is not on the index would make
+                # every later crate's dependency resolution fail.
+                if registry_has "$package" "$version"; then
+                  echo "$package $version is listed on crates.io; not publishing again"
+                  return 0
+                fi
+                echo "::error::$package $version reported 'already uploaded' but crates.io does not list it"
+                return 1
               fi
               if printf '%s\n' "$output" | grep -Eiq '429|rate limit|too many requests'; then
                 echo "rate-limited publishing $package (attempt $attempt); waiting 20s"

@@ -13,9 +13,15 @@ can never publish a version that differs from what is in the tree.
 
 The five crates share a version on purpose. They are a group, and the engine
 names the BuildKit crate by version: a release where only one of them moved
-would be a tree no reader could describe with one tag.
+would be a tree no reader could describe with one tag. The requirement is
+exact, `neotales-docker-buildkit = "=X.Y.Z"` in `engine/Cargo.toml`, so the
+engine can never resolve a BuildKit build from a different tree. Bumping a
+release means changing that requirement alongside the five `version` fields;
+the `version` job rejects a tag whose sibling requirement is not the same
+exact `=X.Y.Z`.
 
-Bump the version in all five manifests, commit, push, then tag that commit:
+Bump the version in all five manifests and the exact BuildKit requirement in
+`engine/Cargo.toml`, commit, push, then tag that commit:
 
 ```sh
 cargo publish --dry-run -p neotales-oci-distribution
@@ -31,6 +37,15 @@ extracted copies. It is the check that has evidence for the engine while
 `neotales-docker-buildkit` is not on the index yet. `cargo publish --dry-run`
 alone cannot make that claim.
 
+`tools/package-preflight` runs the same script and works on a clean checkout
+with no prior `package-order` step: when `packages.tsv` is absent it writes a
+temporary `metadata.json`, runs `.github/scripts/package-order.vts`, and removes
+both generated files when it is done. Pass `--allow-dirty` (or set
+`ALLOW_DIRTY=1`) to package from a working tree with uncommitted changes. It
+runs both the default-feature tests and the `--all-features` tests plus the
+`--all-features` doctests against each extracted crate, so the artifact is
+tested as a caller would take it.
+
 The one exception is a new crate's first version, which is uploaded by hand and
 never from a tag. That is the next section.
 
@@ -43,13 +58,20 @@ turn. A package whose dependency was uploaded seconds ago may fail once while
 the index catches up; the job retries that case and a rate limit, and nothing
 else.
 
-For the current set the order is:
+For the current set the topological order is:
 
-1. `neotales-oci-distribution`
+1. `neotales-docker-bake`
 2. `neotales-docker-buildkit`
-3. `neotales-docker-bake`
-4. `neotales-docker-compose`
+3. `neotales-docker-compose`
+4. `neotales-oci-distribution`
 5. `neotales-docker` (names `neotales-docker-buildkit`)
+
+The order is what the topological sort produces: every crate with no
+workspace-sibling dependency sorts first, alphabetically, and the engine —
+which depends on `neotales-docker-buildkit` — sorts last. BuildKit is therefore
+uploaded before the engine that requires it. Do not hand-maintain a different
+order; `package-order.vts` computes it and `packages.tsv` is the only copy the
+publish loop reads.
 
 A helper crate that should never be published is marked `publish = false` in
 its manifest and is then absent from the list. There is no such crate today,
@@ -65,7 +87,13 @@ select` that names no workspace sibling is a real resolution failure and fails
 the run. The step does not retry it.
 
 A re-run skips a version that is already on crates.io. Do not republish a
-version, and do not delete or move the tag.
+version. Once **any** crate of a version has been uploaded, do not delete or
+move that version's tag: crates.io has no delete, so a moved tag would either
+name a different tree than the index holds or point a later reader at a commit
+that was never the source of the published artifacts. A tag for a version where
+**nothing** was uploaded — a local mistake, or a run that failed before the
+first `cargo publish` succeeded — may be deleted and re-cut safely. Confirm from
+the run that no crate was uploaded before doing so.
 
 ## Resume after a partial publish
 
@@ -162,8 +190,10 @@ a crate.
    with it. The lockfile is what the scheduled audit checks.
 2. Push the commit.
 3. Tag it `vX.Y.Z` and push the tag.
-4. The workflow runs the checks, then the dry run, then publishes in dependency
-   order with a token minted for that run.
+4. The workflow runs the checks, the tagged audit, the dry run, then publishes
+   in dependency order with a token minted for that run. The audit job runs only
+   for a tag push and checks the committed lockfile, not whatever the
+   dependencies resolve to today.
 
 A manual run, `workflow_dispatch`, runs the checks and the dry run only. It
 never publishes, whatever branch it is started from.
@@ -186,7 +216,7 @@ cannot publish these crates later.
 
 | Symptom | Cause |
 | --- | --- |
-| `version` job: tag does not match `vX.Y.Z` | The manifests and the tag disagree, or the five manifests disagree with each other. Delete the tag, fix, re-tag. |
+| `version` job: tag does not match `vX.Y.Z` | The manifests and the tag disagree, or the five manifests disagree with each other. Delete the tag and re-tag only if no crate of that version was uploaded; otherwise bump the version. |
 | Publish job: OIDC exchange fails | A crate does not exist yet, or the trusted publisher does not match: wrong repository, wrong workflow filename, or an environment name that is set on one side and not the other. |
 | Publish job: version already uploaded | The version was published before, usually by the manual first release. The job skips it; a real publish attempt is reported not as an error. |
 | Publish job: `cargo publish` rejects the token | Trusted Publishing Only mode is on and the crate has no trusted publisher configured. |

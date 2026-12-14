@@ -11,22 +11,36 @@
 // 1. packages the crate with `--no-verify`, patching workspace siblings to their
 //    source directories only so cargo can resolve the manifest;
 // 2. extracts the resulting `.crate` into an isolated directory; and
-// 3. runs `cargo test --all-targets --all-features` from the extracted source,
-//    patching every workspace sibling to the extracted sibling.
+// 3. runs both the default-feature tests and the `--all-features` tests plus the
+//    `--all-features` doctests from the extracted source, patching every
+//    workspace sibling to the extracted sibling.
 //
 // The last step is the point. The tests run against the files that will ship,
 // including crate-local fixtures, not against the checkout that happens to sit
 // beside them. `packages.tsv` is written by `.github/actions/package-order`.
 //
+// Standalone invocation works without a prior `package-order` run: if
+// `packages.tsv` is absent, this script generates `metadata.json` with
+// `cargo metadata` and runs `.github/scripts/package-order.vts` itself, then
+// removes the temporary `metadata.json` (and the generated `packages.tsv` when
+// it is done) so a local run leaves the tree clean.
+//
 // Set `ALLOW_DIRTY=1` (or pass `--allow-dirty` via `tools/package-preflight`)
 // to pass `--allow-dirty` to `cargo package` for local runs.
 
 import { extractSync } from "vael:archive";
-import { runSync } from "vael:exec";
-import { exists, mkdir, readTextFile, realpath, remove, stat } from "vael:fs";
+import { execSync, runSync } from "vael:exec";
+import {
+  isNotFoundError,
+  mkdirSync,
+  mkdtempSync,
+  readTextFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeTextFileSync,
+} from "vael:fs";
 import * as path from "vael:path";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -37,17 +51,84 @@ interface PackageRow {
   readonly deps: readonly string[];
 }
 
+class PreflightError extends Error {
+  readonly exitCode: number;
+
+  constructor(message: string, exitCode = 1) {
+    super(message);
+    this.name = "PreflightError";
+    this.exitCode = exitCode;
+  }
+}
+
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ROOT = path.dirname(path.dirname(SCRIPT_PATH));
 const PACKAGES = path.join(ROOT, "packages.tsv");
+const METADATA = path.join(ROOT, "metadata.json");
+const ORDER_SCRIPT = path.join(ROOT, ".github", "scripts", "package-order.vts");
+// Re-run package-order with the same interpreter that is running this script so
+// a local checkout does not need `vjs` on PATH.
+const VJS_BIN =
+  typeof process.execPath === "string" && process.execPath.length > 0
+    ? process.execPath
+    : "vjs";
 
 function fail(message: string): never {
-  console.error(`package preflight: ${message}`);
-  process.exit(1);
+  throw new PreflightError(message);
 }
 
 function isFile(filePath: string): boolean {
-  return exists(filePath) && stat(filePath).isFile;
+  try {
+    return statSync(filePath).isFile;
+  } catch (error) {
+    if (isNotFoundError(error)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function ensurePackagesTsv(): boolean {
+  if (isFile(PACKAGES)) {
+    return false;
+  }
+
+  console.log("packages.tsv is missing; generating it from cargo metadata and package-order.vts");
+  const output = execSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
+    cwd: ROOT,
+    stdout: "piped",
+    stderr: "inherit",
+  });
+  if (!output.success) {
+    throw new PreflightError("cargo metadata failed", output.code > 0 ? output.code : 1);
+  }
+  if (output.truncated) {
+    fail("cargo metadata output was truncated");
+  }
+
+  writeTextFileSync(METADATA, output.text());
+  try {
+    const status = runSync(VJS_BIN, [ORDER_SCRIPT], {
+      cwd: ROOT,
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    if (!status.success) {
+      throw new PreflightError(
+        `package-order.vts failed with exit ${status.code}`,
+        status.code > 0 ? status.code : 1,
+      );
+    }
+  } finally {
+    // `metadata.json` only existed to feed package-order.vts; it is a temporary
+    // input, never a source file.
+    rmSync(METADATA);
+  }
+
+  if (!isFile(PACKAGES)) {
+    fail("package-order.vts did not write packages.tsv");
+  }
+  return true;
 }
 
 function readPackages(): PackageRow[] {
@@ -59,7 +140,7 @@ function readPackages(): PackageRow[] {
   }
 
   const rows: PackageRow[] = [];
-  const lines = readTextFile(PACKAGES).split(/\r?\n/);
+  const lines = readTextFileSync(PACKAGES).split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const number = i + 1;
     const line = lines[i]!;
@@ -75,7 +156,7 @@ function readPackages(): PackageRow[] {
     if (!isFile(path.join(manifestDir, "Cargo.toml"))) {
       fail(`${name}: manifest directory ${manifestDir} has no Cargo.toml`);
     }
-    const directory = realpath(manifestDir);
+    const directory = realpathSync(manifestDir);
     const deps = depsRaw.split(",").filter((dep) => dep.length > 0);
     rows.push({ name, version, directory, deps });
   }
@@ -86,7 +167,11 @@ function readPackages(): PackageRow[] {
   return rows;
 }
 
-function runCargo(args: readonly string[], cwd: string, env: Record<string, string | undefined>): void {
+function runCargo(
+  args: readonly string[],
+  cwd: string,
+  env: Record<string, string | undefined>,
+): void {
   console.log(`+ cargo ${args.join(" ")}`);
   const status = runSync("cargo", args, {
     cwd,
@@ -95,7 +180,10 @@ function runCargo(args: readonly string[], cwd: string, env: Record<string, stri
     stderr: "inherit",
   });
   if (!status.success) {
-    process.exit(status.code > 0 ? status.code : 1);
+    throw new PreflightError(
+      `cargo ${args.join(" ")} failed`,
+      status.code > 0 ? status.code : 1,
+    );
   }
 }
 
@@ -120,6 +208,7 @@ function isTruthyEnv(value: string | undefined): boolean {
 }
 
 function main(): void {
+  const generatedPackages = ensurePackagesTsv();
   const allowDirty = isTruthyEnv(process.env["ALLOW_DIRTY"]);
   const rows = readPackages();
   const names = rows.map((row) => row.name);
@@ -136,7 +225,7 @@ function main(): void {
   // The extracted crate paths keep cargo's fingerprints distinct.
   env["CARGO_TARGET_DIR"] = path.join(ROOT, "target");
 
-  const temporaryPath = mkdtempSync(path.join(tmpdir(), "neotales-package-preflight-"));
+  const temporaryPath = mkdtempSync({ prefix: "neotales-package-preflight-" });
   try {
     const extracted = new Map<string, string>();
 
@@ -154,7 +243,7 @@ function main(): void {
       }
 
       const destination = path.join(temporaryPath, row.name);
-      mkdir(destination);
+      mkdirSync(destination);
       extractSync(cratePath, destination, { format: "tar.gz" });
 
       const source = path.join(destination, `${row.name}-${row.version}`);
@@ -165,17 +254,35 @@ function main(): void {
     }
 
     for (const row of rows) {
+      const source = extracted.get(row.name)!;
+      const patches = patchArgs(row.deps, extracted);
       // No `--locked` here: the extracted Cargo.lock does not know the patch
       // paths, and the lock belongs to a disposable copy.
-      const testArgs = ["test", "--all-targets", "--all-features"];
-      testArgs.push(...patchArgs(row.deps, extracted));
-      runCargo(testArgs, extracted.get(row.name)!, env);
+      //
+      // A caller who takes the crate as published gets the default feature set,
+      // so prove that set on its own before proving the all-features build, and
+      // run the all-features doctests, which `--all-targets` never selects.
+      runCargo(["test", "--all-targets", ...patches], source, env);
+      runCargo(["test", "--all-targets", "--all-features", ...patches], source, env);
+      runCargo(["test", "--doc", "--all-features", ...patches], source, env);
     }
   } finally {
-    remove(temporaryPath, { recursive: true });
+    rmSync(temporaryPath, { recursive: true });
+    if (generatedPackages) {
+      rmSync(PACKAGES);
+    }
   }
 
   console.log(`package preflight passed for ${rows.length} crates: ${names.join(", ")}`);
 }
 
-main();
+try {
+  main();
+} catch (error) {
+  if (error instanceof PreflightError) {
+    console.error(`package preflight: ${error.message}`);
+    process.exitCode = error.exitCode;
+  } else {
+    throw error;
+  }
+}
